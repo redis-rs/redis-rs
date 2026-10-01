@@ -232,6 +232,16 @@ impl ConnectionManagerConfig {
         self
     }
 
+    /// Sets the codec buffer trim threshold for every managed connection.
+    ///
+    /// See [`AsyncConnectionConfig::set_codec_buffer_trim_threshold`] for details.
+    pub fn set_codec_buffer_trim_threshold(mut self, threshold: usize) -> Self {
+        self.connection_config = self
+            .connection_config
+            .set_codec_buffer_trim_threshold(threshold);
+        self
+    }
+
     /// Sets the flush threshold (backpressure boundary) for the outbound write buffer.
     ///
     /// See [`AsyncConnectionConfig::set_write_backpressure_boundary`] for full semantics.
@@ -854,6 +864,14 @@ mod tests {
             manager.0.connection_config.write_backpressure_boundary,
             Some(16 * 1024 * 1024)
         );
+    }
+
+    #[tokio::test]
+    async fn test_lazy_connection_manager_wires_codec_buffer_trim_threshold() {
+        let client = Client::open("redis://127.0.0.1/").unwrap();
+        let config = ConnectionManagerConfig::new().set_codec_buffer_trim_threshold(0);
+        let manager = ConnectionManager::new_lazy_with_config(client, config).unwrap();
+        assert_eq!(manager.0.connection_config.codec_buffer_trim_threshold, 0);
     }
 
     #[test]
