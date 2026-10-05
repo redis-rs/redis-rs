@@ -560,6 +560,11 @@ let server = RedisServerBuilder::new()
     });
 ```
 
+### `RedisServer` sets a working directory for started servers, if unsed
+If unset, `RedisServer` now sets the server's working directory to the command's current directory, falling back to a temporary directory.
+
+This helps to have dumps and other output files in the expected places and avoids accidental littering of repos.
+
 ### `RedisServer` had the `log_file` function removed
 The `log_file` function required to pass a `tempfile`, which was impractical.
 
