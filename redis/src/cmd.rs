@@ -824,6 +824,12 @@ impl Cmd {
         self
     }
 
+    /// Returns the end offset of each argument in the command's data.
+    #[cfg(feature = "cache-aio")]
+    pub(crate) fn arg_offsets(&self) -> &[Arg<usize>] {
+        &self.args
+    }
+
     #[cfg(feature = "cache-aio")]
     #[inline]
     pub(crate) fn get_cache_config(&self) -> &Option<CommandCacheConfig> {
