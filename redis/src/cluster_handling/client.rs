@@ -1461,6 +1461,11 @@ mod tests {
     #[test]
     fn codec_buffer_trim_threshold_reaches_cluster_params() {
         let client = ClusterClient::builder(["redis://127.0.0.1:6379"])
+            .build()
+            .unwrap();
+        assert_eq!(client.cluster_params.codec_buffer_trim_threshold, None);
+
+        let client = ClusterClient::builder(["redis://127.0.0.1:6379"])
             .codec_buffer_trim_threshold(None)
             .build()
             .unwrap();
