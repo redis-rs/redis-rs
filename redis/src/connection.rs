@@ -14,6 +14,8 @@ use crate::io::tcp::{TcpSettings, stream_with_settings};
 use crate::parser::Parser;
 use crate::pipeline::Pipeline;
 use crate::subscription_tracker::{SubscriptionKind, SubscriptionTracker, subscription_change};
+#[cfg(feature = "tls-rustls")]
+use crate::types::redacted_if_set;
 use crate::types::{
     FromRedisValue, HashMap, PushKind, RedisResult, SyncPushSender, ToRedisArgs, Value,
     from_redis_value_ref,
@@ -66,7 +68,7 @@ enum TlsConnParamsInner {
 ///
 /// Which fields exist depends on the enabled features, so callers start from the default and set
 /// only the ones that apply to them rather than passing every field positionally.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[cfg_attr(
     not(any(feature = "tls-rustls", feature = "tls-native-tls")),
     allow(dead_code)
@@ -90,6 +92,33 @@ pub(crate) struct TlsBuilderOptions {
 impl From<TlsBuilderOptions> for TlsConnParams {
     fn from(options: TlsBuilderOptions) -> Self {
         Self(TlsConnParamsInner::Builder(options))
+    }
+}
+
+impl std::fmt::Debug for TlsBuilderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut f = f.debug_struct("TlsBuilderOptions");
+        #[cfg(feature = "tls-rustls")]
+        f.field(
+            "client_tls_params",
+            &redacted_if_set(&self.client_tls_params),
+        )
+        .field(
+            "root_cert_store",
+            &self.root_cert_store.as_ref().map(RootCertStore::len),
+        );
+        #[cfg(any(
+            all(feature = "tls-native-tls", not(feature = "tls-rustls")),
+            all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
+            all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
+        ))]
+        f.field("native_tls_params", &self.native_tls_params);
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        f.field(
+            "danger_accept_invalid_hostnames",
+            &self.danger_accept_invalid_hostnames,
+        );
+        f.finish()
     }
 }
 
