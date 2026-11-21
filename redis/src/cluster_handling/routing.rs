@@ -1247,6 +1247,7 @@ mod tests_routing {
     fn test_keyless_commands_are_not_routed_by_their_arguments() {
         for command in [
             cmd("ECHO").arg("message"),
+            cmd("TFUNCTION").arg("LIST").arg("lib"),
             cmd("TFCALL").arg("lib.fn").arg("1").arg("key"),
         ] {
             assert_eq!(
