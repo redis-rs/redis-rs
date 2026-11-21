@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::time::Duration;
 use std::{fmt, io::Write};
 
+use crate::known_commands::KnownCommand;
 use crate::pipeline::Pipeline;
 use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, Value, from_redis_value};
 use crate::{ParsingError, connection::ConnectionLike};
@@ -22,6 +23,31 @@ pub enum Arg<D> {
     Simple(D),
     /// A cursor argument created from `cursor_arg()`
     Cursor,
+}
+
+/// Returns the argument at `idx` without walking the preceding arguments, or `None` for a cursor.
+///
+/// `data_start` is where `data` starts in the buffer that the offsets in `args` index into.
+fn arg_at<'a>(
+    data: &'a [u8],
+    args: &[Arg<usize>],
+    data_start: usize,
+    idx: usize,
+) -> Option<&'a [u8]> {
+    let Arg::Simple(end) = *args.get(idx)? else {
+        return None;
+    };
+    // A cursor has no offset of its own, so an argument starts where the closest preceding
+    // simple argument ends. A command has at most one cursor, so this stays constant time.
+    let start = args[..idx]
+        .iter()
+        .rev()
+        .find_map(|arg| match *arg {
+            Arg::Simple(end) => Some(end),
+            Arg::Cursor => None,
+        })
+        .unwrap_or(data_start);
+    Some(&data[start - data_start..end - data_start])
 }
 
 /// A lightweight, borrowed view of a single command.
@@ -107,7 +133,7 @@ impl<'a> CmdRef<'a> {
     }
 
     /// Creates a view borrowing from a standalone [`Cmd`].
-    #[cfg(feature = "cache-aio")]
+    #[cfg(any(feature = "cache-aio", all(feature = "cluster", test)))]
     pub(crate) fn from_cmd(cmd: &'a Cmd) -> Self {
         CmdRef {
             data: &cmd.data,
@@ -145,10 +171,7 @@ impl<'a> CmdRef<'a> {
 
     /// Returns a reference to the data for the argument at `idx`.
     pub fn arg_idx(&self, idx: usize) -> Option<&'a [u8]> {
-        match self.args_iter().nth(idx)? {
-            Arg::Simple(bytes) => Some(bytes),
-            Arg::Cursor => None,
-        }
+        arg_at(self.data, self.args, self.data_start, idx)
     }
 
     /// Returns this command's contiguous argument bytes.
@@ -718,6 +741,24 @@ impl Cmd {
         }
     }
 
+    /// Creates a command without arguments.
+    pub(crate) fn known(command: KnownCommand) -> Self {
+        Self::with_known_command(command, 0, 0)
+    }
+
+    /// Creates a command without arguments, with capacity for the given ones in addition to its
+    /// name.
+    pub(crate) fn with_known_command(
+        command: KnownCommand,
+        arg_count: usize,
+        size_of_data: usize,
+    ) -> Self {
+        let (name_args, name_len) = command.name_size();
+        let mut cmd = Self::with_capacity(name_args + arg_count, name_len + size_of_data);
+        command.write_name(&mut cmd);
+        cmd
+    }
+
     /// Get the capacities for the internal buffers.
     #[cfg(test)]
     #[allow(dead_code)]
@@ -1002,26 +1043,7 @@ impl Cmd {
     // Get a reference to the argument at `idx`
     #[cfg(feature = "cluster")]
     pub(crate) fn arg_idx(&self, idx: usize) -> Option<&[u8]> {
-        if idx >= self.args.len() {
-            return None;
-        }
-
-        let start = if idx == 0 {
-            0
-        } else {
-            match self.args[idx - 1] {
-                Arg::Simple(n) => n,
-                Arg::Cursor => 0,
-            }
-        };
-        let end = match self.args[idx] {
-            Arg::Simple(n) => n,
-            Arg::Cursor => 0,
-        };
-        if start == 0 && end == 0 {
-            return None;
-        }
-        Some(&self.data[start..end])
+        arg_at(&self.data, &self.args, 0, idx)
     }
 
     /// Client won't read and wait for results. Currently only used for Pub/Sub commands in RESP3.
@@ -1174,6 +1196,63 @@ mod tests {
             .chain(std::iter::once(Arg::Cursor))
             .collect();
         assert_eq!(cmd.args_iter().collect::<Vec<_>>(), args_vec);
+    }
+
+    #[test]
+    #[cfg(feature = "cluster")]
+    fn arg_idx_includes_command_name() {
+        let get = Cmd::get("key");
+        assert_eq!(get.arg_idx(0), Some(b"GET".as_slice()));
+        assert_eq!(get.arg_idx(1), Some(b"key".as_slice()));
+
+        let getname = Cmd::client_getname();
+        assert_eq!(getname.arg_idx(0), Some(b"CLIENT".as_slice()));
+        assert_eq!(getname.arg_idx(1), Some(b"GETNAME".as_slice()));
+
+        let mut scan = cmd("SCAN");
+        scan.cursor_arg(0).arg("MATCH");
+        assert_eq!(scan.arg_idx(1), None);
+        assert_eq!(scan.arg_idx(2), Some(b"MATCH".as_slice()));
+        assert_eq!(scan.arg_idx(3), None);
+    }
+
+    #[test]
+    fn typed_commands_have_the_same_args_as_manual_ones() {
+        let cases = [
+            (Cmd::get("key"), cmd("GET").arg("key").clone()),
+            (
+                Cmd::set("key", "value"),
+                cmd("SET").arg("key").arg("value").clone(),
+            ),
+            (
+                Cmd::object_encoding("key"),
+                cmd("OBJECT").arg("ENCODING").arg("key").clone(),
+            ),
+            (Cmd::client_getname(), cmd("CLIENT").arg("GETNAME").clone()),
+            (
+                Cmd::bit_and("dst", &["a", "b"]),
+                cmd("BITOP").arg("AND").arg("dst").arg(&["a", "b"]).clone(),
+            ),
+        ];
+
+        for (typed, manual) in cases {
+            assert_eq!(
+                typed.args_iter().len(),
+                manual.args_iter().len(),
+                "argument count changed for {typed:?}"
+            );
+            assert_eq!(
+                cmd_len(&typed),
+                cmd_len(&manual),
+                "argument length changed for {typed:?}"
+            );
+            assert_eq!(
+                typed.args_iter().collect::<Vec<_>>(),
+                manual.args_iter().collect::<Vec<_>>(),
+                "arguments changed for {typed:?}"
+            );
+            assert_eq!(typed.get_packed_command(), manual.get_packed_command());
+        }
     }
 
     #[test]
