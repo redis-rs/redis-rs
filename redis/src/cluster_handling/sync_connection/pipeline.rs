@@ -10,35 +10,59 @@ pub(crate) const UNROUTABLE_ERROR: (ErrorKind, &str) = (
     "This command cannot be safely routed in cluster mode",
 );
 
-fn is_illegal_cmd(cmd: &str) -> bool {
+/// Returns `true` if `cmd` can't be sent in a cluster pipeline.
+///
+/// This is decided by the first word of the command, so all the sub-commands of `CLIENT`,
+/// `CONFIG`, `SCRIPT`, `SENTINEL` and `SLOWLOG` are illegal.
+fn is_illegal_cmd(cmd: &CmdRef<'_>) -> bool {
+    let first_word = cmd
+        .arg_idx(0)
+        .unwrap_or_default()
+        .split(u8::is_ascii_whitespace)
+        .find(|word| !word.is_empty())
+        .unwrap_or_default();
     matches!(
-        cmd,
-        "BGREWRITEAOF" | "BGSAVE" | "BITOP" | "BRPOPLPUSH" |
-        // All commands that start with "CLIENT"
-        "CLIENT" | "CLIENT GETNAME" | "CLIENT KILL" | "CLIENT LIST" | "CLIENT SETNAME" |
-        // All commands that start with "CONFIG"
-        "CONFIG" | "CONFIG GET" | "CONFIG RESETSTAT" | "CONFIG REWRITE" | "CONFIG SET" |
-        "DBSIZE" |
-        "ECHO" |
-        "FLUSHALL" | "FLUSHDB" |
-        "INFO" |
-        "KEYS" |
-        "LASTSAVE" |
-        "MGET" | "MOVE" | "MSET" | "MSETNX" | "MSETEX" |
-        "PING" | "PUBLISH" |
-        "RANDOMKEY" | "RENAME" | "RENAMENX" | "RPOPLPUSH" |
-        "SAVE" | "SCAN" |
-        // All commands that start with "SCRIPT"
-        "SCRIPT" | "SCRIPT EXISTS" | "SCRIPT FLUSH" | "SCRIPT KILL" | "SCRIPT LOAD" |
-        "SDIFF" | "SDIFFSTORE" |
-        // All commands that start with "SENTINEL"
-        "SENTINEL" | "SENTINEL GET MASTER ADDR BY NAME" | "SENTINEL MASTER" | "SENTINEL MASTERS" |
-        "SENTINEL MONITOR" | "SENTINEL REMOVE" | "SENTINEL SENTINELS" | "SENTINEL SET" |
-        "SENTINEL SLAVES" | "SHUTDOWN" | "SINTER" | "SINTERSTORE" | "SLAVEOF" |
-        // All commands that start with "SLOWLOG"
-        "SLOWLOG" | "SLOWLOG GET" | "SLOWLOG LEN" | "SLOWLOG RESET" |
-        "SMOVE" | "SORT" | "SUNION" | "SUNIONSTORE" |
-        "TIME"
+        first_word.to_ascii_uppercase().as_slice(),
+        b"BGREWRITEAOF"
+            | b"BGSAVE"
+            | b"BITOP"
+            | b"BRPOPLPUSH"
+            | b"CLIENT"
+            | b"CONFIG"
+            | b"DBSIZE"
+            | b"ECHO"
+            | b"FLUSHALL"
+            | b"FLUSHDB"
+            | b"INFO"
+            | b"KEYS"
+            | b"LASTSAVE"
+            | b"MGET"
+            | b"MOVE"
+            | b"MSET"
+            | b"MSETNX"
+            | b"MSETEX"
+            | b"PING"
+            | b"PUBLISH"
+            | b"RANDOMKEY"
+            | b"RENAME"
+            | b"RENAMENX"
+            | b"RPOPLPUSH"
+            | b"SAVE"
+            | b"SCAN"
+            | b"SCRIPT"
+            | b"SDIFF"
+            | b"SDIFFSTORE"
+            | b"SENTINEL"
+            | b"SHUTDOWN"
+            | b"SINTER"
+            | b"SINTERSTORE"
+            | b"SLAVEOF"
+            | b"SLOWLOG"
+            | b"SMOVE"
+            | b"SORT"
+            | b"SUNION"
+            | b"SUNIONSTORE"
+            | b"TIME"
     )
 }
 
@@ -105,12 +129,11 @@ impl ClusterPipeline {
     #[inline]
     pub fn query<T: FromRedisValue>(&self, con: &mut ClusterConnection) -> RedisResult<T> {
         for cmd in self.cmd_iter() {
-            let cmd_name = std::str::from_utf8(cmd.arg_idx(0).unwrap_or(b""))
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-
-            if is_illegal_cmd(&cmd_name) {
+            if is_illegal_cmd(&cmd) {
+                let cmd_name = std::str::from_utf8(cmd.arg_idx(0).unwrap_or(b""))
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
                 fail!((
                     UNROUTABLE_ERROR.0,
                     UNROUTABLE_ERROR.1,
@@ -142,3 +165,34 @@ pub fn cluster_pipe() -> ClusterPipeline {
 }
 
 implement_pipeline_commands!(ClusterPipeline);
+
+#[cfg(test)]
+mod tests {
+    use super::is_illegal_cmd;
+    use crate::{Cmd, cmd, cmd::CmdRef};
+
+    fn is_illegal(cmd: &Cmd) -> bool {
+        is_illegal_cmd(&CmdRef::from_cmd(cmd))
+    }
+
+    #[test]
+    fn illegal_commands_are_detected() {
+        assert!(is_illegal(&Cmd::mget(&["a", "b"])));
+        assert!(is_illegal(cmd("mget").arg("a")));
+        assert!(is_illegal(&Cmd::client_getname()));
+        assert!(is_illegal(cmd("CLIENT").arg("GETNAME")));
+        assert!(is_illegal(&cmd(" client getname ")));
+        // Sub-commands that this crate doesn't know are illegal, too.
+        assert!(is_illegal(cmd("CLIENT").arg("NOT-A-COMMAND")));
+        assert!(is_illegal(cmd("SCRIPT").arg("NOT-A-COMMAND")));
+    }
+
+    #[test]
+    fn legal_commands_are_allowed() {
+        assert!(!is_illegal(&Cmd::get("a")));
+        assert!(!is_illegal(cmd("get").arg("a")));
+        assert!(!is_illegal(cmd("NOT-A-COMMAND").arg("a")));
+        assert!(!is_illegal(cmd("OBJECT").arg("NOT-A-COMMAND")));
+        assert!(!is_illegal(&Cmd::new()));
+    }
+}

@@ -2,6 +2,7 @@ use super::cmd::{CacheableCommand, CacheablePipeline, MultipleCachedCommandPart}
 use super::sharded_lru::*;
 use super::{CacheConfig, CacheMode, CacheStatistics};
 use crate::cmd::{Arg, CmdRef};
+use crate::known_commands::{Access, KeyPositions, KnownCommand};
 use crate::{FromRedisValue, Pipeline, PushKind, Value};
 use std::cmp::min;
 use std::ops::Add;
@@ -178,14 +179,14 @@ impl CacheManager {
     fn process_multi_key_arguments<'a>(
         &self,
         cmd: CmdRef<'a>,
-        is_json_command: bool,
+        has_trailing_path: bool,
         single_command_name: &[u8],
         commands: &mut Vec<(usize, MultipleCachedCommandPart<'a>)>,
         response: &mut Vec<Value>,
         tail_args: &mut Vec<&'a [u8]>,
     ) {
         let mut arguments = self.extract_simple_arguments(cmd);
-        let json_path_key = is_json_command
+        let json_path_key = has_trailing_path
             .then(|| arguments.pop().inspect(|k| tail_args.push(k)))
             .flatten();
         let mut key_test_buffer: Vec<u8> = Vec::new();
@@ -221,20 +222,20 @@ impl CacheManager {
     fn handle_multi_key_command<'a>(
         &self,
         cmd: CmdRef<'a>,
-        command_name_str: &'a str,
-        single_command_name: &[u8],
+        command: KnownCommand,
+        single_command: KnownCommand,
         client_side_expire: Instant,
     ) -> PrepCacheItem<'a> {
         let mut commands = Vec::new();
         let mut tail_args: Vec<&'a [u8]> = Vec::new();
         let mut response = Vec::new();
 
-        let is_json_command = command_name_str.starts_with("JSON");
+        let has_trailing_path = command.key_positions() == KeyPositions::AllExceptLast;
 
         self.process_multi_key_arguments(
             cmd,
-            is_json_command,
-            single_command_name,
+            has_trailing_path,
+            single_command.name_parts().0.as_bytes(),
             &mut commands,
             &mut response,
             &mut tail_args,
@@ -245,7 +246,7 @@ impl CacheManager {
         }
 
         PrepCacheItem::NotCached(CacheableCommand::Multiple {
-            command_name: command_name_str,
+            command_name: command.name_parts().0,
             commands,
             response,
             client_side_expire,
@@ -295,27 +296,25 @@ impl CacheManager {
             return PrepCacheItem::NotCacheable;
         }
 
-        let command_name = match cmd.arg_idx(0) {
-            Some(name) => name,
-            None => return PrepCacheItem::NotCacheable,
+        let Some(command) = cmd
+            .arg_idx(0)
+            .and_then(|name| KnownCommand::from_parts(name, cmd.arg_idx(1)))
+        else {
+            return PrepCacheItem::NotCacheable;
         };
 
-        let client_side_expire = self.calculate_expiration_time(cmd);
-
-        if let Some((command_name_str, single_command_name)) = is_multi_key(command_name) {
-            return self.handle_multi_key_command(
+        match command.access() {
+            Access::Cached => {
+                self.handle_single_key_command(cmd, self.calculate_expiration_time(cmd))
+            }
+            Access::CachedPerKey(single) => self.handle_multi_key_command(
                 cmd,
-                command_name_str,
-                single_command_name,
-                client_side_expire,
-            );
+                command,
+                single,
+                self.calculate_expiration_time(cmd),
+            ),
+            Access::ReadOnly | Access::Write => PrepCacheItem::NotCacheable,
         }
-
-        if crate::commands::is_cachable_cmd(command_name) {
-            return self.handle_single_key_command(cmd, client_side_expire);
-        }
-
-        PrepCacheItem::NotCacheable
     }
 
     /// Creates new Pipeline and stores enough information in CacheablePipeline
@@ -359,17 +358,6 @@ impl CacheManager {
             transaction_mode,
         };
         (cp, packed_pipeline, pipeline_response_counts)
-    }
-}
-
-/// Checks if the given command is cacheable and supports multiple keys.
-/// If the command is cacheable, it returns a tuple containing the command name as a string
-/// and the single variant of the command (e.g., "MGET" maps to "GET").
-fn is_multi_key(command_name: &[u8]) -> Option<(&'static str, &'static [u8])> {
-    match command_name {
-        b"MGET" => Some(("MGET", b"GET")),
-        b"JSON.MGET" => Some(("JSON.MGET", b"JSON.GET")),
-        _ => None,
     }
 }
 
@@ -521,6 +509,52 @@ mod tests {
         assert!(matches!(
             cache_manager.get_cached_cmd(CmdRef::from_cmd(&mget)),
             PrepCacheItem::Cached(Value::Array(values)) if values == vec![Value::Int(2)]
+        ));
+    }
+
+    #[test]
+    fn test_typed_and_manual_commands_share_an_entry() {
+        let cache_manager = CacheManager::new(CacheConfig::new());
+        let expire = Instant::now().add(Duration::from_secs(10));
+
+        let typed_get = Cmd::get("key");
+        let PrepCacheItem::NotCached(CacheableCommand::Single(scc)) =
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&typed_get))
+        else {
+            panic!("GET must be cacheable and not cached yet");
+        };
+        cache_manager.insert(
+            scc.redis_key,
+            scc.cmd_key,
+            scc.cmd_args,
+            Value::Int(2),
+            expire,
+            &Value::Nil,
+            scc.invalidation_count,
+        );
+
+        let manual_get = crate::cmd("GET").arg("key").clone();
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&manual_get)),
+            PrepCacheItem::Cached(Value::Int(2))
+        ));
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&typed_get)),
+            PrepCacheItem::Cached(Value::Int(2))
+        ));
+
+        // Names are matched without regard to case.
+        let lowercase_get = crate::cmd("get").arg("key").clone();
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&lowercase_get)),
+            PrepCacheItem::NotCached(_)
+        ));
+
+        // The same arguments under a different command must not share the entry.
+        let strlen = Cmd::strlen("key");
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&strlen)),
+            PrepCacheItem::NotCached(_)
         ));
     }
 

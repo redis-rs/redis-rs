@@ -671,6 +671,56 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn typed_commands_have_the_same_args_as_manual_ones() {
+        let mut typed = Pipeline::new();
+        typed
+            .get("key")
+            .set("key", "value")
+            .object_encoding("key")
+            .client_getname()
+            .bit_and("dst", &["a", "b"]);
+
+        let mut manual = Pipeline::new();
+        manual
+            .cmd("GET")
+            .arg("key")
+            .cmd("SET")
+            .arg("key")
+            .arg("value")
+            .cmd("OBJECT")
+            .arg("ENCODING")
+            .arg("key")
+            .cmd("CLIENT")
+            .arg("GETNAME")
+            .cmd("BITOP")
+            .arg("AND")
+            .arg("dst")
+            .arg(&["a", "b"]);
+
+        assert_eq!(typed.len(), manual.len());
+        assert_eq!(typed.get_packed_pipeline(), manual.get_packed_pipeline());
+
+        for (typed, manual) in typed.cmd_iter().zip(manual.cmd_iter()) {
+            assert_eq!(
+                typed.args_iter().len(),
+                manual.args_iter().len(),
+                "argument count changed for {typed:?}"
+            );
+            assert_eq!(
+                args_len(typed.args_iter(), typed.cursor().unwrap_or(0)),
+                args_len(manual.args_iter(), manual.cursor().unwrap_or(0)),
+                "argument length changed for {typed:?}"
+            );
+            assert_eq!(
+                typed.args_iter().collect::<Vec<_>>(),
+                manual.args_iter().collect::<Vec<_>>(),
+                "arguments changed for {typed:?}"
+            );
+            assert_eq!(typed.get_packed_command(), manual.get_packed_command());
+        }
+    }
+
     fn test_pipe() -> Pipeline {
         let mut pipeline = pipe();
         pipeline

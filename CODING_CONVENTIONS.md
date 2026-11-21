@@ -15,6 +15,8 @@ Be sure to also read the [contribution docs](CONTRIBUTING.md) and [development d
 
 * If a Rust argument should always translate into a single Redis argument, use `ToSingleRedisArg` instead of `ToRedisArgs`.
 
+* Every typed command needs a row in the `known_commands!` table in `redis/src/known_commands/mod.rs`, which describes how it is routed in a cluster and whether it is cached.
+
 ## Tests
 
 * Don't use `.expect()`/`.expect_err()`. The contained messages don't contribute value. Use plain `unwrap()`/`unwrap_err()` instead.
