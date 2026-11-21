@@ -495,9 +495,9 @@ known_commands! {
     Sync => "SYNC": Write, Keyless(HashFirstArgument);
     Tfcall => "TFCALL": Write, Keyless(Random);
     Tfcallasync => "TFCALLASYNC": Write, Keyless(Random);
-    TfunctionDelete => "TFUNCTION" "DELETE": Write, Keyless(HashFirstArgument);
-    TfunctionList => "TFUNCTION" "LIST": Write, Keyless(HashFirstArgument);
-    TfunctionLoad => "TFUNCTION" "LOAD": Write, Keyless(HashFirstArgument);
+    TfunctionDelete => "TFUNCTION" "DELETE": Write, Keyless(Random);
+    TfunctionList => "TFUNCTION" "LIST": Write, Keyless(Random);
+    TfunctionLoad => "TFUNCTION" "LOAD": Write, Keyless(Random);
     Time => "TIME": ReadOnly, Keyless(Random);
     Touch => "TOUCH": ReadOnly, AllFrom(1), Aggregate(AggregateOp::Sum);
     Ttl => "TTL": ReadOnly, First;
