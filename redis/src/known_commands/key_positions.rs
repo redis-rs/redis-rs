@@ -96,10 +96,6 @@ pub(crate) enum Keyless {
     /// connection (`PSUBSCRIBE`, `PUNSUBSCRIBE`) have to land on one deterministic node, and the
     /// search commands (`FT.SEARCH`, ...) are sent to the node of their index name.
     PinnedByFirstArgument,
-    /// To the node of the slot of the command's first argument, if it has one, which isn't a
-    /// key. This is how the command was routed before its key layout was described.
-    // TODO: remove, the commands should go to a random node.
-    HashFirstArgument,
     /// The command can't be routed automatically.
     Undefined,
 }

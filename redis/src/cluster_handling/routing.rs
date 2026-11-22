@@ -680,7 +680,7 @@ impl RoutingInfo {
             KeyPositions::Keyless(Keyless::Undefined) => None,
 
             // A command without its first argument goes to a random node.
-            KeyPositions::Keyless(Keyless::PinnedByFirstArgument | Keyless::HashFirstArgument)
+            KeyPositions::Keyless(Keyless::PinnedByFirstArgument)
             | KeyPositions::First
             | KeyPositions::FirstTwo
             | KeyPositions::AllFrom(1)
@@ -1246,7 +1246,9 @@ mod tests_routing {
     #[test]
     fn test_keyless_commands_are_not_routed_by_their_arguments() {
         for command in [
-            cmd("ECHO").arg("message"),
+            cmd("HELLO").arg("3"),
+            cmd("SENTINEL").arg("MASTER").arg("name"),
+            cmd("CLIENT").arg("TRACKING").arg("ON"),
             cmd("TFUNCTION").arg("LIST").arg("lib"),
             cmd("TFCALL").arg("lib.fn").arg("1").arg("key"),
         ] {
