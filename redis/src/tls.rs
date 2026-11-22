@@ -103,7 +103,7 @@ impl std::fmt::Debug for TlsCertificates {
 /// cannot be applied to it.
 #[cfg(all(
     any(feature = "tls-rustls", feature = "tls-native-tls"),
-    feature = "sentinel"
+    any(feature = "sentinel", feature = "cluster")
 ))]
 #[derive(Clone)]
 pub(crate) enum TlsSource {
@@ -114,7 +114,7 @@ pub(crate) enum TlsSource {
 
 #[cfg(all(
     any(feature = "tls-rustls", feature = "tls-native-tls"),
-    feature = "sentinel"
+    any(feature = "sentinel", feature = "cluster")
 ))]
 impl TlsSource {
     pub(crate) fn conn_params(&self) -> RedisResult<TlsConnParams> {
