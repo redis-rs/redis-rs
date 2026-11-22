@@ -221,3 +221,57 @@ fn insecure_address_is_rejected_when_connecting() {
     assert!(err.to_string().contains("insecure connection"), "{err}");
     assert!(!called.load(Ordering::SeqCst));
 }
+
+#[cfg(feature = "sentinel")]
+mod sentinel {
+    use super::*;
+    use redis::sentinel::{SentinelClientBuilder, SentinelServerType};
+
+    fn tls_sentinel(port: u16, insecure: bool) -> redis::ConnectionAddr {
+        redis::ConnectionAddr::TcpTls {
+            host: "127.0.0.1".into(),
+            port,
+            insecure,
+            tls_params: None,
+        }
+    }
+
+    /// An `#insecure` sentinel address would replace the verifier, so it is rejected.
+    #[test]
+    fn insecure_sentinel_is_rejected() {
+        let (config, _) = rejecting_config();
+        let Err(err) = SentinelClientBuilder::new(
+            [tls_sentinel(26379, true)],
+            "master1",
+            SentinelServerType::Master,
+        )
+        .unwrap()
+        .set_client_to_sentinel_rustls_config(config)
+        .build() else {
+            panic!("an insecure sentinel must be rejected");
+        };
+        assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig);
+        assert!(err.to_string().contains("insecure connection"), "{err}");
+    }
+
+    /// The verifier of the configuration is consulted when the sentinel is contacted.
+    #[test]
+    fn sentinel_connection_uses_the_custom_config() {
+        let addr = start_tls_server();
+        let (config, called) = rejecting_config();
+        let mut client = SentinelClientBuilder::new(
+            [tls_sentinel(addr.port(), false)],
+            "master1",
+            SentinelServerType::Master,
+        )
+        .unwrap()
+        .set_client_to_sentinel_rustls_config(config)
+        .build()
+        .unwrap();
+
+        let Err(err) = client.get_client() else {
+            panic!("the verifier rejects every certificate");
+        };
+        assert_rejected_by_verifier(err, &called);
+    }
+}
