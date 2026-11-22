@@ -55,12 +55,15 @@ use crate::tls::NativeTlsParams;
 #[derive(Clone, Debug)]
 pub struct TlsConnParams(TlsConnParamsInner);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[cfg_attr(
     not(any(feature = "tls-rustls", feature = "tls-native-tls")),
     allow(dead_code)
 )]
 enum TlsConnParamsInner {
+    /// A caller-built configuration that is used as it is.
+    #[cfg(feature = "tls-rustls")]
+    Custom(Arc<rustls::ClientConfig>),
     Builder(TlsBuilderOptions),
 }
 
@@ -95,6 +98,18 @@ impl From<TlsBuilderOptions> for TlsConnParams {
     }
 }
 
+impl std::fmt::Debug for TlsConnParamsInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The configuration may hold a client key through its certificate resolver, so it is
+            // never printed.
+            #[cfg(feature = "tls-rustls")]
+            Self::Custom(_) => f.debug_tuple("Custom").field(&"<redacted>").finish(),
+            Self::Builder(options) => f.debug_tuple("Builder").field(options).finish(),
+        }
+    }
+}
+
 impl std::fmt::Debug for TlsBuilderOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut f = f.debug_struct("TlsBuilderOptions");
@@ -124,16 +139,23 @@ impl std::fmt::Debug for TlsBuilderOptions {
 
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 impl TlsConnParams {
-    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    pub(crate) fn set_danger_accept_invalid_hostnames(&mut self, insecure: bool) {
-        let TlsConnParamsInner::Builder(options) = &mut self.0;
-        options.danger_accept_invalid_hostnames = insecure;
+    /// Parameters that use a caller-built configuration as it is.
+    #[cfg(feature = "tls-rustls")]
+    pub(crate) fn custom(config: Arc<rustls::ClientConfig>) -> Self {
+        Self(TlsConnParamsInner::Custom(config))
     }
 
+    /// A custom configuration has no such setting, so this leaves it as it is: its verifier alone
+    /// decides what is trusted, which can only be stricter than accepting invalid hostnames.
     #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    pub(crate) fn danger_accept_invalid_hostnames(&self) -> bool {
-        let TlsConnParamsInner::Builder(options) = &self.0;
-        options.danger_accept_invalid_hostnames
+    pub(crate) fn set_danger_accept_invalid_hostnames(&mut self, insecure: bool) {
+        match &mut self.0 {
+            #[cfg(feature = "tls-rustls")]
+            TlsConnParamsInner::Custom(_) => {}
+            TlsConnParamsInner::Builder(options) => {
+                options.danger_accept_invalid_hostnames = insecure;
+            }
+        }
     }
 }
 
@@ -148,7 +170,25 @@ impl TlsConnParams {
 pub(crate) fn create_native_tls_connector_builder(
     insecure: bool,
     tls_params: Option<TlsConnParams>,
-) -> native_tls::TlsConnectorBuilder {
+) -> RedisResult<native_tls::TlsConnectorBuilder> {
+    // A custom rustls configuration cannot be honoured here. Falling back to the system trust
+    // store would silently change what the caller asked to be trusted, so fail instead.
+    let (native_tls_params, danger_accept_invalid_hostnames) = match tls_params.map(|p| p.0) {
+        None => (None, false),
+        #[cfg(feature = "tls-rustls")]
+        Some(TlsConnParamsInner::Custom(_)) => {
+            fail!((
+                ErrorKind::InvalidClientConfig,
+                "A custom rustls ClientConfig cannot be used with a native-tls connection."
+            ));
+        }
+        Some(TlsConnParamsInner::Builder(TlsBuilderOptions {
+            native_tls_params,
+            danger_accept_invalid_hostnames,
+            ..
+        })) => (native_tls_params, danger_accept_invalid_hostnames),
+    };
+
     let mut builder = native_tls::TlsConnector::builder();
 
     if insecure {
@@ -156,24 +196,17 @@ pub(crate) fn create_native_tls_connector_builder(
             .danger_accept_invalid_certs(true)
             .danger_accept_invalid_hostnames(true)
             .use_sni(false);
-        return builder;
+        return Ok(builder);
     }
 
-    let Some(tls_params) = tls_params else {
-        return builder;
-    };
+    builder.danger_accept_invalid_hostnames(danger_accept_invalid_hostnames);
 
-    builder.danger_accept_invalid_hostnames(tls_params.danger_accept_invalid_hostnames());
-
-    let TlsConnParamsInner::Builder(TlsBuilderOptions {
-        native_tls_params, ..
-    }) = tls_params.0;
     let Some(NativeTlsParams {
         identity,
         root_certs,
     }) = native_tls_params
     else {
-        return builder;
+        return Ok(builder);
     };
 
     if let Some(identity) = identity {
@@ -189,7 +222,7 @@ pub(crate) fn create_native_tls_connector_builder(
         }
     }
 
-    builder
+    Ok(builder)
 }
 
 static DEFAULT_PORT: u16 = 6379;
@@ -269,7 +302,9 @@ pub enum ConnectionAddr {
         /// vulnerability to man-in-the-middle attacks.
         insecure: bool,
 
-        /// TLS certificates and client key.
+        /// TLS settings: the certificates and client key to use, or a caller-built rustls
+        /// configuration. These cannot be constructed directly, they are created by the
+        /// TLS settings given to the client and builder APIs, such as `Client::build_with_tls`.
         tls_params: Option<TlsConnParams>,
     },
     /// Format for this is the path to the unix socket.
@@ -331,6 +366,10 @@ impl ConnectionAddr {
     /// verification is not used, any valid certificate for any site will be
     /// trusted for use from any other. This introduces a significant
     /// vulnerability to man-in-the-middle attacks.
+    ///
+    /// This has no effect when the address carries a custom rustls `ClientConfig` (see
+    /// `Client::build_with_rustls_config`): the verifier of that configuration decides what is
+    /// trusted, including hostname checks, so verification can only be stricter than requested.
     #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
     pub fn set_danger_accept_invalid_hostnames(&mut self, insecure: bool) {
         if let Self::TcpTls { tls_params, .. } = self {
@@ -1057,7 +1096,7 @@ impl ActualConnection {
                 ref tls_params,
             } => {
                 let tls_connector =
-                    create_native_tls_connector_builder(insecure, tls_params.clone()).build()?;
+                    create_native_tls_connector_builder(insecure, tls_params.clone())?.build()?;
                 let addr = (host.as_str(), port);
                 let tls = match timeout {
                     None => {
@@ -1117,7 +1156,7 @@ impl ActualConnection {
                 let host: &str = host;
                 let config = create_rustls_config(insecure, tls_params.clone())?;
                 let conn = rustls::ClientConnection::new(
-                    Arc::new(config),
+                    config,
                     rustls::pki_types::ServerName::try_from(host)?.to_owned(),
                 )?;
                 let reader = match timeout {
@@ -1286,18 +1325,31 @@ pub fn invalidate_cert_bundle() {
 pub(crate) fn create_rustls_config(
     insecure: bool,
     tls_params: Option<TlsConnParams>,
-) -> RedisResult<rustls::ClientConfig> {
+) -> RedisResult<Arc<rustls::ClientConfig>> {
+    let builder_options = match tls_params.map(|params| params.0) {
+        // A caller-built configuration is used as it is; the caller's verifier decides what is
+        // trusted, so a flag that would replace the verifier cannot apply.
+        Some(TlsConnParamsInner::Custom(custom_config)) => {
+            if insecure {
+                fail!((
+                    ErrorKind::InvalidClientConfig,
+                    crate::tls::CUSTOM_CONFIG_INSECURE
+                ));
+            }
+            return Ok(custom_config);
+        }
+        Some(TlsConnParamsInner::Builder(options)) => Some(options),
+        None => None,
+    };
+
     // Building the default root store is expensive when the native store is enabled, since
     // `load_native_certs` rescans the system trust store (~20ms). It is only consulted when the
     // connection actually verifies certificates - with `insecure` the verifier is replaced by
     // `NoCertificateVerification` below - and when the caller didn't supply a store of its own,
     // so it is built lazily to avoid paying for it on every connection that ignores it.
-    let has_custom_root_store = tls_params.as_ref().is_some_and(|params| {
-        let TlsConnParamsInner::Builder(TlsBuilderOptions {
-            root_cert_store, ..
-        }) = &params.0;
-        root_cert_store.is_some()
-    });
+    let has_custom_root_store = builder_options
+        .as_ref()
+        .is_some_and(|options| options.root_cert_store.is_some());
     let load_default_root_store = !insecure && !has_custom_root_store;
 
     #[allow(unused_mut)]
@@ -1312,14 +1364,14 @@ pub(crate) fn create_rustls_config(
     }
 
     let config = rustls::ClientConfig::builder();
-    let config = if let Some(tls_params) = tls_params {
+    let config = if let Some(options) = builder_options {
         #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-        let danger_accept_invalid_hostnames = tls_params.danger_accept_invalid_hostnames();
-        let TlsConnParamsInner::Builder(TlsBuilderOptions {
+        let danger_accept_invalid_hostnames = options.danger_accept_invalid_hostnames;
+        let TlsBuilderOptions {
             client_tls_params,
             root_cert_store,
             ..
-        }) = tls_params.0;
+        } = options;
         let root_cert_store = root_cert_store.unwrap_or(root_store);
         let config_builder = config.with_root_certificates(root_cert_store.clone());
 
@@ -1400,7 +1452,7 @@ pub(crate) fn create_rustls_config(
                     supported: crypto_provider.signature_verification_algorithms,
                 }));
 
-            Ok(config)
+            Ok(Arc::new(config))
         }
         (true, false) => {
             fail!((
@@ -1408,7 +1460,7 @@ pub(crate) fn create_rustls_config(
                 "Cannot create insecure client without tls-rustls-insecure feature"
             ));
         }
-        _ => Ok(config),
+        _ => Ok(Arc::new(config)),
     }
 }
 
