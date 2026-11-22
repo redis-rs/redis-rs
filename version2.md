@@ -611,6 +611,7 @@ Cluster routing has been updated for commands that fan out or use a non-default 
 * `MIGRATE` is now routed by the migrated key (argument 3) instead of the target host (argument 1).
 * `WAITAOF` responses are now aggregated element-wise with `MIN`, returning a single two-element array instead of a per-node map.
 * `XINFO HELP` is now treated as read-only, so it may be served by a replica when reading from replicas is enabled.
+* Most remaining commands without keys are now sent to **a random node** when they have arguments, instead of to the node of the slot of their first argument. This affects `HELLO`, `HOTKEYS`, `SWAPDB`, `FAILOVER`, `TFUNCTION`, `SENTINEL ...`, and sub-commands such as `ACL CAT`, `CLIENT TRACKING`, `CLIENT NO-EVICT`, `CLUSTER FORGET`, `CLUSTER REPLICATE`, `COMMAND DOCS` and `COMMAND INFO`. Pattern subscriptions and search queries are still routed by their first argument. Use `route_command` to send commands that change or read the state of a single node to a chosen node.
 
 **Migration:** Cluster clients that relied on these commands targeting a single node should expect requests to be sent to multiple nodes and, for `WAITAOF`, the aggregated reply shape described above. If you'd like to maintain the old behavior, you must use `route_command` with explicit routing behavior.
 
