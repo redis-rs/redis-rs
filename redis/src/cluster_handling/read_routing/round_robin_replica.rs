@@ -49,14 +49,20 @@ impl ReadRoutingStrategy for RoundRobinReplicaStrategy {
                 slots.insert(start, end, Arc::clone(&counter));
             }
         }
-        let mut state = self.state.write().expect("Lock poisoned");
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.slots = slots;
     }
 
     fn route_read<'a>(&self, candidates: &ReadCandidates<'a>) -> &'a NodeAddress {
         let slot = candidates.slot();
         let idx = {
-            let state = self.state.read().expect("Lock poisoned");
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state
                 .slots
                 .get(slot)

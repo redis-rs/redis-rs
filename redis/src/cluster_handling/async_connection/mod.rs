@@ -1106,7 +1106,9 @@ where
             return;
         };
         let mut pipelines = {
-            let tracker = tracker.lock().unwrap();
+            let tracker = tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             subscription_pipelines(&tracker, slot_map, self.routing_strategy.as_deref())
         };
 
@@ -1124,7 +1126,9 @@ where
         };
         let read_guard = self.conn_lock.read().await;
         let subscription_pipe = subscriptions_for_node(
-            &tracker.lock().unwrap(),
+            &tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
             &read_guard.1,
             reconnected_addr,
             self.routing_strategy.as_deref(),
