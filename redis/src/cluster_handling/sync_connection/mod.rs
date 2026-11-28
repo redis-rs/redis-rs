@@ -62,7 +62,7 @@
 //! });
 //! let _: redis::Value = connection.route_command(&redis::cmd("PING"), routing_info).unwrap();
 //! ```
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::HashSet;
 use std::thread;
 use std::time::Duration;
@@ -382,6 +382,8 @@ where
     ///
     /// A write that fails, including by timing out, closes the connection, and callers must
     /// reconnect.
+    ///
+    /// A node connection the timeout can't be set on is closed, and reconnected on next use.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> RedisResult<()> {
         // Check if duration is valid before updating local value.
         if dur.is_some() && dur.unwrap().is_zero() {
@@ -391,12 +393,12 @@ where
             )));
         }
 
-        let mut t = self.write_timeout.borrow_mut();
-        *t = dur;
-        let connections = self.connections.borrow();
-        for conn in connections.values() {
-            conn.set_write_timeout(dur)?;
-        }
+        *self.write_timeout.borrow_mut() = dur;
+        // A connection that can't take the timeout is dropped rather than left with the old one.
+        // Its node reconnects on next use, and new connections get the timeout set above.
+        self.connections
+            .borrow_mut()
+            .retain(|_, conn| conn.set_write_timeout(dur).is_ok());
         Ok(())
     }
 
@@ -405,6 +407,8 @@ where
     /// If the provided value is `None`, then `recv_response` call will
     /// block indefinitely. It is an error to pass the zero `Duration` to this
     /// method.
+    ///
+    /// A node connection the timeout can't be set on is closed, and reconnected on next use.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> RedisResult<()> {
         // Check if duration is valid before updating local value.
         if dur.is_some() && dur.unwrap().is_zero() {
@@ -414,12 +418,12 @@ where
             )));
         }
 
-        let mut t = self.read_timeout.borrow_mut();
-        *t = dur;
-        let connections = self.connections.borrow();
-        for conn in connections.values() {
-            conn.set_read_timeout(dur)?;
-        }
+        *self.read_timeout.borrow_mut() = dur;
+        // A connection that can't take the timeout is dropped rather than left with the old one.
+        // Its node reconnects on next use, and new connections get the timeout set above.
+        self.connections
+            .borrow_mut()
+            .retain(|_, conn| conn.set_read_timeout(dur).is_ok());
         Ok(())
     }
 
@@ -1008,9 +1012,11 @@ where
         // vector (e.g., results[10] = response).
         let mut results = vec![Value::Nil; cmds.len()];
 
-        let to_retry = self
-            .send_all_commands(cmds)
-            .and_then(|node_cmds| self.recv_all_commands(&mut results, &node_cmds))?;
+        let to_retry = {
+            let mut connections = PipelineConnections::new(self.connections.borrow_mut());
+            let node_cmds = self.send_all_commands(&mut connections, cmds)?;
+            self.recv_all_commands(&mut connections, &mut results, &node_cmds)?
+        };
 
         if to_retry.is_empty() {
             return Ok(results);
@@ -1031,13 +1037,17 @@ where
     }
 
     // Build up a pipeline per node, then send it
-    fn send_all_commands(&self, cmds: &[Cmd]) -> RedisResult<Vec<NodeCmd>> {
-        let mut connections = self.connections.borrow_mut();
-
+    fn send_all_commands(
+        &self,
+        connections: &mut PipelineConnections<'_, C>,
+        cmds: &[Cmd],
+    ) -> RedisResult<Vec<NodeCmd>> {
         let node_cmds = self.map_cmds_to_nodes(cmds)?;
         for nc in &node_cmds {
-            self.get_connection_by_addr(&mut connections, &nc.addr)?
-                .send_packed_command(&nc.pipe)?;
+            let conn = self.get_connection_by_addr(&mut connections.connections, &nc.addr)?;
+            // Even a failed write may have sent part of the pipeline.
+            connections.unread.push(nc.addr.clone());
+            conn.send_packed_command(&nc.pipe)?;
         }
         Ok(node_cmds)
     }
@@ -1045,17 +1055,17 @@ where
     // Receive from each node, keeping track of which commands need to be retried.
     fn recv_all_commands(
         &self,
+        connections: &mut PipelineConnections<'_, C>,
         results: &mut [Value],
         node_cmds: &[NodeCmd],
     ) -> RedisResult<Vec<usize>> {
         let mut to_retry = Vec::new();
-        let mut connections = self.connections.borrow_mut();
         let mut first_err = None;
 
         for nc in node_cmds {
             // The replies can only come from the connection the commands were written to, so
             // don't reconnect here: a new connection would never receive them.
-            let Some(conn) = connections.get_mut(&nc.addr) else {
+            let Some(conn) = connections.connections.get_mut(&nc.addr) else {
                 first_err = first_err.or(Some(RedisError::from((
                     ErrorKind::Io,
                     "Connection to node was lost before reading its pipeline replies",
@@ -1079,6 +1089,8 @@ where
                     Err(err) => first_err = first_err.or(Some(err)),
                 }
             }
+            // Every reply was read, or the connection closed and took the rest with it.
+            connections.unread.retain(|addr| *addr != nc.addr);
         }
         match first_err {
             Some(err) => Err(err),
@@ -1178,6 +1190,36 @@ impl<C: Connect + ConnectionLike> ConnectionLike for ClusterConnection<C> {
             }
         }
         true
+    }
+}
+
+/// The connections a cluster pipeline runs on, and the nodes it wrote to whose replies it hasn't
+/// read yet.
+///
+/// A pipeline that stops early, e.g. because a later node can't be reached, leaves its replies
+/// queued on the connections it already wrote to, and the next command on one of them would read
+/// such a reply as its own. So when this is dropped, the connections with unread replies are
+/// removed from the cache, like a connection is closed when a write to it fails, and the next
+/// command to their nodes reconnects.
+struct PipelineConnections<'a, C> {
+    connections: RefMut<'a, HashMap<NodeAddress, C>>,
+    unread: Vec<NodeAddress>,
+}
+
+impl<'a, C> PipelineConnections<'a, C> {
+    fn new(connections: RefMut<'a, HashMap<NodeAddress, C>>) -> Self {
+        Self {
+            connections,
+            unread: Vec::new(),
+        }
+    }
+}
+
+impl<C> Drop for PipelineConnections<'_, C> {
+    fn drop(&mut self) {
+        for addr in &self.unread {
+            self.connections.remove(addr);
+        }
     }
 }
 
