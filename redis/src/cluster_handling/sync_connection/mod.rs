@@ -382,6 +382,8 @@ where
     ///
     /// A write that fails, including by timing out, closes the connection, and callers must
     /// reconnect.
+    ///
+    /// A node connection the timeout can't be set on is closed, and reconnected on next use.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> RedisResult<()> {
         // Check if duration is valid before updating local value.
         if dur.is_some() && dur.unwrap().is_zero() {
@@ -391,12 +393,12 @@ where
             )));
         }
 
-        let mut t = self.write_timeout.borrow_mut();
-        *t = dur;
-        let connections = self.connections.borrow();
-        for conn in connections.values() {
-            conn.set_write_timeout(dur)?;
-        }
+        *self.write_timeout.borrow_mut() = dur;
+        // A connection that can't take the timeout is dropped rather than left with the old one.
+        // Its node reconnects on next use, and new connections get the timeout set above.
+        self.connections
+            .borrow_mut()
+            .retain(|_, conn| conn.set_write_timeout(dur).is_ok());
         Ok(())
     }
 
@@ -405,6 +407,8 @@ where
     /// If the provided value is `None`, then `recv_response` call will
     /// block indefinitely. It is an error to pass the zero `Duration` to this
     /// method.
+    ///
+    /// A node connection the timeout can't be set on is closed, and reconnected on next use.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> RedisResult<()> {
         // Check if duration is valid before updating local value.
         if dur.is_some() && dur.unwrap().is_zero() {
@@ -414,12 +418,12 @@ where
             )));
         }
 
-        let mut t = self.read_timeout.borrow_mut();
-        *t = dur;
-        let connections = self.connections.borrow();
-        for conn in connections.values() {
-            conn.set_read_timeout(dur)?;
-        }
+        *self.read_timeout.borrow_mut() = dur;
+        // A connection that can't take the timeout is dropped rather than left with the old one.
+        // Its node reconnects on next use, and new connections get the timeout set above.
+        self.connections
+            .borrow_mut()
+            .retain(|_, conn| conn.set_read_timeout(dur).is_ok());
         Ok(())
     }
 
