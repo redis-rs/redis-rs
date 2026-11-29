@@ -8,7 +8,9 @@ use redis::cluster_routing::*;
 use redis::{AsyncCommands, RedisError, caching::CacheConfig};
 #[cfg(feature = "json")]
 use redis_test::server::Module;
-use redis_test::{REDIS_CE_7_2, TestContext, TestContextBuilder, run_test_if_version_supported};
+use redis_test::{
+    REDIS_CE_7_0, REDIS_CE_7_2, TestContext, TestContextBuilder, run_test_if_version_supported,
+};
 #[cfg(feature = "json")]
 use serde_json::json;
 use std::collections::HashMap;
@@ -1255,4 +1257,87 @@ async fn test_cache_is_cleared_on_flush(flush_all: bool) {
     assert_eq!(val, None);
     assert_hit!(&con, 2);
     assert_miss!(&con, 4);
+}
+
+// The keys of ZINTER and friends follow their count, so their reply used to be cached under the
+// count, where no invalidation of a key they read ever reached it.
+#[async_test]
+async fn test_cache_evicts_reply_of_a_command_that_lists_its_keys_after_their_count(
+    test_with_optin: bool,
+) {
+    // SINTERCARD and ZINTERCARD were added in Redis 7.0.
+    let ctx = run_test_if_version_supported!(REDIS_CE_7_0);
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let cache_config = if test_with_optin {
+        CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn)
+    } else {
+        CacheConfig::default()
+    };
+    let mut other_con = ctx.async_connection().await.unwrap();
+
+    for name in ["SINTERCARD", "ZDIFF", "ZINTER", "ZINTERCARD", "ZUNION"] {
+        let set = if name == "SINTERCARD" { "SADD" } else { "ZADD" };
+        let members: &[&str] = if name == "SINTERCARD" {
+            &["a", "b"]
+        } else {
+            &["1", "a", "2", "b"]
+        };
+        let _: () = get_pipe(true)
+            .cmd("FLUSHDB")
+            .ignore()
+            .cmd(set)
+            .arg("key_1")
+            .arg(members)
+            .ignore()
+            .cmd(set)
+            .arg("key_2")
+            .arg(members)
+            .ignore()
+            .query_async(&mut other_con)
+            .await
+            .unwrap();
+        let mut con = ctx
+            .async_connection_with_cache_config(cache_config)
+            .await
+            .unwrap();
+        let cmd = get_cmd(name, test_with_optin)
+            .arg(2)
+            .arg(&["key_1", "key_2"])
+            .take();
+        let uncached_cmd = redis::cmd(name).arg(2).arg(&["key_1", "key_2"]).take();
+
+        let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
+        let expected: redis::Value = uncached_cmd.query_async(&mut other_con).await.unwrap();
+        assert_eq!(reply, expected, "{name}");
+        let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
+        assert_eq!(reply, expected, "{name}");
+        assert_hit!(&con, 1);
+        assert_miss!(&con, 1);
+
+        // Writing the first key of the command must evict its reply.
+        let _: () = redis::cmd(set)
+            .arg("key_1")
+            .arg(if set == "SADD" {
+                &["c"][..]
+            } else {
+                &["3", "c"][..]
+            })
+            .query_async(&mut other_con)
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(50).into()).await; // Give time for push message to be received.
+
+        let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
+        let changed: redis::Value = uncached_cmd.query_async(&mut other_con).await.unwrap();
+        assert_ne!(
+            changed, expected,
+            "the write must change the reply of {name}"
+        );
+        assert_eq!(reply, changed, "{name} after its first key changed");
+        assert_hit!(&con, 1);
+        assert_miss!(&con, 2);
+    }
 }
