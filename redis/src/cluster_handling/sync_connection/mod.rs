@@ -1043,11 +1043,25 @@ where
         cmds: &[Cmd],
     ) -> RedisResult<Vec<NodeCmd>> {
         let node_cmds = self.map_cmds_to_nodes(cmds)?;
-        for nc in &node_cmds {
-            let conn = self.get_connection_by_addr(&mut connections.connections, &nc.addr)?;
-            // Even a failed write may have sent part of the pipeline.
-            connections.unread.push(nc.addr.clone());
-            conn.send_packed_command(&nc.pipe)?;
+        for (idx, nc) in node_cmds.iter().enumerate() {
+            let result = match self.get_connection_by_addr(&mut connections.connections, &nc.addr) {
+                Ok(conn) => {
+                    let result = conn.send_packed_command(&nc.pipe);
+                    // Even a failed write may have sent part of the pipeline, so the node is
+                    // recorded whether or not the write succeeds.
+                    connections.unread.push(nc.addr.clone());
+                    result
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                // The nodes written to before this one hold the replies to a full sub-pipeline.
+                // Read them, so that those connections are left in sync and kept rather than
+                // dropped by the guard and reconnected on next use.
+                let mut results = vec![Value::Nil; cmds.len()];
+                let _ = self.recv_all_commands(connections, &mut results, &node_cmds[..idx]);
+                return Err(err);
+            }
         }
         Ok(node_cmds)
     }
