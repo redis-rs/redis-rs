@@ -13,7 +13,7 @@
 //! # Requests sent to multiple nodes
 //! Some requests are split between nodes by their keys, like `MSET` or `DEL`, or sent to several
 //! nodes, like `FLUSHALL`, and their replies are combined according to the request's
-//! [`ResponsePolicy`](crate::cluster_routing::ResponsePolicy). An error from such a request might
+//! [`ResponsePolicy`]. An error from such a request might
 //! still mean that the request succeeded on some of the nodes.
 //!
 //! # Example
