@@ -301,6 +301,7 @@ implement_commands! {
     }
 
     /// Sets multiple keys to their values.
+    /// This request might be split between nodes in cluster mode, and an error might still mean that the request succeeded on some nodes.
     /// [Redis Docs](https://redis.io/commands/MSET)
     fn mset<K: ToRedisArgs, V: ToRedisArgs>(items: &'a [(K, V)]) -> (()) {
         cmd("MSET").arg(items).take()
@@ -358,6 +359,7 @@ implement_commands! {
 
     /// Delete one or more keys.
     /// Returns the number of keys deleted.
+    /// This request might be split between nodes in cluster mode, and an error might still mean that the request succeeded on some nodes.
     /// [Redis Docs](https://redis.io/commands/DEL)
     fn del<K: ToRedisArgs>(key: K) -> (usize) {
         cmd("DEL").arg(key).take()
@@ -494,6 +496,7 @@ implement_commands! {
 
     /// Unlink one or more keys. This is a non-blocking version of `DEL`.
     /// Returns number of keys unlinked.
+    /// This request might be split between nodes in cluster mode, and an error might still mean that the request succeeded on some nodes.
     /// [Redis Docs](https://redis.io/commands/UNLINK)
     fn unlink<K: ToRedisArgs>(key: K) -> (usize) {
         cmd("UNLINK").arg(key).take()
@@ -3110,6 +3113,7 @@ assert_eq!(invok_2_res, 5);
     /// ```text
     /// FLUSHALL
     /// ```
+    /// This request is sent to all the primaries in cluster mode, and an error might still mean that the request succeeded on some nodes.
     /// [Redis Docs](https://redis.io/commands/FLUSHALL)
     fn flushall<>() -> () {
         cmd("FLUSHALL").take()
@@ -3120,6 +3124,7 @@ assert_eq!(invok_2_res, 5);
     /// ```text
     /// FLUSHALL [ASYNC|SYNC]
     /// ```
+    /// This request is sent to all the primaries in cluster mode, and an error might still mean that the request succeeded on some nodes.
     /// [Redis Docs](https://redis.io/commands/FLUSHALL)
     fn flushall_options<>(options: &'a FlushAllOptions) -> () {
         cmd("FLUSHALL").arg(options).take()
@@ -3135,6 +3140,7 @@ assert_eq!(invok_2_res, 5);
     /// ```text
     /// FLUSHDB
     /// ```
+    /// This request is sent to all the primaries in cluster mode, and an error might still mean that the request succeeded on some nodes.
     /// [Redis Docs](https://redis.io/commands/FLUSHDB)
     fn flushdb<>() -> () {
         cmd("FLUSHDB").take()
@@ -3145,6 +3151,7 @@ assert_eq!(invok_2_res, 5);
     /// ```text
     /// FLUSHDB [ASYNC|SYNC]
     /// ```
+    /// This request is sent to all the primaries in cluster mode, and an error might still mean that the request succeeded on some nodes.
     /// [Redis Docs](https://redis.io/commands/FLUSHDB)
     fn flushdb_options<>(options: &'a FlushDbOptions) -> () {
         cmd("FLUSHDB").arg(options).take()
