@@ -8,7 +8,9 @@ use redis::cluster_routing::*;
 use redis::{AsyncCommands, RedisError, caching::CacheConfig};
 #[cfg(feature = "json")]
 use redis_test::server::Module;
-use redis_test::{REDIS_CE_7_2, TestContext, TestContextBuilder, run_test_if_version_supported};
+use redis_test::{
+    REDIS_CE_7_0, REDIS_CE_7_2, TestContext, TestContextBuilder, run_test_if_version_supported,
+};
 #[cfg(feature = "json")]
 use serde_json::json;
 use std::collections::HashMap;
@@ -1255,4 +1257,102 @@ async fn test_cache_is_cleared_on_flush(flush_all: bool) {
     assert_eq!(val, None);
     assert_hit!(&con, 2);
     assert_miss!(&con, 4);
+}
+
+// The keys of ZINTER and friends follow their count, so their reply used to be cached under the
+// count, where no invalidation of a key they read ever reached it.
+#[async_test]
+async fn test_cache_evicts_reply_of_a_command_that_lists_its_keys_after_their_count(
+    test_with_optin: bool,
+) {
+    // SINTERCARD and ZINTERCARD were added in Redis 7.0.
+    let ctx = run_test_if_version_supported!(REDIS_CE_7_0);
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let cache_config = if test_with_optin {
+        CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn)
+    } else {
+        CacheConfig::default()
+    };
+    let mut other_con = ctx.async_connection().await.unwrap();
+    // Each command, and a write to the first key it reads that changes its reply.
+    let cases: [(&[&str], &[&str]); 5] = [
+        (
+            &["SINTERCARD", "2", "set_1", "set_2"],
+            &["SADD", "set_1", "c"],
+        ),
+        (
+            &["ZDIFF", "2", "zset_1", "zset_2"],
+            &["ZADD", "zset_1", "1", "d"],
+        ),
+        (
+            &["ZINTER", "2", "zset_1", "zset_2"],
+            &["ZADD", "zset_1", "1", "c"],
+        ),
+        (
+            &["ZINTERCARD", "2", "zset_1", "zset_2"],
+            &["ZADD", "zset_1", "1", "c"],
+        ),
+        (
+            &["ZUNION", "2", "zset_1", "zset_2", "WITHSCORES"],
+            &["ZADD", "zset_1", "10", "a"],
+        ),
+    ];
+
+    for (args, change) in cases {
+        // The two keys hold different members, so that a write to the first one is visible in the
+        // reply of every one of these commands and not only in the cache.
+        let _: () = get_pipe(true)
+            .cmd("FLUSHDB")
+            .ignore()
+            .cmd("SADD")
+            .arg(&["set_1", "a", "b"])
+            .ignore()
+            .cmd("SADD")
+            .arg(&["set_2", "b", "c"])
+            .ignore()
+            .cmd("ZADD")
+            .arg(&["zset_1", "1", "a", "2", "b"])
+            .ignore()
+            .cmd("ZADD")
+            .arg(&["zset_2", "3", "b", "4", "c"])
+            .ignore()
+            .query_async(&mut other_con)
+            .await
+            .unwrap();
+        let mut con = ctx
+            .async_connection_with_cache_config(cache_config)
+            .await
+            .unwrap();
+        let cmd = get_cmd(args[0], test_with_optin).arg(&args[1..]).take();
+        let uncached_cmd = redis::cmd(args[0]).arg(&args[1..]).take();
+
+        let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
+        let expected: redis::Value = uncached_cmd.query_async(&mut other_con).await.unwrap();
+        assert_eq!(reply, expected, "{args:?}");
+        let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
+        assert_eq!(reply, expected, "{args:?}");
+        assert_hit!(&con, 1);
+        assert_miss!(&con, 1);
+
+        // Writing the first key of the command must evict its reply.
+        let _: () = redis::cmd(change[0])
+            .arg(&change[1..])
+            .query_async(&mut other_con)
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(50).into()).await; // Give time for push message to be received.
+
+        let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
+        let changed: redis::Value = uncached_cmd.query_async(&mut other_con).await.unwrap();
+        assert_ne!(
+            changed, expected,
+            "{change:?} must change the reply of {args:?}"
+        );
+        assert_eq!(reply, changed, "{args:?} after {change:?}");
+        assert_hit!(&con, 1);
+        assert_miss!(&con, 2);
+    }
 }
