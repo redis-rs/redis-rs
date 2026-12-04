@@ -40,6 +40,11 @@ use std::task::{self, Poll};
 use std::time::Duration;
 use tokio_util::codec::Decoder;
 
+#[cfg(not(feature = "tokio-comp"))]
+use smol::lock::Semaphore;
+#[cfg(feature = "tokio-comp")]
+use tokio::sync::Semaphore;
+
 // Senders which the result of a single request are sent through
 type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
@@ -672,7 +677,40 @@ impl Pipeline {
 #[derive(Clone, Debug)]
 struct ConcurrencyLimiter {
     limit: usize,
-    semaphore: Arc<async_lock::Semaphore>,
+    semaphore: Arc<Semaphore>,
+}
+
+#[cfg(feature = "tokio-comp")]
+type ConcurrencyLimiterPermit<'a> = tokio::sync::SemaphorePermit<'a>;
+
+#[cfg(not(feature = "tokio-comp"))]
+type ConcurrencyLimiterPermit<'a> = smol::lock::SemaphoreGuard<'a>;
+
+impl ConcurrencyLimiter {
+    async fn acquire(&self) -> ConcurrencyLimiterPermit<'_> {
+        #[cfg(feature = "tokio-comp")]
+        {
+            // Cannot fail unless semaphore.close() is called
+            self.semaphore.acquire().await.unwrap()
+        }
+
+        #[cfg(not(feature = "tokio-comp"))]
+        {
+            self.semaphore.acquire().await
+        }
+    }
+
+    fn try_acquire(&self) -> Option<ConcurrencyLimiterPermit<'_>> {
+        #[cfg(feature = "tokio-comp")]
+        {
+            self.semaphore.try_acquire().ok()
+        }
+
+        #[cfg(not(feature = "tokio-comp"))]
+        {
+            self.semaphore.try_acquire()
+        }
+    }
 }
 
 /// Permits a single pipeline can hold: capped at the connection `limit`.
@@ -690,7 +728,7 @@ fn build_concurrency_limiter(limit: Option<usize>) -> RedisResult<Option<Concurr
         ))),
         Some(n) => Ok(Some(ConcurrencyLimiter {
             limit: n,
-            semaphore: Arc::new(async_lock::Semaphore::new(n)),
+            semaphore: Arc::new(Semaphore::new(n)),
         })),
         None => Ok(None),
     }
@@ -941,7 +979,7 @@ impl MultiplexedConnection {
         let _permit = if cmd.skip_concurrency_limit {
             None
         } else if let Some(limiter) = &self.concurrency_limiter {
-            Some(limiter.semaphore.acquire().await)
+            Some(limiter.acquire().await)
         } else {
             None
         };
@@ -1008,9 +1046,9 @@ impl MultiplexedConnection {
         let _permits = if let Some(limiter) = &self.concurrency_limiter {
             let capacity = permit_vec_capacity(permit_count, limiter.limit);
             let mut permits = Vec::with_capacity(capacity);
-            permits.push(limiter.semaphore.acquire().await);
+            permits.push(limiter.acquire().await);
             for _ in 1..capacity {
-                match limiter.semaphore.try_acquire() {
+                match limiter.try_acquire() {
                     Some(permit) => permits.push(permit),
                     None => break,
                 }
