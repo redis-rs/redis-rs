@@ -1239,7 +1239,7 @@ async fn test_cache_reply_in_flight_during_flush_is_not_cached(flush_all: bool) 
 
     // The server sends the flush invalidation after the reply of FLUSHALL / FLUSHDB, so the PING
     // behind it makes sure it is received before the reply of GET is cached.
-    let val: Option<String> = redis::pipe()
+    let (val,): (Option<String>,) = redis::pipe()
         .cmd("GET")
         .arg("key_1")
         .cmd(if flush_all { "FLUSHALL" } else { "FLUSHDB" })
