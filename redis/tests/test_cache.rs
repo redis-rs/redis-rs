@@ -1224,6 +1224,40 @@ async fn test_cache_invalidates_every_changed_key() {
     assert_miss!(&con, 5);
 }
 
+// A reply that is in flight while the server flushes the database is from before the flush, so it
+// must not be cached once it arrives.
+#[async_test]
+async fn test_cache_reply_in_flight_during_flush_is_not_cached(flush_all: bool) {
+    let ctx = TestContext::default();
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let mut con = ctx.async_connection_with_cache().await.unwrap();
+    let mut other_con = ctx.async_connection().await.unwrap();
+    let _: () = other_con.set("key_1", 1).await.unwrap();
+
+    // The server sends the flush invalidation after the reply of FLUSHALL / FLUSHDB, so the PING
+    // behind it makes sure it is received before the reply of GET is cached.
+    let (val,): (Option<String>,) = redis::pipe()
+        .cmd("GET")
+        .arg("key_1")
+        .cmd(if flush_all { "FLUSHALL" } else { "FLUSHDB" })
+        .ignore()
+        .cmd("PING")
+        .ignore()
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(val.as_deref(), Some("1"));
+    assert_miss!(&con, 1);
+
+    let val: Option<String> = con.get("key_1").await.unwrap();
+    assert_eq!(val, None, "GET must not be served from before the flush");
+    assert_hit!(&con, 0);
+    assert_miss!(&con, 2);
+}
+
 #[async_test]
 async fn test_cache_is_cleared_on_flush(flush_all: bool) {
     let ctx = TestContext::default();

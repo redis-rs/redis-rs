@@ -212,6 +212,8 @@ impl ShardedLRU {
             let mut lru_cache = shard
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A reply in flight during the flush was read before it, so it must not be cached.
+            lru_cache.invalidations = lru_cache.invalidations.wrapping_add(1);
             let invalidated = lru_cache
                 .lru
                 .iter()
@@ -366,6 +368,45 @@ mod tests {
         let invalidation_count = sharded_lru.invalidation_count(REDIS_KEY);
         // The invalidation is received while the command is in flight, before its reply is inserted.
         sharded_lru.invalidate(&REDIS_KEY.to_vec());
+        sharded_lru.insert(
+            REDIS_KEY,
+            CMD_KEY,
+            CMD_ARGS,
+            Value::Boolean(true),
+            Instant::now().add(Duration::from_secs(10)),
+            0,
+            invalidation_count,
+        );
+        assert_eq!(
+            sharded_lru.get(REDIS_KEY, CMD_KEY, CMD_ARGS, 0),
+            None,
+            "Reply must not be cached"
+        );
+
+        let invalidation_count = sharded_lru.invalidation_count(REDIS_KEY);
+        sharded_lru.insert(
+            REDIS_KEY,
+            CMD_KEY,
+            CMD_ARGS,
+            Value::Boolean(true),
+            Instant::now().add(Duration::from_secs(10)),
+            0,
+            invalidation_count,
+        );
+        assert_eq!(
+            sharded_lru.get(REDIS_KEY, CMD_KEY, CMD_ARGS, 0),
+            Some(Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn test_insert_is_ignored_after_a_flush() {
+        let sharded_lru = ShardedLRU::new(NonZeroUsize::new(64).unwrap());
+
+        let invalidation_count = sharded_lru.invalidation_count(REDIS_KEY);
+        // The FLUSHALL invalidation is received while the command is in flight, before its reply
+        // is inserted, so the reply is from before the flush and must not be cached.
+        sharded_lru.invalidate_all();
         sharded_lru.insert(
             REDIS_KEY,
             CMD_KEY,
