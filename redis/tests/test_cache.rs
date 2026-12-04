@@ -1277,24 +1277,47 @@ async fn test_cache_evicts_reply_of_a_command_that_lists_its_keys_after_their_co
         CacheConfig::default()
     };
     let mut other_con = ctx.async_connection().await.unwrap();
+    // Each command, and a write to the first key it reads that changes its reply.
+    let cases: [(&[&str], &[&str]); 5] = [
+        (
+            &["SINTERCARD", "2", "set_1", "set_2"],
+            &["SADD", "set_1", "c"],
+        ),
+        (
+            &["ZDIFF", "2", "zset_1", "zset_2"],
+            &["ZADD", "zset_1", "1", "d"],
+        ),
+        (
+            &["ZINTER", "2", "zset_1", "zset_2"],
+            &["ZADD", "zset_1", "1", "c"],
+        ),
+        (
+            &["ZINTERCARD", "2", "zset_1", "zset_2"],
+            &["ZADD", "zset_1", "1", "c"],
+        ),
+        (
+            &["ZUNION", "2", "zset_1", "zset_2", "WITHSCORES"],
+            &["ZADD", "zset_1", "10", "a"],
+        ),
+    ];
 
-    for name in ["SINTERCARD", "ZDIFF", "ZINTER", "ZINTERCARD", "ZUNION"] {
-        let set = if name == "SINTERCARD" { "SADD" } else { "ZADD" };
-        let members: &[&str] = if name == "SINTERCARD" {
-            &["a", "b"]
-        } else {
-            &["1", "a", "2", "b"]
-        };
+    for (args, change) in cases {
+        // The two keys hold different members, so that a write to the first one is visible in the
+        // reply of every one of these commands and not only in the cache.
         let _: () = get_pipe(true)
             .cmd("FLUSHDB")
             .ignore()
-            .cmd(set)
-            .arg("key_1")
-            .arg(members)
+            .cmd("SADD")
+            .arg(&["set_1", "a", "b"])
             .ignore()
-            .cmd(set)
-            .arg("key_2")
-            .arg(members)
+            .cmd("SADD")
+            .arg(&["set_2", "b", "c"])
+            .ignore()
+            .cmd("ZADD")
+            .arg(&["zset_1", "1", "a", "2", "b"])
+            .ignore()
+            .cmd("ZADD")
+            .arg(&["zset_2", "3", "b", "4", "c"])
             .ignore()
             .query_async(&mut other_con)
             .await
@@ -1303,28 +1326,20 @@ async fn test_cache_evicts_reply_of_a_command_that_lists_its_keys_after_their_co
             .async_connection_with_cache_config(cache_config)
             .await
             .unwrap();
-        let cmd = get_cmd(name, test_with_optin)
-            .arg(2)
-            .arg(&["key_1", "key_2"])
-            .take();
-        let uncached_cmd = redis::cmd(name).arg(2).arg(&["key_1", "key_2"]).take();
+        let cmd = get_cmd(args[0], test_with_optin).arg(&args[1..]).take();
+        let uncached_cmd = redis::cmd(args[0]).arg(&args[1..]).take();
 
         let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
         let expected: redis::Value = uncached_cmd.query_async(&mut other_con).await.unwrap();
-        assert_eq!(reply, expected, "{name}");
+        assert_eq!(reply, expected, "{args:?}");
         let reply: redis::Value = cmd.query_async(&mut con).await.unwrap();
-        assert_eq!(reply, expected, "{name}");
+        assert_eq!(reply, expected, "{args:?}");
         assert_hit!(&con, 1);
         assert_miss!(&con, 1);
 
         // Writing the first key of the command must evict its reply.
-        let _: () = redis::cmd(set)
-            .arg("key_1")
-            .arg(if set == "SADD" {
-                &["c"][..]
-            } else {
-                &["3", "c"][..]
-            })
+        let _: () = redis::cmd(change[0])
+            .arg(&change[1..])
             .query_async(&mut other_con)
             .await
             .unwrap();
@@ -1334,9 +1349,9 @@ async fn test_cache_evicts_reply_of_a_command_that_lists_its_keys_after_their_co
         let changed: redis::Value = uncached_cmd.query_async(&mut other_con).await.unwrap();
         assert_ne!(
             changed, expected,
-            "the write must change the reply of {name}"
+            "{change:?} must change the reply of {args:?}"
         );
-        assert_eq!(reply, changed, "{name} after its first key changed");
+        assert_eq!(reply, changed, "{args:?} after {change:?}");
         assert_hit!(&con, 1);
         assert_miss!(&con, 2);
     }
