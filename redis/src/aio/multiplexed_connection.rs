@@ -711,12 +711,37 @@ impl ConcurrencyLimiter {
             self.semaphore.try_acquire()
         }
     }
-}
 
-/// Permits a single pipeline can hold: capped at the connection `limit`.
-/// At least one is always acquired.
-fn permit_vec_capacity(count: usize, limit: usize) -> usize {
-    count.min(limit).max(1)
+    /// Wait for a permit to be available, then instantly acquire at most `n-1` permits.
+    async fn acquire_at_most(&self, n: usize) -> impl Drop {
+        let n = n.clamp(1, self.limit);
+        let first = self.acquire().await;
+
+        #[cfg(feature = "tokio-comp")]
+        {
+            let mut permits = first;
+            for _ in 1..n {
+                match self.try_acquire() {
+                    Some(permit) => permits.merge(permit),
+                    None => break,
+                }
+            }
+            permits
+        }
+
+        #[cfg(not(feature = "tokio-comp"))]
+        {
+            let mut permits = Vec::with_capacity(n);
+            permits.push(first);
+            for _ in 1..n {
+                match self.try_acquire() {
+                    Some(permit) => permits.push(permit),
+                    None => break,
+                }
+            }
+            permits
+        }
+    }
 }
 
 /// Builds the optional concurrency limiter from the configured limit. A limit of `0` is rejected.
@@ -1044,18 +1069,9 @@ impl MultiplexedConnection {
         // This roughly reflects the pipeline's load on the server while avoiding deadlock --
         // a large pipeline can always proceed even if it can't acquire all permits.
         let _permits = if let Some(limiter) = &self.concurrency_limiter {
-            let capacity = permit_vec_capacity(permit_count, limiter.limit);
-            let mut permits = Vec::with_capacity(capacity);
-            permits.push(limiter.acquire().await);
-            for _ in 1..capacity {
-                match limiter.try_acquire() {
-                    Some(permit) => permits.push(permit),
-                    None => break,
-                }
-            }
-            permits
+            Some(limiter.acquire_at_most(permit_count).await)
         } else {
-            Vec::new()
+            None
         };
         #[cfg(feature = "cache-aio")]
         if let Some(cache_manager) = &self.cache_manager
@@ -1256,16 +1272,6 @@ mod tests {
     #[test]
     fn test_pipeline_resolve_buffer_size_custom() {
         assert_eq!(Pipeline::resolve_buffer_size(Some(100)), 100);
-    }
-
-    #[test]
-    fn test_permit_vec_capacity_is_bounded_by_limit() {
-        // Capacity tracks the limit, never the (unbounded) pipeline length.
-        assert_eq!(permit_vec_capacity(1_000_000, 4), 4);
-        assert_eq!(permit_vec_capacity(10, 10), 10);
-        assert_eq!(permit_vec_capacity(2, 4), 2);
-        assert_eq!(permit_vec_capacity(0, 4), 1);
-        assert_eq!(permit_vec_capacity(5, 0), 1);
     }
 
     #[test]
