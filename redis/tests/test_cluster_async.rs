@@ -4636,4 +4636,850 @@ mod cluster_async {
             "a nested redirect survived reset_routing and bypassed the refreshed slot map"
         );
     }
+
+    #[rstest]
+    #[case::primaries_only(
+        false,
+        "test_async_cluster_slot_refresh_does_not_stall_healthy_shards_on_slow_replica_primaries_only"
+    )]
+    #[case::read_from_replicas(
+        true,
+        "test_async_cluster_slot_refresh_does_not_stall_healthy_shards_on_slow_replica_read_from_replicas"
+    )]
+    fn test_async_cluster_slot_refresh_does_not_stall_healthy_shards_on_slow_replica(
+        #[case] read_from_replicas: bool,
+        #[case] name: &'static str,
+    ) {
+        // Two shards: [6379, 6380] (0..8191) and [6381, 6382] (8192..16383).
+        // After startup, a MOVED on shard 0 triggers refresh_slots(), which introduces a slow /
+        // unreachable replica (6383) on shard 1. Commands to healthy shards must not stall while
+        // 6383 is connecting.
+        let trigger_refresh = Arc::new(AtomicBool::new(false));
+        let moved_sent = Arc::new(AtomicBool::new(false));
+        let trigger_refresh_handler = Arc::clone(&trigger_refresh);
+        let moved_sent_handler = Arc::clone(&moved_sent);
+
+        let mut builder = ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(2);
+        if read_from_replicas {
+            builder = builder.read_routing_strategy(RandomReplicaStrategy::new());
+        }
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(builder, name, move |cmd: &[u8], port| {
+            let slots = if trigger_refresh_handler.load(Ordering::SeqCst) {
+                vec![
+                    MockSlotRange {
+                        primary_port: 6379,
+                        replica_ports: vec![6380],
+                        slot_range: 0..8191,
+                    },
+                    MockSlotRange {
+                        primary_port: 6381,
+                        replica_ports: vec![6383],
+                        slot_range: 8192..16383,
+                    },
+                ]
+            } else {
+                vec![
+                    MockSlotRange {
+                        primary_port: 6379,
+                        replica_ports: vec![6380],
+                        slot_range: 0..8191,
+                    },
+                    MockSlotRange {
+                        primary_port: 6381,
+                        replica_ports: vec![6382],
+                        slot_range: 8192..16383,
+                    },
+                ]
+            };
+            respond_startup_with_replica_using_config(name, cmd, Some(slots))?;
+
+            if trigger_refresh_handler.load(Ordering::SeqCst)
+                && !moved_sent_handler.swap(true, Ordering::SeqCst)
+            {
+                return Err(parse_redis_value(
+                    format!("-MOVED 6918 {name}:6379\r\n").as_bytes(),
+                ));
+            }
+            match port {
+                6379 | 6380 => {
+                    if contains_slice(cmd, b"MGET") {
+                        Err(Ok(Value::Array(vec![redis_value!("shard0")])))
+                    } else {
+                        Err(Ok(redis_value!("shard0")))
+                    }
+                }
+                6381 | 6382 => {
+                    if contains_slice(cmd, b"MGET") {
+                        Err(Ok(Value::Array(vec![redis_value!("shard1")])))
+                    } else {
+                        Err(Ok(redis_value!("shard1")))
+                    }
+                }
+                _ => Err(Err(broken_pipe_error())),
+            }
+        });
+
+        add_mock_delay(name, |cmd, port| {
+            if port == 6383 && is_connection_check(cmd) {
+                Duration::from_secs(30)
+            } else {
+                Duration::ZERO
+            }
+        });
+        trigger_refresh.store(true, Ordering::SeqCst);
+
+        runtime.block_on(async move {
+            tokio::time::pause();
+            // Trigger slot refresh via MOVED on shard 0 ("test" -> slot 6918).
+            let res0 = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("SET")
+                    .arg("test")
+                    .arg("v")
+                    .query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res0, Ok("shard0".to_string()));
+
+            // Commands to healthy shard 1 ("foo" -> slot 12182) must also complete without
+            // waiting on shard 1's slow replica 6383 (writes go to primary 6381, reads fall back
+            // to primary 6381 when read_from_replicas is enabled).
+            let res1_write = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("SET")
+                    .arg("foo")
+                    .arg("v")
+                    .query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res1_write, Ok("shard1".to_string()));
+
+            let res1_read = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("GET").arg("foo").query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res1_read, Ok("shard1".to_string()));
+
+            let multi_read = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("MGET")
+                    .arg("test")
+                    .arg("foo")
+                    .query_async::<Vec<String>>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                multi_read,
+                Ok(vec!["shard0".to_string(), "shard1".to_string()])
+            );
+        });
+    }
+
+    #[test]
+    fn test_async_cluster_slot_refresh_does_not_stall_healthy_shards_on_unresponsive_existing_replica()
+     {
+        // All 4 nodes connect at startup, then existing Connected replica 6382 becomes blackholed
+        // (both PING and CLUSTER SLOTS hang). A slot refresh triggered on shard 0 must not stall
+        // healthy shards on check_connection or CLUSTER SLOTS against 6382.
+        let name = "test_async_cluster_slot_refresh_does_not_stall_healthy_shards_on_unresponsive_existing_replica";
+        let blackholed = Arc::new(AtomicBool::new(false));
+        let moved_sent = Arc::new(AtomicBool::new(false));
+        let blackholed_handler = Arc::clone(&blackholed);
+        let moved_sent_handler = Arc::clone(&moved_sent);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(2),
+            name,
+            move |cmd: &[u8], port| {
+                respond_startup_with_replica(name, cmd)?;
+                if blackholed_handler.load(Ordering::SeqCst)
+                    && !moved_sent_handler.swap(true, Ordering::SeqCst)
+                {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 6918 {name}:6379\r\n").as_bytes(),
+                    ));
+                }
+                match port {
+                    6379 => Err(Ok(redis_value!("shard0"))),
+                    6381 => Err(Ok(redis_value!("shard1"))),
+                    _ => Err(Err(broken_pipe_error())),
+                }
+            },
+        );
+
+        let blackholed_delay = Arc::clone(&blackholed);
+        add_mock_delay(name, move |_cmd, port| {
+            if port == 6382 && blackholed_delay.load(Ordering::SeqCst) {
+                Duration::from_secs(30)
+            } else {
+                Duration::ZERO
+            }
+        });
+        blackholed.store(true, Ordering::SeqCst);
+
+        runtime.block_on(async move {
+            tokio::time::pause();
+            let res0 = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("GET")
+                    .arg("test")
+                    .query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res0, Ok("shard0".to_string()));
+
+            let res1 = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("GET").arg("foo").query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res1, Ok("shard1".to_string()));
+        });
+    }
+
+    #[test]
+    fn test_async_cluster_slot_refresh_does_not_stall_healthy_shard_on_slow_new_primary() {
+        // Two shards: 6379 (0..8191) and 6380 (8192..16383).
+        // A slot refresh introduces an unreachable/slow new primary (6381) for shard 1.
+        // Commands to healthy shard 0 (6379) must not stall behind dialing 6381.
+        let name =
+            "test_async_cluster_slot_refresh_does_not_stall_healthy_shard_on_slow_new_primary";
+        let trigger_refresh = Arc::new(AtomicBool::new(false));
+        let moved_sent = Arc::new(AtomicBool::new(false));
+        let trigger_refresh_handler = Arc::clone(&trigger_refresh);
+        let moved_sent_handler = Arc::clone(&moved_sent);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(2),
+            name,
+            move |cmd: &[u8], port| {
+                let slots = if trigger_refresh_handler.load(Ordering::SeqCst) {
+                    vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6381,
+                            replica_ports: vec![],
+                            slot_range: 8192..16383,
+                        },
+                    ]
+                } else {
+                    vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6380,
+                            replica_ports: vec![],
+                            slot_range: 8192..16383,
+                        },
+                    ]
+                };
+                respond_startup_with_replica_using_config(name, cmd, Some(slots))?;
+
+                if trigger_refresh_handler.load(Ordering::SeqCst)
+                    && !moved_sent_handler.swap(true, Ordering::SeqCst)
+                {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 6918 {name}:6379\r\n").as_bytes(),
+                    ));
+                }
+                match port {
+                    6379 => Err(Ok(redis_value!("shard0"))),
+                    _ => Err(Err(broken_pipe_error())),
+                }
+            },
+        );
+
+        add_mock_delay(name, |cmd, port| {
+            if port == 6381 && is_connection_check(cmd) {
+                Duration::from_secs(30)
+            } else {
+                Duration::ZERO
+            }
+        });
+        trigger_refresh.store(true, Ordering::SeqCst);
+
+        runtime.block_on(async move {
+            tokio::time::pause();
+            let res0 = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("GET")
+                    .arg("test")
+                    .query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res0, Ok("shard0".to_string()));
+
+            let res0_second = tokio::time::timeout(
+                Duration::from_secs(1),
+                cmd("SET")
+                    .arg("test")
+                    .arg("val")
+                    .query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res0_second, Ok("shard0".to_string()));
+        });
+    }
+
+    #[test]
+    fn test_async_cluster_slot_refresh_connects_new_primary_with_latency_without_misrouting() {
+        // Initially 6379 owns all slots. On READONLY, CLUSTER SLOTS moves 8192..16383 ("foo")
+        // to a new primary 6380 whose connection setup takes 50ms. The retried SET for "foo"
+        // must await 6380's background connect and route directly to 6380 (never bouncing back
+        // to 6379), while a command to 6379 completes without waiting for 6380.
+        let name =
+            "test_async_cluster_slot_refresh_connects_new_primary_with_latency_without_misrouting";
+        let failed_over = Arc::new(AtomicBool::new(false));
+        let misrouted = Arc::new(atomic::AtomicUsize::new(0));
+        let failed_over_handler = Arc::clone(&failed_over);
+        let misrouted_handler = Arc::clone(&misrouted);
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            move |cmd: &[u8], port| {
+                let slots = if failed_over_handler.load(Ordering::SeqCst) {
+                    vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6380,
+                            replica_ports: vec![],
+                            slot_range: 8192..16383,
+                        },
+                    ]
+                } else {
+                    vec![MockSlotRange {
+                        primary_port: 6379,
+                        replica_ports: vec![],
+                        slot_range: 0..16383,
+                    }]
+                };
+                respond_startup_with_replica_using_config(name, cmd, Some(slots))?;
+
+                if contains_slice(cmd, b"foo") {
+                    match port {
+                        6379 => {
+                            if failed_over_handler.swap(true, Ordering::SeqCst) {
+                                misrouted_handler.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(parse_redis_value(
+                                b"-READONLY You can't write against a read only replica.\r\n",
+                            ))
+                        }
+                        6380 => Err(Ok(redis_value!("new-primary"))),
+                        _ => panic!("unexpected port {port}"),
+                    }
+                } else {
+                    assert_eq!(port, 6379);
+                    Err(Ok(redis_value!("old-primary")))
+                }
+            },
+        );
+
+        add_mock_delay(name, |cmd, port| {
+            if port == 6380 && is_connection_check(cmd) {
+                Duration::from_millis(50)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        runtime.block_on(async move {
+            tokio::time::pause();
+            let mut conn_new = connection.clone();
+            let mut conn_old = connection;
+
+            let new_primary_task = tokio::spawn(async move {
+                cmd("SET")
+                    .arg("foo")
+                    .arg("val")
+                    .query_async::<String>(&mut conn_new)
+                    .await
+            });
+
+            // Yield briefly so the READONLY triggers refresh_slots() and starts dialing 6380.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            // Meanwhile, shard 0 ("test" -> slot 6918 on 6379) completes well before 6380's 50ms dial.
+            let old_res = tokio::time::timeout(
+                Duration::from_millis(10),
+                cmd("GET").arg("test").query_async::<String>(&mut conn_old),
+            )
+            .await
+            .unwrap();
+            assert_eq!(old_res, Ok("old-primary".to_string()));
+
+            let new_res = tokio::time::timeout(Duration::from_secs(1), new_primary_task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(new_res, Ok("new-primary".to_string()));
+        });
+
+        assert_eq!(
+            misrouted.load(Ordering::SeqCst),
+            0,
+            "retried write to newly discovered primary should not bounce back to old primary"
+        );
+    }
+
+    #[test]
+    fn test_async_cluster_slot_refresh_replica_required_connects_in_background() {
+        // Without read_routing_strategy configured, explicit SlotAddr::ReplicaRequired routing
+        // after a slot refresh discovers a new replica (with connection setup latency) must still
+        // reach that replica rather than falling back to the primary.
+        let name = "test_async_cluster_slot_refresh_replica_required_connects_in_background";
+        let replica_added = Arc::new(AtomicBool::new(false));
+        let replica_added_handler = Arc::clone(&replica_added);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            move |cmd: &[u8], port| {
+                let slots = if replica_added_handler.load(Ordering::SeqCst) {
+                    vec![MockSlotRange {
+                        primary_port: 6379,
+                        replica_ports: vec![6380],
+                        slot_range: 0..16383,
+                    }]
+                } else {
+                    vec![MockSlotRange {
+                        primary_port: 6379,
+                        replica_ports: vec![],
+                        slot_range: 0..16383,
+                    }]
+                };
+                respond_startup_with_replica_using_config(name, cmd, Some(slots))?;
+
+                if contains_slice(cmd, b"trigger") {
+                    replica_added_handler.store(true, Ordering::SeqCst);
+                    return Err(parse_redis_value(
+                        format!("-MOVED 0 {name}:6379\r\n").as_bytes(),
+                    ));
+                }
+
+                match port {
+                    6379 => Err(Ok(redis_value!("primary"))),
+                    6380 => Err(Ok(redis_value!("replica"))),
+                    _ => panic!("unexpected port {port}"),
+                }
+            },
+        );
+
+        add_mock_delay(name, |cmd, port| {
+            if port == 6380 && is_connection_check(cmd) {
+                Duration::from_millis(20)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        runtime.block_on(async move {
+            tokio::time::pause();
+            // Trigger slot refresh so 6380 enters the topology as a replica.
+            let _ = cmd("GET")
+                .arg("trigger")
+                .query_async::<String>(&mut connection)
+                .await;
+
+            // Explicitly route to a replica even though read_routing_strategy is unset.
+            let res = tokio::time::timeout(
+                Duration::from_secs(1),
+                connection.route_command(
+                    cmd("GET").arg("test").clone(),
+                    RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::with_slot(
+                        Slot::new(6918).unwrap(),
+                        SlotAddr::ReplicaRequired,
+                    ))),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, Ok(redis_value!("replica")));
+        });
+    }
+
+    #[test]
+    fn test_async_cluster_redirect_to_unreachable_topology_recovers_via_initial_nodes() {
+        // A single request triggers a MOVED redirect while CLUSTER SLOTS moves all slots to
+        // unreachable nodes (6381, 6382) that fail after a short dial delay. Once 6381's dial
+        // fails with no connected nodes remaining, the client must recover via initial nodes
+        // instead of looping forever in RecoverSlots.
+        let name = "test_async_cluster_redirect_to_unreachable_topology_recovers_via_initial_nodes";
+        let serve_unreachable = Arc::new(AtomicBool::new(false));
+        let recovered = Arc::new(AtomicBool::new(false));
+        let serve_unreachable_handler = Arc::clone(&serve_unreachable);
+        let recovered_handler = Arc::clone(&recovered);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(4)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            move |cmd: &[u8], port| {
+                if port == 6381 || port == 6382 {
+                    return Err(Err(broken_pipe_error()));
+                }
+                if contains_slice(cmd, b"CLUSTER")
+                    && contains_slice(cmd, b"SLOTS")
+                    && serve_unreachable_handler.swap(false, Ordering::SeqCst)
+                {
+                    recovered_handler.store(true, Ordering::SeqCst);
+                    return respond_startup_with_replica_using_config(
+                        name,
+                        cmd,
+                        Some(vec![
+                            MockSlotRange {
+                                primary_port: 6381,
+                                replica_ports: vec![],
+                                slot_range: 0..8191,
+                            },
+                            MockSlotRange {
+                                primary_port: 6382,
+                                replica_ports: vec![],
+                                slot_range: 8192..16383,
+                            },
+                        ]),
+                    );
+                }
+                respond_startup_two_nodes(name, cmd)?;
+                if port == 6380 {
+                    if recovered_handler.load(Ordering::SeqCst) {
+                        Err(Ok(redis_value!("recovered")))
+                    } else {
+                        serve_unreachable_handler.store(true, Ordering::SeqCst);
+                        Err(parse_redis_value(
+                            format!("-MOVED 12182 {name}:6381\r\n").as_bytes(),
+                        ))
+                    }
+                } else {
+                    Err(parse_redis_value(
+                        format!("-MOVED 12182 {name}:6380\r\n").as_bytes(),
+                    ))
+                }
+            },
+        );
+
+        add_mock_delay(name, |cmd, port| {
+            if (port == 6381 || port == 6382) && is_connection_check(cmd) {
+                Duration::from_millis(10)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        runtime.block_on(async move {
+            tokio::time::pause();
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                cmd("GET").arg("foo").query_async::<String>(&mut connection),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, Ok("recovered".to_string()));
+        });
+        assert!(recovered.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_async_cluster_by_address_on_unreachable_new_node_does_not_reconnect_initial_nodes() {
+        // When a newly discovered replica (6383) is unreachable while healthy nodes remain
+        // connected, retrying a ByAddress / AllNodes request hitting 6383 must not trigger
+        // ReconnectFromInitialConnections and tear down healthy connections.
+        let name = "test_async_cluster_by_address_on_unreachable_new_node_does_not_reconnect_initial_nodes";
+        let trigger_refresh = Arc::new(AtomicBool::new(false));
+        let moved_sent = Arc::new(AtomicBool::new(false));
+        let initial_node_connects = Arc::new(atomic::AtomicUsize::new(0));
+        let trigger_refresh_handler = Arc::clone(&trigger_refresh);
+        let moved_sent_handler = Arc::clone(&moved_sent);
+        let initial_node_connects_handler = Arc::clone(&initial_node_connects);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(3)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            move |cmd: &[u8], port| {
+                if port == 6383 {
+                    return Err(Err(broken_pipe_error()));
+                }
+                if port == 6379 && is_connection_check(cmd) {
+                    initial_node_connects_handler.fetch_add(1, Ordering::SeqCst);
+                }
+                let slots = if trigger_refresh_handler.load(Ordering::SeqCst) {
+                    vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![6380],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6381,
+                            replica_ports: vec![6383],
+                            slot_range: 8192..16383,
+                        },
+                    ]
+                } else {
+                    vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![6380],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6381,
+                            replica_ports: vec![6382],
+                            slot_range: 8192..16383,
+                        },
+                    ]
+                };
+                respond_startup_with_replica_using_config(name, cmd, Some(slots))?;
+
+                if trigger_refresh_handler.load(Ordering::SeqCst)
+                    && !moved_sent_handler.swap(true, Ordering::SeqCst)
+                {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 6918 {name}:6379\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(redis_value!("ok")))
+            },
+        );
+
+        let connects_after_startup = initial_node_connects.load(Ordering::SeqCst);
+        trigger_refresh.store(true, Ordering::SeqCst);
+
+        runtime.block_on(async move {
+            tokio::time::pause();
+            let res = cmd("GET")
+                .arg("test")
+                .query_async::<String>(&mut connection)
+                .await;
+            assert_eq!(res, Ok("ok".to_string()));
+
+            let err = connection
+                .route_command(
+                    cmd("PING"),
+                    RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                        host: name.to_string(),
+                        port: 6383,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.is_unrecoverable_error());
+        });
+
+        assert_eq!(
+            initial_node_connects.load(Ordering::SeqCst),
+            connects_after_startup,
+            "unreachable new replica must not trigger reconnect_to_initial_nodes"
+        );
+    }
+
+    #[rstest]
+    #[case::current_thread(
+        current_thread_runtime(),
+        "test_async_cluster_slot_refresh_concurrent_requests_current_thread"
+    )]
+    #[case::multi_thread(
+        multi_thread_runtime(),
+        "test_async_cluster_slot_refresh_concurrent_requests_multi_thread"
+    )]
+    fn test_async_cluster_slot_refresh_concurrent_requests_with_slow_and_new_nodes(
+        #[case] runtime: tokio::runtime::Runtime,
+        #[case] name: &'static str,
+    ) {
+        // Under concurrent load across both shards, shard 1 fails over to a brand new primary
+        // (6384, 30ms connect latency) plus a slow replica (6383, 5s connect latency).
+        // Healthy shard 0 requests, shard 1 reads (falling back to 6384), shard 1 writes (awaiting
+        // 6384 without bouncing back to 6381), and cross-shard MGET must all finish well before
+        // 6383's 5s dial.
+        let failed_over = Arc::new(AtomicBool::new(false));
+        let failed_over_handler = Arc::clone(&failed_over);
+
+        let MockEnv {
+            client,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(4)
+                .min_retry_wait(5)
+                .max_retry_wait(10)
+                .read_routing_strategy(RandomReplicaStrategy::new()),
+            name,
+            move |cmd: &[u8], port| {
+                let slots = if failed_over_handler.load(Ordering::SeqCst) {
+                    vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![6380],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6384,
+                            replica_ports: vec![6383],
+                            slot_range: 8192..16383,
+                        },
+                    ]
+                } else {
+                    vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![6380],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6381,
+                            replica_ports: vec![6382],
+                            slot_range: 8192..16383,
+                        },
+                    ]
+                };
+                respond_startup_with_replica_using_config(name, cmd, Some(slots))?;
+
+                if port == 6381 && contains_slice(cmd, b"SET") {
+                    failed_over_handler.store(true, Ordering::SeqCst);
+                    return Err(parse_redis_value(
+                        b"-READONLY You can't write against a read only replica.\r\n",
+                    ));
+                }
+                match port {
+                    6379 | 6380 => {
+                        if contains_slice(cmd, b"MGET") {
+                            Err(Ok(Value::Array(vec![redis_value!("shard0")])))
+                        } else {
+                            Err(Ok(redis_value!("shard0")))
+                        }
+                    }
+                    6381 | 6382 | 6384 => {
+                        if contains_slice(cmd, b"MGET") {
+                            Err(Ok(Value::Array(vec![redis_value!("shard1")])))
+                        } else {
+                            Err(Ok(redis_value!("shard1")))
+                        }
+                    }
+                    _ => Err(Err(broken_pipe_error())),
+                }
+            },
+        );
+
+        add_mock_delay(name, |cmd, port| {
+            if port == 6383 && is_connection_check(cmd) {
+                Duration::from_secs(5)
+            } else if port == 6384 && is_connection_check(cmd) {
+                Duration::from_millis(30)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        let connection = runtime
+            .block_on(client.get_async_generic_connection::<MockConnection>())
+            .unwrap();
+
+        runtime.block_on(async move {
+            let mut tasks = Vec::new();
+            for i in 0..40 {
+                let mut conn = connection.clone();
+                tasks.push(tokio::spawn(async move {
+                    let res: String = cmd("SET")
+                        .arg(format!("{{foo}}{i}"))
+                        .arg("v")
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap();
+                    assert_eq!(res, "shard1");
+                }));
+
+                let mut conn = connection.clone();
+                tasks.push(tokio::spawn(async move {
+                    let res: String = cmd("GET")
+                        .arg(format!("{{test}}{i}"))
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap();
+                    assert_eq!(res, "shard0");
+                }));
+
+                let mut conn = connection.clone();
+                tasks.push(tokio::spawn(async move {
+                    let res: Vec<String> = cmd("MGET")
+                        .arg(format!("{{test}}{i}"))
+                        .arg(format!("{{foo}}{i}"))
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap();
+                    assert_eq!(res, vec!["shard0".to_string(), "shard1".to_string()]);
+                }));
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
 }
