@@ -2848,7 +2848,8 @@ mod tests {
                     SlotMap::from_slots(vec![SlotRange::new(0, 16_383, node.clone(), vec![])]);
             }
 
-            let mut loop_fut = Box::pin(reconnect_loop(core.clone(), node.clone(), 1, Some(tx1)));
+            let mut loop_fut =
+                std::pin::pin!(reconnect_loop(core.clone(), node.clone(), 1, Some(tx1)));
             assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
 
             // Another path connects the node while attempt 1 is still dialing.
@@ -2911,7 +2912,8 @@ mod tests {
                     SlotMap::from_slots(vec![SlotRange::new(0, 16_383, node.clone(), vec![])]);
             }
 
-            let mut loop_fut = Box::pin(reconnect_loop(core.clone(), node.clone(), 1, Some(tx1)));
+            let mut loop_fut =
+                std::pin::pin!(reconnect_loop(core.clone(), node.clone(), 1, Some(tx1)));
             assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
 
             // Simulate depart + re-enter installing attempt_id 2.
@@ -2972,7 +2974,8 @@ mod tests {
                     SlotMap::from_slots(vec![SlotRange::new(0, 16_383, node.clone(), vec![])]);
             }
 
-            let mut loop_fut = Box::pin(reconnect_loop(core.clone(), node.clone(), 1, Some(tx1)));
+            let mut loop_fut =
+                std::pin::pin!(reconnect_loop(core.clone(), node.clone(), 1, Some(tx1)));
             assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
 
             // Node leaves the topology while its dial is in flight.
@@ -3013,7 +3016,7 @@ mod tests {
             },
         );
 
-        let mut fut = Box::pin(core.get_connection(InternalSingleNodeRouting::Random));
+        let mut fut = std::pin::pin!(core.get_connection(InternalSingleNodeRouting::Random));
         assert!(fut.as_mut().poll(&mut cx).is_pending());
 
         // node2 connects while node1's dial fails.
