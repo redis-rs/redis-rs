@@ -1,3 +1,28 @@
+### 2.0.0-rc.5 (2026-12-06)
+
+#### Changes & Bug fixes
+
+* perf: Avoid allocating a new Vec when results are ignored ([#2622](https://github.com/redis-rs/redis-rs/pull/2622) by @Marwes)
+* Don't reconnect while reading sync cluster pipeline replies ([#2623](https://github.com/redis-rs/redis-rs/pull/2623) by @nihohit)
+* Keep the server's reply when RESP2 AUTH is refused ([#2620](https://github.com/redis-rs/redis-rs/pull/2620) by @hylaride)
+* fix(cluster): handle bracketed IPv6 and empty host in redirect_address ([#2626](https://github.com/redis-rs/redis-rs/pull/2626) by @xgbtxy)
+* refactor: cert bundle cache fixups ([#2621](https://github.com/redis-rs/redis-rs/pull/2621) by @domodwyer)
+* Keep re-authenticating after the server refuses credentials ([#2618](https://github.com/redis-rs/redis-rs/pull/2618) by @chrisguidry)
+* fix(aio): return error instead of panicking on empty DNS result ([#2627](https://github.com/redis-rs/redis-rs/pull/2627) by @xgbtxy)
+* Quote ACL selector rules the server would split into several ([#2559](https://github.com/redis-rs/redis-rs/pull/2559) by @varun3257)
+* Don't take a rejected subscribe_resp3 error as the next reply ([#2597](https://github.com/redis-rs/redis-rs/pull/2597) by @varun3257)
+* Retry aborted cluster transactions ([#2628](https://github.com/redis-rs/redis-rs/pull/2628) by @nihohit)
+* Fix sync cluster pipeline desync ([#2632](https://github.com/redis-rs/redis-rs/pull/2632) by @mitsuhiko)
+* Return the wrapped error from RedisError::source() ([#2631](https://github.com/redis-rs/redis-rs/pull/2631) by @hylaride)
+* refactor(cluster-async): swap async connection lock to sync lock ([#2610](https://github.com/redis-rs/redis-rs/pull/2610) by @alek6kun)
+* fix(cluster): treat a node's error reply as a failure in multi-node commands ([#2575](https://github.com/redis-rs/redis-rs/pull/2575) by @LindseyZ1205)
+* Route keyless Search writes to a random primary ([#2619](https://github.com/redis-rs/redis-rs/pull/2619) by @nkaradzhov)
+* Don't cache a reply that was in flight during a flush ([#2633](https://github.com/redis-rs/redis-rs/pull/2633) by @varun3257)
+
+#### CI & operational improvements
+
+* Fix lock file ([#2649](https://github.com/redis-rs/redis-rs/pull/2649) by @nihohit)
+
 ### 2.0.0-rc.4 (2026-11-23)
 
 #### Changes & Bug fixes
