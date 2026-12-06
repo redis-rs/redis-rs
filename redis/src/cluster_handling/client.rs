@@ -40,7 +40,7 @@ use crate::connection::TlsConnParams;
 use crate::cluster_async;
 
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-use crate::tls::{TlsCertificates, retrieve_tls_certificates};
+use crate::tls::{TlsCertificates, retrieve_tls_certificates, validate_root_cert};
 
 /// Parameters specific to builder, so that
 /// builder parameters may have different types
@@ -467,7 +467,23 @@ impl ClusterClientBuilder {
             }
         };
 
-        let mut cluster_params = ClusterParams::from(self.builder_params)?;
+        let builder_params = self.builder_params;
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        let builder_params = {
+            let mut params = builder_params;
+            if let Some(certs) = &params.certs {
+                let insecure = match params.tls {
+                    Some(mode) => mode == TlsMode::Insecure,
+                    None => initial_nodes
+                        .iter()
+                        .any(|node| node.addr.tls_mode() == Some(TlsMode::Insecure)),
+                };
+                validate_root_cert(certs.root_cert.is_some(), insecure)?;
+                params.tls.get_or_insert(TlsMode::Secure);
+            }
+            params
+        };
+        let mut cluster_params = ClusterParams::from(builder_params)?;
         let password = if cluster_params.password.is_none() {
             cluster_params
                 .password
@@ -590,7 +606,8 @@ impl ClusterClientBuilder {
 
     /// Sets TLS mode for the new ClusterClient.
     ///
-    /// It is extracted from the first node of initial_nodes if not set.
+    /// If no mode is set, the builder uses [`TlsMode::Secure`] with certificates
+    /// or infers the mode from the first initial node without certificates.
     #[cfg(any(feature = "tls-native-tls", feature = "tls-rustls"))]
     pub fn tls(mut self, tls: TlsMode) -> Self {
         self.builder_params.tls = Some(tls);
@@ -618,7 +635,10 @@ impl ClusterClientBuilder {
 
     /// Sets raw TLS certificates for the new ClusterClient.
     ///
-    /// When set, enforces the connection must be TLS secured.
+    /// When certificates are supplied, the TLS mode defaults to [`TlsMode::Secure`].
+    /// With a `root_cert`, [`Self::build`] returns
+    /// [`InvalidClientConfig`](ErrorKind::InvalidClientConfig) if the mode is explicitly
+    /// [`TlsMode::Insecure`], or if no mode is set and any initial node uses `#insecure`.
     ///
     /// All certificates must be provided as byte streams loaded from PEM files their consistency is
     /// checked during `build()` call.
@@ -634,10 +654,6 @@ impl ClusterClientBuilder {
     /// If `root_cert` is not provided, then system root certificates are used instead.
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     pub fn certs(mut self, certificates: TlsCertificates) -> Self {
-        if self.builder_params.tls.is_none() {
-            self.builder_params.tls = Some(TlsMode::Secure);
-        }
-
         self.builder_params.certs = Some(certificates);
         self
     }
@@ -1399,5 +1415,71 @@ mod tests {
             factor: 10,
         };
         let _ = p.wait_time_for_retry(0);
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    mod tls_certificates {
+        use super::ClusterClientBuilder;
+        use crate::tls::tests::{assert_root_cert_with_insecure_error, root_certificates};
+        use crate::{TlsCertificates, TlsMode};
+
+        const SECURE_NODE: &str = "rediss://127.0.0.1:6379/";
+        const INSECURE_NODE: &str = "rediss://127.0.0.1:6380/#insecure";
+
+        #[test]
+        fn rejects_root_cert_with_explicit_insecure_mode() {
+            let error = ClusterClientBuilder::new([SECURE_NODE])
+                .certs(root_certificates())
+                .tls(TlsMode::Insecure)
+                .build()
+                .unwrap_err();
+            assert_root_cert_with_insecure_error(error);
+        }
+
+        #[test]
+        fn rejects_root_cert_if_any_seed_is_insecure_without_explicit_mode() {
+            for nodes in [[INSECURE_NODE, SECURE_NODE], [SECURE_NODE, INSECURE_NODE]] {
+                let error = ClusterClientBuilder::new(nodes)
+                    .certs(root_certificates())
+                    .build()
+                    .unwrap_err();
+                assert_root_cert_with_insecure_error(error);
+            }
+        }
+
+        #[test]
+        fn accepts_root_cert_with_secure_mode() {
+            let inferred = ClusterClientBuilder::new([SECURE_NODE]).certs(root_certificates());
+            let explicit = ClusterClientBuilder::new([INSECURE_NODE])
+                .tls(TlsMode::Secure)
+                .certs(root_certificates());
+
+            for builder in [inferred, explicit] {
+                let params = builder.build().unwrap().cluster_params;
+                assert_eq!(params.tls, Some(TlsMode::Secure));
+                assert!(params.tls_params.is_some());
+            }
+        }
+
+        #[test]
+        fn accepts_insecure_seed_without_root_cert() {
+            let builder = || ClusterClientBuilder::new([INSECURE_NODE]);
+            let inferred = builder().build().unwrap().cluster_params;
+            let explicit = builder()
+                .tls(TlsMode::Insecure)
+                .certs(TlsCertificates::new())
+                .build()
+                .unwrap()
+                .cluster_params;
+            let with_certs = builder()
+                .certs(TlsCertificates::new())
+                .build()
+                .unwrap()
+                .cluster_params;
+
+            assert_eq!(inferred.tls, Some(TlsMode::Insecure));
+            assert_eq!(explicit.tls, Some(TlsMode::Insecure));
+            assert_eq!(with_certs.tls, Some(TlsMode::Secure));
+        }
     }
 }
