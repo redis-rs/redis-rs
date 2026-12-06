@@ -1,3 +1,20 @@
+### 1.8.4 (2026-12-06)
+
+#### Changes & Bug fixes
+
+* Don't reconnect while reading sync cluster pipeline replies ([#2624](https://github.com/redis-rs/redis-rs/pull/2624) by @nihohit)
+* perf: cache parsed native certs across connections (v1 backport) ([#2528](https://github.com/redis-rs/redis-rs/pull/2528) by @domodwyer)
+* Retry aborted cluster transactions ([#2629](https://github.com/redis-rs/redis-rs/pull/2629) by @nihohit)
+* Keep the server's reply when RESP2 AUTH is refused ([#2630](https://github.com/redis-rs/redis-rs/pull/2630) by @hylaride)
+* Don't take a rejected subscribe_resp3 error as the next reply ([#2635](https://github.com/redis-rs/redis-rs/pull/2635) by @varun3257)
+* refactor(cluster-async): swap async connection lock to sync lock ([#2636](https://github.com/redis-rs/redis-rs/pull/2636) by @alek6kun)
+* Route keyless Search writes to a random primary ([#2654](https://github.com/redis-rs/redis-rs/pull/2654) by @nihohit)
+* fix(cluster): treat a node's error reply as a failure in multi-node commands ([#2655](https://github.com/redis-rs/redis-rs/pull/2655) by @nihohit)
+* Fix sync cluster pipeline desync ([#2657](https://github.com/redis-rs/redis-rs/pull/2657) by @nihohit)
+* Keep re-authenticating after the server refuses credentials ([#2656](https://github.com/redis-rs/redis-rs/pull/2656) by @nihohit)
+* fix(aio): return error instead of panicking on empty DNS result ([#2659](https://github.com/redis-rs/redis-rs/pull/2659) by @nihohit)
+* fix(cluster): handle bracketed IPv6 and empty host in redirect_address ([#2658](https://github.com/redis-rs/redis-rs/pull/2658) by @nihohit)
+
 ### 1.8.3 (2026-11-23)
 
 #### Changes & Bug fixes
