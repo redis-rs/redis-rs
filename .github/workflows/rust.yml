@@ -303,6 +303,12 @@ jobs:
           name: ${{ format('valkey-bloom-{0}', matrix.config.db-version) }}
           path: /tmp
 
+      # Artifacts don't preserve file permissions, and Valkey refuses to load a module
+      # without the execute bit.
+      - name: Make Valkey Bloom module executable
+        if: startsWith(matrix.config.bloom-module-version, 'valkey-bloom:')
+        run: chmod +x "$REDISRS_MODULE_BLOOM_PATH"
+
       - name: Copy bundled RedisBloom into place
         if: matrix.config.bloom-module-version == 'bundled'
         run: |
