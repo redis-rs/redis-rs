@@ -276,6 +276,8 @@ implement_json_commands! {
     }
 
         /// Sets the value at the path per key, for every given tuple.
+    ///
+    /// This request might be split between nodes in cluster mode, and an error might still mean that the request succeeded on some nodes.
     fn json_mset<K: ToSingleRedisArg, P: ToSingleRedisArg, V: Serialize>(key_path_values: &'a [(K,P,V)]) {
         let mut cmd = cmd("JSON.MSET");
 
