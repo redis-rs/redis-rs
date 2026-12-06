@@ -454,6 +454,59 @@ mod cluster {
     }
 
     #[test]
+    fn test_cluster_pipeline_failing_on_a_node_does_not_leave_replies_on_other_nodes() {
+        let mut cluster = TestClusterContext::new();
+        cluster.wait_for_cluster_up();
+        let mut con = cluster.connection();
+
+        // Find two hash tags that live on different nodes.
+        let node_of = |cluster: &TestClusterContext, key: &str| {
+            cluster
+                .cluster
+                .iter_servers()
+                .position(|server| {
+                    let mut node = cluster.build_single_client_connection(server).unwrap();
+                    // The other nodes answer with MOVED.
+                    node.exists::<_, bool>(key).unwrap_or(false)
+                })
+                .unwrap()
+        };
+        let mut tags: Vec<(String, usize)> = Vec::new();
+        for tag in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            for suffix in ["value", "pipeline"] {
+                let key = format!("{{{tag}}}{suffix}");
+                con.set::<_, _, ()>(&key, &key).unwrap();
+            }
+            let node = node_of(&cluster, &format!("{{{tag}}}value"));
+            tags.push((tag.to_string(), node));
+        }
+        let (live_tag, live_node) = tags[0].clone();
+        let (dead_tag, dead_node) = tags
+            .iter()
+            .find(|(_, node)| *node != live_node)
+            .unwrap()
+            .clone();
+        let live_key = format!("{{{live_tag}}}value");
+        let live_pipeline_key = format!("{{{live_tag}}}pipeline");
+        let dead_key = format!("{{{dead_tag}}}value");
+
+        cluster.cluster.servers[dead_node].stop();
+
+        // The pipeline writes to the nodes in no fixed order. Whenever the live node comes first,
+        // its connection has been written to when the pipeline fails on the stopped node (its
+        // write fails, or reconnecting to it does). The next command on the live node must not
+        // read the pipeline's reply as its own.
+        for _ in 0..20 {
+            let mut pipe = cluster_pipe();
+            pipe.get(&live_pipeline_key).get(&dead_key);
+            pipe.query::<Vec<String>>(&mut con).unwrap_err();
+
+            let value: String = con.get(&live_key).unwrap();
+            assert_eq!(value, live_key);
+        }
+    }
+
+    #[test]
     #[ignore] // Flaky
     fn test_cluster_pipeline_ordering_with_improper_command() {
         let cluster = TestClusterContext::new();
