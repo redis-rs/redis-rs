@@ -8,6 +8,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Debuginfo dominates the size of the dependency artifacts that rust-cache stores.
+  # Panic messages keep their file:line (it comes from `Location`, not debuginfo);
+  # only backtrace frames lose line numbers. Set through the profile rather than
+  # RUSTFLAGS, which the Makefile overrides with `-D warnings`.
+  CARGO_PROFILE_DEV_DEBUG: 0
   REDISRS_REDIS_JSON_PATH: "/tmp/librejson.so"
   REDISRS_REDIS_BLOOM_PATH: "/tmp/redisbloom.so"
   REDISRS_REDIS_SEARCH_PATH: "/tmp/redisearch.so"
@@ -87,6 +92,9 @@ jobs:
           components: rustfmt
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Save only from branch pushes; PRs restore the base branch's cache.
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
@@ -190,6 +198,17 @@ jobs:
         run: |
           cp /tmp/valkey-bloom/target/release/libvalkey_bloom.so "$REDISRS_REDIS_BLOOM_PATH"
 
+      # Hand the module to the `examples` job through a run artifact rather than the cache:
+      # the repo's cache sits at its size limit, so the entry can be evicted between jobs.
+      - name: Upload Valkey Bloom module
+        if: startsWith(matrix.config.bloom-module-version, 'valkey-bloom:')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ format('valkey-bloom-{0}', matrix.config.db-version) }}
+          path: ${{ env.REDISRS_REDIS_BLOOM_PATH }}
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Run RedisBloom tests
         if: matrix.config.bloom-module-version != ''
         run: make test-module-bloom
@@ -264,19 +283,18 @@ jobs:
           db-name: ${{ matrix.config.db-name }}
           db-version: ${{ matrix.config.db-version }}
 
-      - name: Load Valkey Bloom module from cache
+      - name: Download Valkey Bloom module
         if: startsWith(matrix.config.bloom-module-version, 'valkey-bloom:')
-        id: cache-valkey-bloom
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: |
-            /tmp/valkey-bloom/target/release/libvalkey_bloom.so
-          key: ${{ runner.os }}-valkey-bloom-${{ matrix.config.bloom-module-version }}
+          name: ${{ format('valkey-bloom-{0}', matrix.config.db-version) }}
+          path: /tmp
 
-      - name: Copy Valkey Bloom into place
+      # Artifacts don't preserve file permissions, and Valkey refuses to load a module
+      # without the execute bit.
+      - name: Make Valkey Bloom module executable
         if: startsWith(matrix.config.bloom-module-version, 'valkey-bloom:')
-        run: |
-          cp /tmp/valkey-bloom/target/release/libvalkey_bloom.so "$REDISRS_REDIS_BLOOM_PATH"
+        run: chmod +x "$REDISRS_REDIS_BLOOM_PATH"
 
       - name: Copy bundled RedisBloom into place
         if: matrix.config.bloom-module-version == 'bundled'
@@ -289,6 +307,11 @@ jobs:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Save only from branch pushes; PRs restore the base branch's cache.
+          save-if: ${{ github.event_name == 'push' }}
+          # Few, cheap builds: caching target/ costs more space than it saves time.
+          cache-targets: false
 
       - name: Start Redis
         run: |
@@ -422,6 +445,12 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Save only from branch pushes; PRs restore the base branch's cache.
+          save-if: ${{ github.event_name == 'push' }}
+          # Every feature combination builds different artifacts, so a cached
+          # target/ is large and rarely reused.
+          cache-targets: false
 
       - run: |
           cargo install --git https://github.com/nihohit/flag-frenzy.git

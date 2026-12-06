@@ -14,10 +14,11 @@ runs:
         targets: wasm32-unknown-unknown
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
-        # Skip target/ caching only for nightly, whose compiler changes daily
-        # and therefore produces a new cache key every day. Stable, beta, and
-        # 1.88.0 still cache target/ as before.
-        cache-targets: ${{ inputs.rust-toolchain != 'nightly' }}
+        # Skip target/ caching for nightly and beta: their compilers change often,
+        # so the cache key churns and the cached artifacts are rarely reused.
+        cache-targets: ${{ inputs.rust-toolchain != 'nightly' && inputs.rust-toolchain != 'beta' }}
+        # Save only from branch pushes; PRs restore the base branch's cache.
+        save-if: ${{ github.event_name == 'push' }}
 
     - name: Build default
       shell: bash
