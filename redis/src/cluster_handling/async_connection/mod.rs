@@ -994,11 +994,20 @@ where
             subscription_tracker,
         )
         .await?;
-        self.conn_lock
-            .lock()
-            .unwrap()
-            .0
-            .insert(addr.clone(), ConnState::Connected(conn.clone()));
+        let (conn, newly_installed) = {
+            let mut guard = self.conn_lock.lock().unwrap();
+            if let Some(ConnState::Connected(existing)) = guard.0.get(addr) {
+                (existing.clone(), false)
+            } else {
+                guard
+                    .0
+                    .insert(addr.clone(), ConnState::Connected(conn.clone()));
+                (conn, true)
+            }
+        };
+        if newly_installed {
+            self.resubscribe_node(addr);
+        }
         Ok(conn)
     }
 
@@ -1143,11 +1152,11 @@ where
                     })
                     .filter_map(|addr| match guard.0.get(addr) {
                         // Already being repaired by a background `reconnect_loop`.
-                        Some(ConnState::Reconnecting(_)) => None,
+                        Some(ConnState::Reconnecting(_) | ConnState::Connecting) => None,
                         Some(ConnState::Connected(conn)) => {
                             Some((addr.clone(), Some(conn.clone())))
                         }
-                        Some(ConnState::Connecting) | None => Some((addr.clone(), None)),
+                        None => Some((addr.clone(), None)),
                     })
                     .collect()
             }
@@ -1202,7 +1211,8 @@ where
                     }
                     NodeCheckResult::Failed { had_existing } => match live_conns.get(&addr) {
                         Some(ConnState::Reconnecting(_) | ConnState::Connecting) => {}
-                        Some(ConnState::Connected(_)) if !had_existing => {}
+                        Some(ConnState::Connected(_))
+                            if !had_existing && matches!(mode, RefreshMode::Runtime) => {}
                         Some(ConnState::Connected(_)) => {
                             live_conns.remove(&addr);
                             reconnect_addrs.insert(addr);
@@ -2632,5 +2642,191 @@ mod tests {
             core.conn_lock.lock().unwrap().0.get(&target),
             Some(ConnState::Connected(_))
         ));
+    }
+
+    fn slot_reply(slots: &[(i64, i64, &str, i64)]) -> Value {
+        Value::Array(
+            slots
+                .iter()
+                .map(|(start, end, host, port)| {
+                    Value::Array(vec![
+                        Value::Int(*start),
+                        Value::Int(*end),
+                        Value::Array(vec![
+                            Value::BulkString(host.as_bytes().to_vec()),
+                            Value::Int(*port),
+                        ]),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn runtime_refresh_skips_primary_already_in_connecting_state() {
+        let host = "runtime_refresh_skips_primary_already_in_connecting_state";
+        let healthy = NodeAddress::new(host, 6379);
+        let connecting = NodeAddress::new(host, 6380);
+        let connecting_calls = Arc::new(AtomicUsize::new(0));
+        let connecting_calls_clone = connecting_calls.clone();
+
+        let slot_map = SlotMap::from_slots(vec![
+            SlotRange::new(0, 8191, healthy.clone(), vec![]),
+            SlotRange::new(8192, 16_383, connecting.clone(), vec![]),
+        ]);
+        let handler: ReconnectTestHandler = Arc::new(move |port, cmd| {
+            let cmd_str = String::from_utf8_lossy(&cmd);
+            if port == 6380 {
+                connecting_calls_clone.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(future::err(RedisError::from(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "connecting primary should be skipped",
+                ))));
+            }
+            if cmd_str.contains("SLOTS") {
+                return Box::pin(future::ok(slot_reply(&[
+                    (0, 8191, host, 6379),
+                    (8192, 16_383, host, 6380),
+                ])));
+            }
+            Box::pin(future::ok(Value::SimpleString("PONG".into())))
+        });
+        let (core, _guard) = make_test_core(host, slot_map, None, handler.clone());
+        {
+            let mut guard = core.conn_lock.lock().unwrap();
+            guard.0.insert(
+                healthy,
+                ConnState::Connected(ReconnectTestConn {
+                    port: 6379,
+                    handler,
+                }),
+            );
+            guard.0.insert(connecting.clone(), ConnState::Connecting);
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let reconnects = rt.block_on(core.clone().refresh_slots()).unwrap();
+
+        assert_eq!(connecting_calls.load(Ordering::SeqCst), 0);
+        assert!(!reconnects.contains(&connecting));
+        assert!(matches!(
+            core.conn_lock.lock().unwrap().0.get(&connecting),
+            Some(ConnState::Connecting)
+        ));
+    }
+
+    #[test]
+    fn initial_refresh_evicts_stale_connected_entry_on_check_failure() {
+        let host = "initial_refresh_evicts_stale_connected_entry_on_check_failure";
+        let healthy = NodeAddress::new(host, 6379);
+        let stale = NodeAddress::new(host, 6380);
+
+        let slot_map = SlotMap::from_slots(vec![
+            SlotRange::new(0, 8191, healthy.clone(), vec![]),
+            SlotRange::new(8192, 16_383, stale.clone(), vec![]),
+        ]);
+        let handler: ReconnectTestHandler = Arc::new(move |port, cmd| {
+            let cmd_str = String::from_utf8_lossy(&cmd);
+            if port == 6380 {
+                return Box::pin(future::err(RedisError::from(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "stale node down",
+                ))));
+            }
+            if cmd_str.contains("SLOTS") {
+                return Box::pin(future::ok(slot_reply(&[
+                    (0, 8191, host, 6379),
+                    (8192, 16_383, host, 6380),
+                ])));
+            }
+            Box::pin(future::ok(Value::SimpleString("PONG".into())))
+        });
+        let (core, _guard) = make_test_core(host, slot_map, None, handler.clone());
+        {
+            let mut guard = core.conn_lock.lock().unwrap();
+            guard.0.insert(
+                healthy.clone(),
+                ConnState::Connected(ReconnectTestConn {
+                    port: 6379,
+                    handler: handler.clone(),
+                }),
+            );
+            guard.0.insert(
+                stale.clone(),
+                ConnState::Connected(ReconnectTestConn {
+                    port: 6380,
+                    handler: handler.clone(),
+                }),
+            );
+        }
+
+        let mut initial_map = HashMap::new();
+        initial_map.insert(
+            healthy.clone(),
+            ConnState::Connected(ReconnectTestConn {
+                port: 6379,
+                handler,
+            }),
+        );
+        let current_primaries: HashSet<_> = [healthy, stale.clone()].into_iter().collect();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let reconnects = rt
+            .block_on(core.refresh_slots_from(
+                initial_map,
+                &current_primaries,
+                RefreshMode::Initial,
+            ))
+            .unwrap();
+
+        assert!(reconnects.contains(&stale));
+        assert!(!core.conn_lock.lock().unwrap().0.contains_key(&stale));
+    }
+
+    #[test]
+    fn connect_check_and_add_resubscribes_when_installing_over_non_connected() {
+        let host = "connect_check_and_add_resubscribes_when_installing_over_non_connected";
+        let target = NodeAddress::new(host, 6379);
+        RECONNECT_TEST_HANDLERS.lock().unwrap().insert(
+            host.to_string(),
+            Arc::new(|_port, _cmd| Box::pin(future::ok(Value::SimpleString("PONG".into())))),
+        );
+        let _guard = ReconnectTestGuard(host.to_string());
+
+        let (pending_requests_tx, mut pending_requests_rx) = mpsc::unbounded_channel();
+        let (push_sender, _push_receiver) = futures_channel::mpsc::unbounded();
+        let mut tracker = SubscriptionTracker::default();
+        tracker.update_with_request(
+            SubscriptionAction::SSubscribe,
+            [b"ch1".to_vec()].into_iter(),
+        );
+        let slot_map = SlotMap::from_slots(vec![SlotRange::new(0, 16_383, target.clone(), vec![])]);
+        let core = Core::<ReconnectTestConn>(Arc::new(InnerCore {
+            conn_lock: Mutex::new((
+                HashMap::from([(target.clone(), ConnState::Connecting)]),
+                slot_map,
+            )),
+            cluster_params: ClusterParams::default(),
+            pending_requests_tx,
+            initial_nodes: Vec::new(),
+            subscription_tracker: Some(Arc::new(Mutex::new(tracker))),
+            routing_strategy: None,
+            push_sender,
+        }));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(core.connect_check_and_add(&target)).unwrap();
+
+        let queued = pending_requests_rx.try_recv().unwrap();
+        assert!(matches!(queued.cmd, CmdArg::Cmd { .. }));
     }
 }
