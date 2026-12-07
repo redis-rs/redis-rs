@@ -46,6 +46,11 @@ impl SlotMap {
             .map(|addrs| addrs.slot_addr(slot, route.slot_addr(), strategy))
     }
 
+    #[cfg(feature = "cluster-async")]
+    pub(crate) fn primary_for_slot(&self, slot: u16) -> Option<&NodeAddress> {
+        self.slots.get(slot).map(|addrs| &addrs.primary)
+    }
+
     // TODO - Include the routing strategy in the fallback logic too.
     #[cfg(feature = "cluster-async")]
     pub(crate) fn shard_fallback_addrs(&self, route: Route) -> Vec<NodeAddress> {
