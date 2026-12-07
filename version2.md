@@ -49,6 +49,32 @@ redis = { version = "2", features = ["smol-rustls-comp", "tls-rustls-webpki-root
 
 Choose `tls-rustls-native-roots` to keep the previous behavior, or `tls-rustls-webpki-roots` for a root bundle that behaves identically across all targets. Both stores may be enabled together if you want to trust the union of the platform's certificates and Mozilla's root bundle. `tls-rustls-insecure` keeps working without a store.
 
+### A root certificate combined with insecure TLS is rejected
+Insecure TLS (`rediss://...#insecure` or `TlsMode::Insecure`) skips server certificate verification, so a root certificate passed alongside it was never used. Previously the builders either dropped the certificate silently or quietly overrode the insecure flag. Now `Client::build_with_tls`, `ClusterClientBuilder::build` and `SentinelClientBuilder::build` return an `InvalidClientConfig` error when `TlsCertificates` has a `root_cert` and the connection is insecure (see [#2608](https://github.com/redis-rs/redis-rs/issues/2608)).
+
+The case existing code is most likely to hit is the cluster one: `ClusterClientBuilder::certs` used to switch the TLS mode to secure when none was set, which upgraded `#insecure` seed nodes to verified TLS. With a `root_cert`, the builder now returns an error if `.tls(TlsMode::Insecure)` is set, or if no mode is set and any seed node uses `#insecure`. The check no longer depends on whether `.tls()` or `.certs()` is called first.
+
+Client certificates without a `root_cert` are unaffected and still build with insecure TLS.
+
+**Migration:** to keep the old cluster behavior, set the secure mode explicitly:
+
+```rust
+use redis::{TlsMode, cluster::ClusterClientBuilder};
+
+// Before: `certs()` silently upgraded the `#insecure` seeds to secure TLS
+let client = ClusterClientBuilder::new(["rediss://127.0.0.1:6379/#insecure"])
+    .certs(certs)
+    .build()?;
+
+// After:
+let client = ClusterClientBuilder::new(["rediss://127.0.0.1:6379/#insecure"])
+    .tls(TlsMode::Secure)
+    .certs(certs)
+    .build()?;
+```
+
+If you really want to skip certificate verification, drop the `root_cert` from `TlsCertificates` instead. The same applies to `Client::build_with_tls` with an `#insecure` URL and to the Sentinel builder's insecure TLS modes.
+
 ### Async Commands now return impl Future
 Methods on `AsyncCommands`, `AsyncTypedCommands`, and `AsyncHotkeysCommands` now returns `impl Future<Output = RedisResult<...>>`.
 Along with this change, explicit lifetime parameters are removed and are now implicit.
