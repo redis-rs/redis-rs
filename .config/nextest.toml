@@ -15,14 +15,23 @@ filter = 'test(cluster_async::test_async_cluster_basic_failover)'
 slow-timeout = { period = "20s", terminate-after = 2 }
 
 
-[profile.tcp_tls]
+# The test macros generate one case per protocol × transport (× async runtime), and the case names
+# contain `tcp`/`tls`/`unix`, so each feature build can pick the variants it adds coverage for.
+
+# The all-features build runs the whole matrix.
+[profile.no_module]
 default-filter = 'not (test(test_module))'
 
-[profile.tcp]
-default-filter = 'not (test(tls) | test(test_module))'
+# Without default features there is no TLS, async or cluster support, so the matrix only has sync
+# single-server TCP and unix cases, which the all-features build already runs. Run the TCP ones (and
+# the non-matrix tests) to cover the code paths compiled without features, and skip unix.
+[profile.no_default_features]
+default-filter = 'not (test(test_module) | test(/unix/))'
 
-[profile.unix]
-default-filter = 'not (test(cluster) | binary(test_sentinel) | test(tls) | test(test_module))'
+# The native-TLS build differs from the all-features (rustls) build only in its TLS implementation,
+# so only the TLS variants and TLS-specific tests run there.
+[profile.native_tls]
+default-filter = 'test(/tls/) & not test(test_module)'
 
 [profile.module_bloom]
 default-filter = 'binary(test_module_bloom*)'
