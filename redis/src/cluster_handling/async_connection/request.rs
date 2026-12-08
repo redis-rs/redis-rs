@@ -154,8 +154,11 @@ pub(super) struct PendingRequest<C> {
 }
 
 pub(super) enum RequestOutput<C> {
-    Done,
+    // the request was already answered elsewhere, or its caller stopped waiting.
+    Abandoned,
+    // the retry sleep elapsed, and the request should be sent again.
     ReadyToRetry(PendingRequest<C>),
+    // the request got a result, which `choose_response` still needs to handle.
     Completed {
         result: OperationResult,
         request: PendingRequest<C>,
@@ -334,7 +337,7 @@ impl<C> Future for Request<C> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Self::Output> {
         let mut this = self.as_mut().project();
         if this.request.is_none() || this.request.as_ref().unwrap().sender.is_closed() {
-            return Poll::Ready(RequestOutput::Done);
+            return Poll::Ready(RequestOutput::Abandoned);
         }
 
         let future = match this.future.as_mut().project() {

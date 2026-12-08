@@ -1796,7 +1796,7 @@ where
         loop {
             let (request_handling, next) =
                 match Pin::new(&mut self.in_flight_requests).poll_next(cx) {
-                    Poll::Ready(Some(RequestOutput::Done)) => continue,
+                    Poll::Ready(Some(RequestOutput::Abandoned)) => continue,
                     Poll::Ready(Some(RequestOutput::ReadyToRetry(request))) => {
                         (Some(Retry::Immediately { request }), PollFlushAction::None)
                     }
