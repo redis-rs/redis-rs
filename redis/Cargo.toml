@@ -43,7 +43,6 @@ futures-util = { version = "0.3.31", default-features = false, features = [
 ], optional = true }
 pin-project-lite = { version = "0.2", optional = true }
 tokio-util = { version = "0.7.5", optional = true }
-async-lock = { version = "3", optional = true }
 tokio = { version = "1", features = [
   "sync",
 ], default-features = false, optional = true }
@@ -176,7 +175,6 @@ aio = [
   "dep:futures-util",
   "dep:tokio",
   "dep:tokio-util",
-  "dep:async-lock",
   "tokio-util/codec",
   "combine/tokio",
   "redis-test/aio",
