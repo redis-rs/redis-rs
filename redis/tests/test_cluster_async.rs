@@ -4743,81 +4743,6 @@ mod cluster_async {
     }
 
     #[test]
-    fn test_async_cluster_stale_moved_matching_slot_map_skips_slot_refresh() {
-        let name = "test_async_cluster_stale_moved_matching_slot_map_skips_slot_refresh";
-        let slots_calls = Arc::new(atomic::AtomicUsize::new(0));
-        let slots_calls_handler = slots_calls.clone();
-        let get_step = Arc::new(atomic::AtomicUsize::new(0));
-
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            handler: _handler,
-            ..
-        } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
-            name,
-            move |cmd: &[u8], port| {
-                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
-                    slots_calls_handler.fetch_add(1, Ordering::SeqCst);
-                }
-                respond_startup_two_nodes(name, cmd)?;
-                match get_step.fetch_add(1, Ordering::SeqCst) {
-                    // Stale MOVED pointing to 6379, which already owns slot 6918 ("test").
-                    0 => Err(parse_redis_value(
-                        format!("-MOVED 6918 {name}:6379\r\n").as_bytes(),
-                    )),
-                    1 => {
-                        assert_eq!(port, 6379);
-                        Err(Ok(Value::BulkString(b"same-owner".to_vec())))
-                    }
-                    // Stale MOVED without host pointing to 6380, which already owns slot 12182.
-                    2 => Err(parse_redis_value(b"-MOVED 12182 :6380\r\n")),
-                    3 => {
-                        assert_eq!(port, 6380);
-                        Err(Ok(Value::BulkString(b"no-host-same-owner".to_vec())))
-                    }
-                    // Genuine MOVED pointing to 6380 for slot 6918 (owned by 6379 in slot_map).
-                    4 => Err(parse_redis_value(
-                        format!("-MOVED 6918 {name}:6380\r\n").as_bytes(),
-                    )),
-                    5 => {
-                        assert_eq!(port, 6380);
-                        Err(Ok(Value::BulkString(b"new-owner".to_vec())))
-                    }
-                    _ => Err(Ok(Value::BulkString(b"after-refresh".to_vec()))),
-                }
-            },
-        );
-
-        let startup_slots_calls = slots_calls.load(Ordering::SeqCst);
-
-        let first: String = runtime
-            .block_on(cmd("GET").arg("test").query_async(&mut connection))
-            .unwrap();
-        assert_eq!(first, "same-owner");
-        assert_eq!(slots_calls.load(Ordering::SeqCst), startup_slots_calls);
-
-        let second: String = runtime
-            .block_on(cmd("GET").arg("test").query_async(&mut connection))
-            .unwrap();
-        assert_eq!(second, "no-host-same-owner");
-        assert_eq!(slots_calls.load(Ordering::SeqCst), startup_slots_calls);
-
-        let third: String = runtime
-            .block_on(cmd("GET").arg("test").query_async(&mut connection))
-            .unwrap();
-        assert_eq!(third, "new-owner");
-        // Issue one more request so the background cluster task finishes its in-flight
-        // `RecoverSlots` before we read `slots_calls`.
-        let fourth: String = runtime
-            .block_on(cmd("GET").arg("test").query_async(&mut connection))
-            .unwrap();
-        assert_eq!(fourth, "after-refresh");
-        assert_eq!(slots_calls.load(Ordering::SeqCst), startup_slots_calls + 1);
-    }
-
-    #[test]
     fn test_async_cluster_refresh_slots_queries_primaries_before_replicas() {
         let name = "test_async_cluster_refresh_slots_queries_primaries_before_replicas";
         let runtime_phase = Arc::new(AtomicBool::new(false));
@@ -5170,9 +5095,8 @@ mod cluster_async {
             if port == 6380 {
                 return Box::pin(future::ok(Value::BulkString(b"p2-ok".to_vec())));
             }
-            Box::pin(future::ready(parse_redis_value(
-                format!("-MOVED 12182 {name}:6380\r\n").as_bytes(),
-            )))
+            // Until 6380 is connected, reads of its slots fall back to 6379.
+            Box::pin(future::ok(Value::BulkString(b"p1-fallback".to_vec())))
         });
 
         let runtime = current_thread_runtime();
@@ -5198,11 +5122,12 @@ mod cluster_async {
         let value = runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Ok(val) = cmd("GET")
+                    let val: String = cmd("GET")
                         .arg("{foo}")
-                        .query_async::<String>(&mut connection)
+                        .query_async(&mut connection)
                         .await
-                    {
+                        .unwrap();
+                    if val == "p2-ok" {
                         return val;
                     }
                     sleep(Duration::from_millis(20).into()).await;

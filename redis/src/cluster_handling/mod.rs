@@ -2,9 +2,7 @@ use arcstr::ArcStr;
 
 use crate::{
     Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, RedisConnectionInfo, RedisError, RedisResult,
-    TlsMode,
-    cluster_handling::client::ClusterParams,
-    connection::{TlsConnParams, is_wildcard_address},
+    TlsMode, cluster_handling::client::ClusterParams, connection::TlsConnParams,
 };
 
 use std::fmt;
@@ -144,21 +142,15 @@ pub(crate) fn split_node_address(node: &str) -> RedisResult<(&str, u16)> {
 
 /// Parses the address of a `MOVED` or `ASK` redirect sent by the node at `origin`.
 ///
-/// A node whose endpoint is unknown (`cluster-preferred-endpoint-type unknown-endpoint`) or a
-/// wildcard (`0.0.0.0` / `::`) sends a redirect without a usable host, as in `MOVED 3999 :6381`,
-/// and the client is expected to keep the host it sent the request to, with the port of the
-/// redirect.
+/// A node whose endpoint is unknown (`cluster-preferred-endpoint-type unknown-endpoint`) sends
+/// the redirect without a host, as in `MOVED 3999 :6381`, and the client is expected to keep the
+/// host it sent the request to, with the port of the redirect.
 pub(crate) fn redirect_address(node: &str, origin: &NodeAddress) -> Option<NodeAddress> {
     let (host, port) = node.rsplit_once(':')?;
     let port = u16::from_str(port).ok()?;
-    if host.is_empty() {
-        return Some(NodeAddress::new(origin.host.clone(), port));
-    }
-    let parsed = NodeAddress::try_from(node).ok()?;
-    if is_wildcard_address(parsed.host()) {
-        Some(NodeAddress::new(origin.host.clone(), port))
-    } else {
-        Some(parsed)
+    match host {
+        "" => Some(NodeAddress::new(origin.host.clone(), port)),
+        _ => NodeAddress::try_from(node).ok(),
     }
 }
 
@@ -265,8 +257,6 @@ mod tests {
             ),
             ("[::1]:6380", Some(NodeAddress::new("::1", 6380))),
             (":6380", Some(NodeAddress::new("10.0.0.1", 6380))),
-            ("0.0.0.0:6380", Some(NodeAddress::new("10.0.0.1", 6380))),
-            ("[::]:6380", Some(NodeAddress::new("10.0.0.1", 6380))),
             ("[]:6380", None),
             (":", None),
             ("10.0.0.2", None),

@@ -153,20 +153,9 @@ pub(super) struct PendingRequest<C> {
     pub(super) cmd: CmdArg<C>,
 }
 
-pub(super) enum RequestOutput<C> {
-    // the request was already answered elsewhere, or its caller stopped waiting.
-    Abandoned,
-    // the retry sleep elapsed, and the request should be sent again.
-    ReadyToRetry(PendingRequest<C>),
-    // the request got a result, which `choose_response` still needs to handle.
-    Completed {
-        result: OperationResult,
-        request: PendingRequest<C>,
-    },
-}
-
 pin_project! {
     pub(super) struct Request<C> {
+        pub(super) retry_params: RetryParams,
         pub(super) request: Option<PendingRequest<C>>,
         #[pin]
         pub(super) future: RequestState<BoxFuture<'static, OperationResult>>,
@@ -177,7 +166,6 @@ pub(crate) fn choose_response<C>(
     result: OperationResult,
     mut request: PendingRequest<C>,
     retry_params: &RetryParams,
-    is_slot_owner: impl FnOnce(u16, &NodeAddress) -> bool,
 ) -> (Option<Retry<C>>, PollFlushAction) {
     // Reconnect requests are internal signals - just trigger reconnect, no retry.
     if let CmdArg::Reconnect(addr) = &request.cmd {
@@ -283,20 +271,15 @@ pub(crate) fn choose_response<C>(
         }
 
         (OperationTarget::Node { address }, RetryMethod::MovedRedirect) => {
-            let moved_target = redirect_node.and_then(|(node, slot)| {
-                redirect_address(node, &address).map(|target| (slot, target))
-            });
-            let action = match &moved_target {
-                Some((slot, target)) if is_slot_owner(*slot, target) => PollFlushAction::None,
-                _ => PollFlushAction::RebuildSlots,
-            };
             let retry = retry_or_send!(|mut request: PendingRequest<C>| {
                 request
                     .cmd
-                    .set_redirect(moved_target.map(|(_, target)| Redirect::Moved(target)));
+                    .set_redirect(redirect_node.and_then(|(node, _slot)| {
+                        redirect_address(node, &address).map(Redirect::Moved)
+                    }));
                 Retry::Immediately { request }
             });
-            (retry, action)
+            (retry, PollFlushAction::RebuildSlots)
         }
 
         (_, RetryMethod::RefreshSlotsAndRetry) => {
@@ -332,27 +315,33 @@ pub(crate) fn choose_response<C>(
 }
 
 impl<C> Future for Request<C> {
-    type Output = RequestOutput<C>;
+    type Output = (Option<Retry<C>>, PollFlushAction);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Self::Output> {
         let mut this = self.as_mut().project();
         if this.request.is_none() || this.request.as_ref().unwrap().sender.is_closed() {
-            return Poll::Ready(RequestOutput::Abandoned);
+            return Poll::Ready((None, PollFlushAction::None));
         }
 
         let future = match this.future.as_mut().project() {
             RequestStateProj::Future { future } => future,
             RequestStateProj::Sleep { sleep } => {
                 ready!(sleep.poll(cx));
-                // can unwrap, because we tested for `is_none` earlier in the function
-                return Poll::Ready(RequestOutput::ReadyToRetry(this.request.take().unwrap()));
+                return (
+                    Some(Retry::Immediately {
+                        // can unwrap, because we tested for `is_none`` earlier in the function
+                        request: this.request.take().unwrap(),
+                    }),
+                    PollFlushAction::None,
+                )
+                    .into();
             }
         };
         let result = ready!(future.poll(cx));
 
-        // can unwrap, because we tested for `is_none` earlier in the function
+        // can unwrap, because we tested for `is_none`` earlier in the function
         let request = this.request.take().unwrap();
-        Poll::Ready(RequestOutput::Completed { result, request })
+        Poll::Ready(choose_response(result, request, this.retry_params))
     }
 }
 
@@ -423,14 +412,6 @@ mod tests {
             .unwrap_err()
     }
 
-    fn choose_without_slot_map<C>(
-        result: OperationResult,
-        request: PendingRequest<C>,
-        retry_params: &RetryParams,
-    ) -> (Option<Retry<C>>, PollFlushAction) {
-        choose_response(result, request, retry_params, |_, _| false)
-    }
-
     #[test]
     fn should_redirect_and_retry_on_ask_error_if_retries_remain() {
         let (request, mut receiver) = request_and_receiver(0);
@@ -438,7 +419,7 @@ mod tests {
         let err = || single_result(&err_string);
         let result = (OperationTarget::Node { address: ADDRESS }, err());
         let retry_params = RetryParams::default();
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::Immediately { request, .. }) = retry {
@@ -451,7 +432,7 @@ mod tests {
         // try the same, without remaining retries
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
         let result = (OperationTarget::Node { address: ADDRESS }, err());
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
@@ -465,7 +446,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let result = (OperationTarget::Node { address: ADDRESS }, err());
         let retry_params = RetryParams::default();
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         if let Some(super::Retry::Immediately { request, .. }) = retry {
             assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
@@ -478,81 +459,11 @@ mod tests {
         // try the same, without remaining retries
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
         let result = (OperationTarget::Node { address: ADDRESS }, err());
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
         assert_eq!(next, PollFlushAction::RebuildSlots);
-    }
-
-    #[test]
-    fn should_skip_rebuild_slots_when_moved_matches_slot_owner() {
-        let err_string = format!("-MOVED 123 {ADDRESS}\r\n");
-        let err = || single_result(&err_string);
-        let retry_params = RetryParams::default();
-
-        let (request, mut receiver) = request_and_receiver(0);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
-        let (retry, next) = choose_response(result, request, &retry_params, |slot, addr| {
-            slot == 123 && addr == &ADDRESS
-        });
-
-        if let Some(super::Retry::Immediately { request }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
-        } else {
-            panic!("Expected retry");
-        }
-        assert_eq!(next, PollFlushAction::None);
-        assert_matches!(receiver.try_recv(), Err(_));
-
-        // Exhausted retries still skip RebuildSlots when the slot map already matches.
-        let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
-        let (retry, next) = choose_response(result, request, &retry_params, |slot, addr| {
-            slot == 123 && addr == &ADDRESS
-        });
-
-        assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
-        assert!(retry.is_none());
-        assert_eq!(next, PollFlushAction::None);
-    }
-
-    #[test]
-    fn should_resolve_moved_without_host_and_ipv6_brackets_when_matching_slot_owner() {
-        let retry_params = RetryParams::default();
-
-        // Unknown-endpoint MOVED without host inherits the answering node's host.
-        let origin = NodeAddress::new("node.example", 6379);
-        let expected = NodeAddress::new("node.example", 6380);
-        let (request, _receiver) = request_and_receiver(0);
-        let result = (
-            OperationTarget::Node { address: origin },
-            single_result("-MOVED 123 :6380\r\n"),
-        );
-        let (retry, next) = choose_response(result, request, &retry_params, |slot, addr| {
-            slot == 123 && addr == &expected
-        });
-        assert_eq!(next, PollFlushAction::None);
-        let Some(super::Retry::Immediately { request }) = retry else {
-            panic!("Expected retry");
-        };
-        assert_eq!(get_redirect(&request), Some(Redirect::Moved(expected)));
-
-        // Bracketed IPv6 MOVED matches unbracketed NodeAddress stored in SlotMap.
-        let ipv6_target = NodeAddress::new("::1", 6380);
-        let (request, _receiver) = request_and_receiver(0);
-        let result = (
-            OperationTarget::Node { address: ADDRESS },
-            single_result("-MOVED 123 [::1]:6380\r\n"),
-        );
-        let (retry, next) = choose_response(result, request, &retry_params, |slot, addr| {
-            slot == 123 && addr == &ipv6_target
-        });
-        assert_eq!(next, PollFlushAction::None);
-        let Some(super::Retry::Immediately { request }) = retry else {
-            panic!("Expected retry");
-        };
-        assert_eq!(get_redirect(&request), Some(Redirect::Moved(ipv6_target)));
     }
 
     #[test]
@@ -562,7 +473,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let result = (OperationTarget::Node { address: ADDRESS }, err());
         let retry_params = RetryParams::default();
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         // READONLY has no redirect address, so the request keeps its (slot-based) routing
         // and is retried after a sleep once the slot map has been rebuilt.
@@ -577,7 +488,7 @@ mod tests {
         // Once retries are exhausted, the error is surfaced (still rebuilding slots).
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
         let result = (OperationTarget::Node { address: ADDRESS }, err());
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(err_string))));
         assert!(retry.is_none());
@@ -627,7 +538,7 @@ mod tests {
             OperationTarget::Node { address: ADDRESS },
             Err(aborted_transaction(&replies)),
         );
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         if let Some(super::Retry::Immediately { request, .. }) = retry {
             assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
@@ -637,30 +548,13 @@ mod tests {
         assert_eq!(next, PollFlushAction::RebuildSlots);
         assert_matches!(receiver.try_recv(), Err(_));
 
-        // When the slot map already matches, skip RebuildSlots even for aborted transactions.
-        let (request, mut receiver) = request_and_receiver(0);
-        let result = (
-            OperationTarget::Node { address: ADDRESS },
-            Err(aborted_transaction(&replies)),
-        );
-        let (retry, next) = choose_response(result, request, &retry_params, |slot, addr| {
-            slot == 123 && addr == &ADDRESS
-        });
-        if let Some(super::Retry::Immediately { request }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
-        } else {
-            panic!("Expected retry");
-        }
-        assert_eq!(next, PollFlushAction::None);
-        assert_matches!(receiver.try_recv(), Err(_));
-
         // Once retries are exhausted, the original aborted transaction error is surfaced.
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
         let result = (
             OperationTarget::Node { address: ADDRESS },
             Err(aborted_transaction(&replies)),
         );
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_is_aborted_transaction(receiver.try_recv(), &replies);
         assert!(retry.is_none());
@@ -680,7 +574,7 @@ mod tests {
             OperationTarget::Node { address: ADDRESS },
             Err(aborted_transaction(&replies)),
         );
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         if let Some(super::Retry::Immediately { request, .. }) = retry {
             assert_eq!(get_redirect(&request), Some(Redirect::Ask(ADDRESS)));
@@ -699,7 +593,7 @@ mod tests {
             OperationTarget::Node { address: ADDRESS },
             Err(aborted_transaction(&replies)),
         );
-        let (retry, next) = choose_without_slot_map(result, request, &RetryParams::default());
+        let (retry, next) = choose_response(result, request, &RetryParams::default());
 
         assert_is_aborted_transaction(receiver.try_recv(), &replies);
         assert!(retry.is_none());
@@ -712,7 +606,7 @@ mod tests {
         let err_string = format!("-MOVED 123 {ADDRESS}\r\n");
         let result = (OperationTarget::FanOut, single_result(&err_string));
         let retry_params = RetryParams::default();
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
@@ -727,7 +621,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let result = (OperationTarget::NotFound, err());
         let retry_params = RetryParams::default();
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::AfterSleep { request, .. }) = retry {
@@ -740,7 +634,7 @@ mod tests {
         // try the same, without remaining retries
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
         let result = (OperationTarget::Node { address: ADDRESS }, err());
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
@@ -754,7 +648,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let result = (OperationTarget::NotFound, Err(err()));
         let retry_params = RetryParams::default();
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::MoveToPending { request, .. }) = retry {
@@ -767,7 +661,7 @@ mod tests {
         // try the same, with a different target
         let (request, mut receiver) = request_and_receiver(0);
         let result = (OperationTarget::Node { address: ADDRESS }, Err(err()));
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::MoveToPending { request, .. }) = retry {
@@ -780,7 +674,7 @@ mod tests {
         // and another target
         let (request, mut receiver) = request_and_receiver(0);
         let result = (OperationTarget::FanOut, Err(err()));
-        let (retry, next) = choose_without_slot_map(result, request, &retry_params);
+        let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::MoveToPending { request, .. }) = retry {

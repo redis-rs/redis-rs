@@ -150,7 +150,7 @@ use futures_util::{
 };
 use log::{debug, error, info, trace, warn};
 use rand::{rng, seq::IteratorRandom};
-use request::{CmdArg, PendingRequest, Request, RequestOutput, RequestState, Retry};
+use request::{CmdArg, PendingRequest, Request, RequestState, Retry};
 use routing::{InternalRoutingInfo, InternalSingleNodeRouting, route_for_pipeline};
 use tokio::sync::{mpsc, oneshot};
 
@@ -1749,6 +1749,7 @@ where
             Some(Retry::Immediately { request }) => {
                 let future = self.inner.clone().try_request(request.cmd.clone());
                 self.in_flight_requests.push(Box::pin(Request {
+                    retry_params: self.inner.cluster_params.retry_params.clone(),
                     request: Some(request),
                     future: RequestState::Future {
                         future: Box::pin(future),
@@ -1763,6 +1764,7 @@ where
                     sleep: boxed_sleep(sleep_duration),
                 };
                 self.in_flight_requests.push(Box::pin(Request {
+                    retry_params: self.inner.cluster_params.retry_params.clone(),
                     request: Some(request),
                     future,
                 }));
@@ -1784,6 +1786,7 @@ where
 
             let future = self.inner.clone().try_request(request.cmd.clone()).boxed();
             self.in_flight_requests.push(Box::pin(Request {
+                retry_params: self.inner.cluster_params.retry_params.clone(),
                 request: Some(request),
                 future: RequestState::Future { future },
             }));
@@ -1796,26 +1799,7 @@ where
         loop {
             let (request_handling, next) =
                 match Pin::new(&mut self.in_flight_requests).poll_next(cx) {
-                    Poll::Ready(Some(RequestOutput::Abandoned)) => continue,
-                    Poll::Ready(Some(RequestOutput::ReadyToRetry(request))) => {
-                        (Some(Retry::Immediately { request }), PollFlushAction::None)
-                    }
-                    Poll::Ready(Some(RequestOutput::Completed { result, request })) => {
-                        request::choose_response(
-                            result,
-                            request,
-                            &self.inner.cluster_params.retry_params,
-                            |slot, addr| {
-                                self.inner
-                                    .conn_lock
-                                    .lock()
-                                    .unwrap()
-                                    .1
-                                    .primary_for_slot(slot)
-                                    == Some(addr)
-                            },
-                        )
-                    }
+                    Poll::Ready(Some(result)) => result,
                     Poll::Ready(None) | Poll::Pending => break,
                 };
 
@@ -1848,22 +1832,21 @@ where
                 continue;
             };
 
-            inflight_requests.push(pending_request);
+            inflight_requests.push((pending_request, std::mem::take(&mut request.retry_params)));
         }
         if inflight_requests.is_empty() {
             // Use a separate binding for this to release the lock guard before calling send.
             let maybe_request = self.pending_requests_rx.try_recv().ok();
             if let Some(request) = maybe_request {
-                inflight_requests.push(request);
+                inflight_requests.push((request, self.inner.cluster_params.retry_params.clone()));
             }
         }
-        for pending_request in inflight_requests {
+        for (pending_request, retry_params) in inflight_requests {
             self.handle_retries(
                 request::choose_response(
                     (OperationTarget::NotFound, Err(refresh_error.clone())),
                     pending_request,
-                    &self.inner.cluster_params.retry_params,
-                    |_, _| false,
+                    &retry_params,
                 )
                 .0,
             );
