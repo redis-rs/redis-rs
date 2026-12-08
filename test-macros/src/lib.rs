@@ -1,129 +1,90 @@
+//! Attribute macros that run a test over the redis-rs test matrix.
+//!
+//! Each macro renames the annotated function to `<name>_internal` and generates an
+//! `#[rstest::rstest]` function `<name>` with one case per matrix entry (protocol × transport ×
+//! async runtime × async connection kind), gated on the cargo features that entry needs. The case
+//! descriptions (`resp3_tls_tokio`, `resp2_unix`, ...) end up in the test names, so tests can be
+//! selected with nextest filters such as `test(/tls/)`.
+//!
+//! The test function takes at most one argument, which decides what the generated test builds:
+//! - nothing: no server is started; async tests only get one case per runtime;
+//! - `bool`: like nothing, but runs once with `true` and once with `false`;
+//! - the topology's context (`TestContext`, `TestClusterContext`, `TestSentinelContext`), by value
+//!   or `&mut`;
+//! - a connection (`&mut Connection`, `impl ConnectionLike`, ...). Async single-server tests taking
+//!   an `impl` connection trait also run against a `ConnectionManager`.
+//!
+//! Further parameters marked `#[case]` (filled from `#[case::name(..)]` attributes on the function,
+//! crossed with the matrix) or `#[values(..)]` are forwarded to rstest.
+//!
+//! Every macro taking a context also accepts `transport = "tcp" | "tls" | "unix"` (no unix for
+//! clusters and sentinels) for tests whose body only does something over one transport, and
+//! `protocol = "resp2" | "resp3"` for tests whose body only does something over one protocol.
+//! Arguments that configure the context are rejected on tests that don't take one.
+//!
+//! The generated code calls the helpers in `redis/tests/support/matrix.rs`.
+
 use proc_macro::TokenStream;
-use quote::quote;
 
+mod args;
+mod expand;
+mod matrix;
+mod signature;
+
+#[cfg(test)]
+mod tests;
+
+use args::Topology;
+
+/// Runs a sync test against a single server over every protocol and transport.
+///
+/// Accepts `module = "json" | "bloom" | "search"` (or the bare `json`/`bloom`/`search`),
+/// `mtls = true` and `supported_versions = "<component expression>"`.
 #[proc_macro_attribute]
-pub fn async_test(args: TokenStream, input: TokenStream) -> TokenStream {
-    let mut item = syn::parse_macro_input!(input as syn::ItemFn);
-    // `#[async_test(multi_thread)]` also runs the test on a multi-threaded tokio runtime.
-    let multi_thread = match args.to_string().as_str() {
-        "" => false,
-        "multi_thread" => true,
-        _ => {
-            return syn::Error::new_spanned(
-                &item.sig,
-                "Unsupported argument. Only `multi_thread` is supported",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
-    let multi_thread_case = multi_thread.then(|| {
-        quote! {
-            #[cfg_attr(feature = "tokio-comp", case::tokio_multi_thread(RuntimeType::TokioMultiThread))]
-        }
-    });
-    let multi_thread_case_in_support = multi_thread.then(|| {
-        quote! {
-            #[cfg_attr(feature = "tokio-comp", case::tokio_multi_thread(support::RuntimeType::TokioMultiThread))]
-        }
-    });
+pub fn single_server_test(attr: TokenStream, input: TokenStream) -> TokenStream {
+    expand::expand(Topology::Single, false, attr.into(), input.into()).into()
+}
 
-    let test_function_name = item.sig.ident.clone();
+/// The async version of [`macro@single_server_test`]. Also accepts `multi_thread`, which adds a
+/// case on a multi-threaded tokio runtime.
+#[proc_macro_attribute]
+pub fn async_single_server_test(attr: TokenStream, input: TokenStream) -> TokenStream {
+    expand::expand(Topology::Single, true, attr.into(), input.into()).into()
+}
 
-    item.sig.ident = syn::Ident::new(
-        &format!("{test_function_name}_internal"),
-        test_function_name.span(),
-    );
-    let function_name = item.sig.ident.clone();
+/// Alias of [`macro@async_single_server_test`].
+#[proc_macro_attribute]
+pub fn async_test(attr: TokenStream, input: TokenStream) -> TokenStream {
+    expand::expand(Topology::Single, true, attr.into(), input.into()).into()
+}
 
-    let final_code = if item.sig.inputs.len() == 1 {
-        let Some(syn::FnArg::Typed(pat_type)) = item.sig.inputs.last() else {
-            return syn::Error::new_spanned(&item.sig.inputs, "Expected typed argument")
-                .to_compile_error()
-                .into();
-        };
-        // Verify the argument is a boolean
-        let is_bool = matches!(&*pat_type.ty, syn::Type::Path(type_path)
-                if type_path.path.is_ident("bool"));
-        let is_connection = matches!(&*pat_type.ty, syn::Type::ImplTrait(impl_trait)
-        if impl_trait.bounds.iter().any(|bound| {
-            matches!(bound, syn::TypeParamBound::Trait(trait_bound)
-                if trait_bound.path.segments.last().is_some_and(|seg| seg.ident == "ConnectionLike" || seg.ident == "AsyncTypedCommands" || seg.ident == "AsyncCommands"))
-        }));
+/// Runs a sync test against a cluster over every protocol and transport.
+///
+/// Accepts `config = "<RedisClusterConfiguration expression>"`,
+/// `client_builder = "<closure customizing the ClusterClientBuilder>"`, `database_id = N` and
+/// `supported_versions = "<component expression>"`.
+#[proc_macro_attribute]
+pub fn cluster_test(attr: TokenStream, input: TokenStream) -> TokenStream {
+    expand::expand(Topology::Cluster, false, attr.into(), input.into()).into()
+}
 
-        if is_connection {
-            quote! {
-                mod #test_function_name {
-                    use super::*;
-                    #item
+/// The async version of [`macro@cluster_test`]. Also accepts `multi_thread`.
+#[proc_macro_attribute]
+pub fn async_cluster_test(attr: TokenStream, input: TokenStream) -> TokenStream {
+    expand::expand(Topology::Cluster, true, attr.into(), input.into()).into()
+}
 
-                    #[rstest::rstest]
-                    #[cfg_attr(feature = "tokio-comp", case::tokio(support::RuntimeType::Tokio))]
-                    #multi_thread_case_in_support
-                    #[cfg_attr(feature = "smol-comp", case::smol(support::RuntimeType::Smol))]
-                    fn multiplexed_connection (#[case]runtime: support::RuntimeType) {
-                        let ctx = TestContext::default();
-                        support::block_on_all(async move {
-                            let conn = ctx.async_connection().await.unwrap();
-                            #function_name (conn).await
-                        }, runtime);
-                    }
+/// Runs a sync test against a sentinel deployment over every protocol and transport.
+///
+/// Accepts `masters = N`, `replicas = N` (per master) and `sentinels = N`; the defaults are 2, 3
+/// and 3.
+#[proc_macro_attribute]
+pub fn sentinel_test(attr: TokenStream, input: TokenStream) -> TokenStream {
+    expand::expand(Topology::Sentinel, false, attr.into(), input.into()).into()
+}
 
-                    #[rstest::rstest]
-                    #[cfg_attr(feature = "tokio-comp", case::tokio(support::RuntimeType::Tokio))]
-                    #multi_thread_case_in_support
-                    #[cfg_attr(feature = "smol-comp", case::smol(support::RuntimeType::Smol))]
-                    #[cfg(feature = "connection-manager")]
-                    fn connection_manager (#[case]runtime: support::RuntimeType) {
-                        let ctx = TestContext::default();
-                        support::block_on_all(async move {
-                            let conn = ctx.client.get_connection_manager().await.unwrap();
-                            #function_name (conn).await
-                        }, runtime);
-                    }
-
-                }
-            }
-        } else if is_bool {
-            quote! {
-                #item
-
-                #[rstest::rstest]
-                #[cfg_attr(feature = "tokio-comp", case::tokio(RuntimeType::Tokio))]
-                #multi_thread_case
-                #[cfg_attr(feature = "smol-comp", case::smol(RuntimeType::Smol))]
-                fn #test_function_name (#[case]runtime: RuntimeType, #[values(true, false)] arg: bool) {
-                    block_on_all(#function_name (arg), runtime);
-                }
-            }
-        } else {
-            return syn::Error::new_spanned(
-                &pat_type.ty,
-                format!("Unsupported argument type. arg pattern is: {pat_type:?}"),
-            )
-            .to_compile_error()
-            .into();
-        }
-    } else if item.sig.inputs.is_empty() {
-        quote! {
-            #item
-
-            #[rstest::rstest]
-            #[cfg_attr(feature = "tokio-comp", case::tokio(RuntimeType::Tokio))]
-            #multi_thread_case
-            #[cfg_attr(feature = "smol-comp", case::smol(RuntimeType::Smol))]
-            fn #test_function_name (#[case]runtime: RuntimeType) {
-                block_on_all(#function_name (), runtime);
-            }
-        }
-    } else {
-        return syn::Error::new_spanned(
-            &item.sig.inputs,
-            "Unsupported number of arguments in function",
-        )
-        .to_compile_error()
-        .into();
-    };
-
-    final_code.into()
+/// The async version of [`macro@sentinel_test`]. Also accepts `multi_thread`.
+#[proc_macro_attribute]
+pub fn async_sentinel_test(attr: TokenStream, input: TokenStream) -> TokenStream {
+    expand::expand(Topology::Sentinel, true, attr.into(), input.into()).into()
 }
