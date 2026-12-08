@@ -177,5 +177,78 @@ fn bench_parse_chunked(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_parse, bench_parse_chunked);
+/// Parses the replies to a 1000-command pipeline with the sync `Parser`, one
+/// `parse_value` call per reply, the way a sync connection reads a pipeline.
+/// A single read buffers many replies, so most calls find their reply already
+/// buffered.
+fn bench_sync_pipeline(c: &mut Criterion) {
+    const REPLIES: usize = 1000;
+    let mut cases: Vec<(&str, Vec<u8>, usize)> = Vec::new();
+    cases.push(("ok", b"+OK\r\n".repeat(REPLIES), REPLIES));
+    for (name, len) in [("bulk_16", 16usize), ("bulk_256", 256)] {
+        let mut v = Vec::new();
+        let data = vec![b'v'; len];
+        for _ in 0..REPLIES {
+            bulk(&mut v, &data);
+        }
+        cases.push((name, v, REPLIES));
+    }
+    // Large replies, bigger than a read, so most reads end in a partial reply
+    // and the next call starts with one buffered.
+    const LARGE: usize = 100;
+    let mut v = Vec::new();
+    for _ in 0..LARGE {
+        array_header(&mut v, 200);
+        for i in 0..200 {
+            bulk(&mut v, format!("value:{i:08}").as_bytes());
+        }
+    }
+    cases.push(("array_200_bulks", v, LARGE));
+    let mut v = Vec::new();
+    for _ in 0..LARGE {
+        v.extend_from_slice(b"%100\r\n");
+        for i in 0..100 {
+            bulk(&mut v, format!("key:{i:08}").as_bytes());
+            v.extend_from_slice(format!(":{i}\r\n").as_bytes());
+        }
+    }
+    cases.push(("map_100", v, LARGE));
+
+    let mut group = c.benchmark_group("sync_parser_pipeline");
+    for (name, wire, replies) in &cases {
+        group.throughput(Throughput::Elements(*replies as u64));
+        let mut chunks = vec![
+            (4 * 1024usize, "4096".to_string()),
+            (64 * 1024, "65536".to_string()),
+        ];
+        if *name == "array_200_bulks" {
+            // Reads far smaller than a reply, and reads that each end exactly
+            // on a reply boundary, so no call starts with a partial reply.
+            chunks.push((512, "512".to_string()));
+            chunks.push((wire.len() / replies, "aligned".to_string()));
+        }
+        for (chunk, label) in chunks {
+            group.bench_function(format!("{name}/chunk_{label}"), |b| {
+                b.iter(|| {
+                    let mut parser = redis::Parser::new();
+                    let mut reader = Chunked {
+                        data: black_box(wire),
+                        chunk,
+                    };
+                    for _ in 0..*replies {
+                        black_box(parser.parse_value(&mut reader).unwrap());
+                    }
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_parse,
+    bench_parse_chunked,
+    bench_sync_pipeline
+);
 criterion_main!(benches);

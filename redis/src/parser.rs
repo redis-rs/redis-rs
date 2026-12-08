@@ -156,6 +156,52 @@ fn header(marker: u8, len: i64) -> Option<Header> {
     Some(header)
 }
 
+/// Whether `buf` starts with a whole reply, or something the fast path will
+/// reject straight away (unknown type, bad length), found without building
+/// values or allocating. It is only a hint for deciding when to try
+/// `fast_parse_value`, which does the real validation, including the depth
+/// limit. Only the framing is followed: each element's header, payload size
+/// and how many more elements are owed.
+fn reply_is_complete(buf: &[u8]) -> bool {
+    let mut pos = 0;
+    // Elements still to read, counting the ones in open aggregates.
+    let mut owed = 1usize;
+    while owed > 0 {
+        let Some(&marker) = buf.get(pos) else {
+            return false;
+        };
+        let line_start = pos + 1;
+        let Some(cr) = find_crlf(buf, line_start) else {
+            // Without a `\r\n` the line is incomplete, unless the marker is
+            // already invalid.
+            return !b"+-:$*_%~,#!=(>|".contains(&marker);
+        };
+        owed -= 1;
+        pos = cr + 2;
+        if !b"$=!*~>%|".contains(&marker) {
+            continue;
+        }
+        let Some(len) = str::from_utf8(&buf[line_start..cr])
+            .ok()
+            .and_then(|line| line.trim().parse().ok())
+        else {
+            return true;
+        };
+        match header(marker, len) {
+            Some(Header::Done) => {}
+            Some(Header::Children(n)) => owed = owed.saturating_add(n),
+            Some(Header::Payload(len)) => match pos.checked_add(len).and_then(|e| e.checked_add(2))
+            {
+                Some(end) if end <= buf.len() => pos = end,
+                Some(_) => return false,
+                None => return true,
+            },
+            None => return true,
+        }
+    }
+    true
+}
+
 /// Reads `len` consecutive values starting at `pos`.
 ///
 /// `budget` is how many more elements may be reserved up front, across the
@@ -991,6 +1037,38 @@ impl Parser {
 
     /// Parses synchronously into a single value from the reader.
     pub fn parse_value<T: Read>(&mut self, mut reader: T) -> RedisResult<Value> {
+        // Fast path: if the decoder already holds a complete reply, decode it
+        // straight from the buffer and advance, skipping `combine`. This is
+        // the common case for pipelined reads, where a single `read` buffers
+        // many replies and only the first `parse_value` call actually blocks
+        // on I/O.
+        //
+        // A read usually ends in a partial reply, and so does a retry after
+        // `WouldBlock`/`TimedOut`. Decoding an incomplete aggregate builds
+        // values just to throw them away, so aggregates are only decoded once
+        // a check, which builds nothing and allocates nothing, finds their end. A scalar is cheap to
+        // try directly.
+        //
+        // Anything the fast path declines falls through to `combine`, which
+        // reads more, and handles errors and EOF as it always did. This relies
+        // on `combine` never partially consuming an incomplete reply from the
+        // decoder buffer: between calls the buffer starts at a reply boundary,
+        // and the fast path only consumes a reply after fully decoding it.
+        let buf = self.decoder.buffer();
+        let try_fast = match buf.first() {
+            None => false,
+            Some(b'*' | b'%' | b'~' | b'>' | b'|') => reply_is_complete(buf),
+            Some(_) => true,
+        };
+        if try_fast && let Some((value, consumed)) = fast_parse_value(buf) {
+            self.decoder.advance(&mut reader, consumed);
+            return Ok(value);
+        }
+        self.parse_combine(reader)
+    }
+
+    /// Decodes with `combine` alone, which reads more as needed.
+    fn parse_combine<T: Read>(&mut self, mut reader: T) -> RedisResult<Value> {
         let mut decoder = &mut self.decoder;
         let result = combine::decode!(decoder, reader, value(None), |input, _| {
             combine::stream::easy::Stream::from(input)
@@ -1018,7 +1096,7 @@ pub fn parse_redis_value(bytes: &[u8]) -> RedisResult<Value> {
 mod tests {
     use super::*;
     use crate::errors::ErrorKind;
-    use std::assert_matches;
+    use std::{assert_matches, collections::VecDeque};
 
     /// RESP-shaped random input for differential testing. Half of the inputs
     /// are encodings of valid value trees of every type, possibly truncated or
@@ -1129,7 +1207,7 @@ mod tests {
 
     fn assert_same_as_combine(input: &[u8]) {
         let fast = parse_redis_value(input);
-        let combine = Parser::new().parse_value(input);
+        let combine = Parser::new().parse_combine(input);
         match (&fast, &combine) {
             // Compare `Debug` output too, since `NaN != NaN`.
             (Ok(a), Ok(b)) => assert!(
@@ -1259,6 +1337,242 @@ mod tests {
                 "depth {depth}"
             );
             assert_same_as_combine(&input);
+        }
+    }
+
+    /// A `Read` that replays a script of reads and injected errors, then EOF.
+    struct Script(VecDeque<Result<Vec<u8>, io::ErrorKind>>);
+
+    impl Script {
+        /// `wire` in reads of `reads` bytes (cycled).
+        fn chunked(wire: &[u8], reads: &[usize]) -> Self {
+            let mut steps = VecDeque::new();
+            let mut rest = wire;
+            for &n in reads.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let n = n.clamp(1, rest.len());
+                steps.push_back(Ok(rest[..n].to_vec()));
+                rest = &rest[n..];
+            }
+            Self(steps)
+        }
+    }
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(kind)) => Err(kind.into()),
+                Some(Ok(mut data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.0.push_front(Ok(data.split_off(n)));
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    /// The values (as `Debug` text) and the error, if any, that one sync
+    /// `Parser` produces from `reader`.
+    type SyncOutcome = (Vec<String>, Option<(ErrorKind, String)>);
+
+    /// Calls `parse_value` (or the combine-only reference) up to `max` times,
+    /// stopping at the first error that isn't a timeout. Timeouts are retried
+    /// as `connection.rs` does.
+    fn sync_parse(mut reader: Script, max: usize, fast: bool) -> SyncOutcome {
+        let mut parser = Parser::new();
+        let mut values = Vec::new();
+        while values.len() < max {
+            let result = if fast {
+                parser.parse_value(&mut reader)
+            } else {
+                parser.parse_combine(&mut reader)
+            };
+            match result {
+                Ok(v) => values.push(format!("{v:?}")),
+                Err(e) if e.is_timeout() => {}
+                Err(e) => return (values, Some((e.kind(), e.to_string()))),
+            }
+        }
+        (values, None)
+    }
+
+    /// Cuts `replies` into three reads at every pair of offsets (`stride`
+    /// apart), with `WouldBlock`/`TimedOut` errors between them, and checks
+    /// that a sync `Parser` returns what `combine` alone does from one read.
+    fn check_sync_cuts(replies: &[&[u8]], stride: usize) {
+        let wire = replies.concat();
+        let n = replies.len();
+        let want = sync_parse(Script::chunked(&wire, &[usize::MAX]), n, false);
+        assert_eq!((want.0.len(), &want.1), (n, &None));
+        assert_eq!(
+            sync_parse(Script::chunked(&wire, &[usize::MAX]), n, true),
+            want
+        );
+
+        let errors = [
+            None,
+            Some(io::ErrorKind::WouldBlock),
+            Some(io::ErrorKind::TimedOut),
+        ];
+        let offsets: Vec<usize> = (0..wire.len())
+            .step_by(stride)
+            .chain([wire.len()])
+            .collect();
+        for &i in &offsets {
+            for &j in offsets.iter().filter(|&&j| j >= i) {
+                for e1 in errors {
+                    for e2 in errors {
+                        let mut steps = VecDeque::new();
+                        for (range, err) in [(0..i, e1), (i..j, e2), (j..wire.len(), None)] {
+                            if let Some(kind) = err {
+                                steps.push_back(Err(kind));
+                            }
+                            if !range.is_empty() {
+                                steps.push_back(Ok(wire[range].to_vec()));
+                            }
+                        }
+                        let got = sync_parse(Script(steps), n, true);
+                        assert_eq!(got, want, "cuts {i}, {j}, errors {e1:?}, {e2:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sync `Parser::parse_value` over replies split into reads at every pair
+    /// of offsets, with errors between reads. The fast path and `combine`
+    /// share one decoder buffer, and must hand over without losing or
+    /// repeating a byte. The fast path never declines a complete, valid reply
+    /// that `combine` takes, so the handoff happens on replies that a cut
+    /// leaves incomplete, wherever the cut falls.
+    #[test]
+    fn sync_parser_buffered_fast_path() {
+        check_sync_cuts(
+            &[
+                b"$5\r\nhello\r\n",
+                b"+OK\r\n",
+                b"*2\r\n*1\r\n:1\r\n$1\r\na\r\n",
+                b":42\r\n",
+                b"%1\r\n+k\r\n:1\r\n",
+                b"_\r\n",
+                b"-ERR bad\r\n",
+                b",1.5\r\n",
+                b":1\r\n",
+            ],
+            1,
+        );
+    }
+
+    /// As `sync_parser_buffered_fast_path`, with replies nested close to the
+    /// recursion limit, where the fast path and `combine` are strictest.
+    #[test]
+    fn sync_parser_buffered_fast_path_deep() {
+        let mut deep = b"*1\r\n".repeat(MAX_RECURSE_DEPTH - 2);
+        deep.extend_from_slice(b":7\r\n");
+        assert!(fast_parse_value(&deep).is_some());
+        check_sync_cuts(&[b":1\r\n", &deep, b"+OK\r\n", &deep], 23);
+    }
+
+    /// After the fast path has advanced the shared decoder buffer, a malformed
+    /// or truncated reply must still make `combine` return the same error as
+    /// it would without the fast path.
+    #[test]
+    fn sync_parser_error_after_fast_path() {
+        for wire in [
+            &b":1\r\n+OK\r\n$abc\r\n"[..],
+            b":1\r\n+OK\r\n?\r\n",
+            b":1\r\n*2\r\n:1\r\n$abc\r\n",
+            b":1\r\n+OK\r\n$5\r\nhel",
+        ] {
+            for reads in [&[usize::MAX][..], &[1], &[3], &[7, 2]] {
+                let want = sync_parse(Script::chunked(wire, reads), 10, false);
+                let got = sync_parse(Script::chunked(wire, reads), 10, true);
+                assert!(want.1.is_some() && !want.0.is_empty(), "{wire:?}");
+                assert_eq!(got, want, "{wire:?} in reads of {reads:?}");
+            }
+        }
+        // A reply the fast path skips over still reports a parse error.
+        let (values, err) = sync_parse(
+            Script::chunked(b":1\r\n+OK\r\n$abc\r\n", &[usize::MAX]),
+            10,
+            true,
+        );
+        assert_eq!(values, ["int(1)", "ok"]);
+        assert_eq!(err.unwrap().0, ErrorKind::Parse);
+    }
+
+    /// The sync parser never diverges from `combine` alone, however the
+    /// stream is split into reads. As with the codec, `combine` may skip a
+    /// byte at the very end of a read, so the result must match `combine`
+    /// given the same reads or the whole input in one read.
+    #[test]
+    fn sync_parser_never_diverges_from_combine_fuzz() {
+        fn prop(frames: Vec<RespishBytes>, reads: Vec<u8>) -> bool {
+            let wire: Vec<u8> = frames.iter().take(4).flat_map(|f| f.0.clone()).collect();
+            let reads: Vec<usize> = reads.iter().map(|&n| usize::from(n % 32) + 1).collect();
+            let reads = if reads.is_empty() {
+                vec![wire.len().max(1)]
+            } else {
+                reads
+            };
+            let got = sync_parse(Script::chunked(&wire, &reads), 8, true);
+            let same_reads = sync_parse(Script::chunked(&wire, &reads), 8, false);
+            let one_read = sync_parse(Script::chunked(&wire, &[usize::MAX]), 8, false);
+            assert!(
+                got == same_reads || got == one_read,
+                "{wire:?} in reads of {reads:?}: parser {got:?}, combine {same_reads:?}, \
+                 combine in one read {one_read:?}"
+            );
+            true
+        }
+        quickcheck::QuickCheck::new()
+            .tests(30_000)
+            .max_tests(30_000)
+            .quickcheck(prop as fn(Vec<RespishBytes>, Vec<u8>) -> bool);
+    }
+
+    /// `reply_is_complete` never says "complete" for a strict prefix of a
+    /// reply the fast path decodes, and never says "incomplete" for a reply
+    /// that the fast path decodes, so the guard in `parse_value` loses
+    /// neither speed nor values.
+    #[test]
+    fn reply_is_complete_agrees_with_fast_path() {
+        fn check(input: &[u8]) {
+            if let Some((_, n)) = fast_parse_value(input) {
+                assert!(reply_is_complete(&input[..n]), "{:?}", &input[..n]);
+                assert!(reply_is_complete(input), "{input:?}");
+                for k in 0..n {
+                    assert!(!reply_is_complete(&input[..k]), "{:?}", &input[..k]);
+                }
+            } else if !reply_is_complete(input) {
+                // Declining an incomplete reply is the point of the check.
+                assert!(Parser::new().parse_combine(input).is_err(), "{input:?}");
+            }
+        }
+        fn prop(input: RespishBytes) -> bool {
+            check(&input.0);
+            true
+        }
+        quickcheck::QuickCheck::new()
+            .tests(100_000)
+            .max_tests(100_000)
+            .quickcheck(prop as fn(RespishBytes) -> bool);
+        for wire in [
+            &b"*2\r\n*1\r\n:1\r\n$1\r\na\r\n"[..],
+            b"%1\r\n+k\r\n:1\r\n+next\r\n",
+            b"|1\r\n+k\r\n:1\r\n:5\r\n",
+            b"$5\r\nhe\r\no\r\n",
+            b">2\r\n$7\r\nmessage\r\n$1\r\nx\r\n",
+            b"*-1\r\n",
+            b"*0\r\n",
+        ] {
+            check(wire);
         }
     }
 
