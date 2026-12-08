@@ -156,6 +156,8 @@ pub(super) struct PendingRequest<C> {
 pin_project! {
     pub(super) struct Request<C> {
         pub(super) retry_params: RetryParams,
+        // The topology epoch when this attempt was dispatched.
+        pub(super) epoch: u64,
         pub(super) request: Option<PendingRequest<C>>,
         #[pin]
         pub(super) future: RequestState<BoxFuture<'static, OperationResult>>,
@@ -315,12 +317,13 @@ pub(crate) fn choose_response<C>(
 }
 
 impl<C> Future for Request<C> {
-    type Output = (Option<Retry<C>>, PollFlushAction);
+    type Output = (Option<Retry<C>>, PollFlushAction, u64);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Self::Output> {
         let mut this = self.as_mut().project();
+        let epoch = *this.epoch;
         if this.request.is_none() || this.request.as_ref().unwrap().sender.is_closed() {
-            return Poll::Ready((None, PollFlushAction::None));
+            return Poll::Ready((None, PollFlushAction::None, epoch));
         }
 
         let future = match this.future.as_mut().project() {
@@ -333,6 +336,7 @@ impl<C> Future for Request<C> {
                         request: this.request.take().unwrap(),
                     }),
                     PollFlushAction::None,
+                    epoch,
                 )
                     .into();
             }
@@ -341,7 +345,8 @@ impl<C> Future for Request<C> {
 
         // can unwrap, because we tested for `is_none`` earlier in the function
         let request = this.request.take().unwrap();
-        Poll::Ready(choose_response(result, request, this.retry_params))
+        let (retry, next) = choose_response(result, request, this.retry_params);
+        Poll::Ready((retry, next, epoch))
     }
 }
 

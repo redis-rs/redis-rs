@@ -103,7 +103,10 @@ use std::{
     io,
     ops::Deref,
     pin::{Pin, pin},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{self, Poll},
     time::Duration,
 };
@@ -537,6 +540,8 @@ fn mark_reconnecting<C>(connections: &mut ConnectionMap<C>, addr: NodeAddress) {
 /// as common parameters for connecting to nodes and executing commands.
 struct InnerCore<C> {
     conn_lock: Mutex<(ConnectionMap<C>, SlotMap)>,
+    // Counts the slot maps installed in `conn_lock`.
+    topology_epoch: AtomicU64,
     cluster_params: ClusterParams,
     pending_requests_tx: mpsc::UnboundedSender<PendingRequest<C>>,
     initial_nodes: Vec<ConnectionInfo>,
@@ -1076,7 +1081,9 @@ where
         // slots it now owns.
         self.resubscribe_all(connections, slots);
 
-        *self.conn_lock.lock().unwrap() = (std::mem::take(connections), std::mem::take(slots));
+        let mut guard = self.conn_lock.lock().unwrap();
+        *guard = (std::mem::take(connections), std::mem::take(slots));
+        self.topology_epoch.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
     }
@@ -1348,6 +1355,7 @@ where
         let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(InnerCore {
             conn_lock: Mutex::new((Default::default(), SlotMap::new())),
+            topology_epoch: AtomicU64::new(0),
             cluster_params,
             pending_requests_tx,
             initial_nodes: initial_nodes.to_vec(),
@@ -1525,6 +1533,7 @@ where
                 let future = self.inner.clone().try_request(request.cmd.clone());
                 self.in_flight_requests.push(Box::pin(Request {
                     retry_params: self.inner.cluster_params.retry_params.clone(),
+                    epoch: self.inner.topology_epoch.load(Ordering::Relaxed),
                     request: Some(request),
                     future: RequestState::Future {
                         future: Box::pin(future),
@@ -1540,6 +1549,7 @@ where
                 };
                 self.in_flight_requests.push(Box::pin(Request {
                     retry_params: self.inner.cluster_params.retry_params.clone(),
+                    epoch: self.inner.topology_epoch.load(Ordering::Relaxed),
                     request: Some(request),
                     future,
                 }));
@@ -1562,6 +1572,7 @@ where
             let future = self.inner.clone().try_request(request.cmd.clone()).boxed();
             self.in_flight_requests.push(Box::pin(Request {
                 retry_params: self.inner.cluster_params.retry_params.clone(),
+                epoch: self.inner.topology_epoch.load(Ordering::Relaxed),
                 request: Some(request),
                 future: RequestState::Future { future },
             }));
@@ -1574,7 +1585,17 @@ where
         loop {
             let (request_handling, next) =
                 match Pin::new(&mut self.in_flight_requests).poll_next(cx) {
-                    Poll::Ready(Some(result)) => result,
+                    Poll::Ready(Some((request_handling, next, epoch))) => {
+                        // A request sent before the last refresh says nothing about the slot map
+                        // installed since; its retry is stamped again and reports a problem anew.
+                        if next == PollFlushAction::RebuildSlots
+                            && epoch < self.inner.topology_epoch.load(Ordering::Relaxed)
+                        {
+                            (request_handling, PollFlushAction::None)
+                        } else {
+                            (request_handling, next)
+                        }
+                    }
                     Poll::Ready(None) | Poll::Pending => break,
                 };
 

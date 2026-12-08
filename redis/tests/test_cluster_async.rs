@@ -4636,4 +4636,229 @@ mod cluster_async {
             "a nested redirect survived reset_routing and bypassed the refreshed slot map"
         );
     }
+
+    type AsyncMockHandler =
+        Arc<dyn Fn(u16, usize, Vec<u8>) -> RedisFuture<'static, Value> + Send + Sync>;
+
+    type AsyncMockEntry = (AsyncMockHandler, Arc<atomic::AtomicUsize>);
+
+    static ASYNC_MOCK_HANDLERS: LazyLock<std::sync::RwLock<HashMap<String, AsyncMockEntry>>> =
+        LazyLock::new(Default::default);
+
+    #[derive(Clone)]
+    struct AsyncMockConnection {
+        port: u16,
+        conn_id: usize,
+        handler: AsyncMockHandler,
+    }
+
+    impl Connect for AsyncMockConnection {
+        fn connect_with_config<'a, T>(
+            info: T,
+            _config: redis::AsyncConnectionConfig,
+        ) -> RedisFuture<'a, Self>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            let info = info.into_connection_info().unwrap();
+            let (host, port) = match info.addr() {
+                redis::ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
+                _ => unreachable!(),
+            };
+            let (handler, next_id) = {
+                let map = ASYNC_MOCK_HANDLERS.read().unwrap();
+                let (handler, next_id) = map.get(&host).unwrap();
+                (handler.clone(), next_id.clone())
+            };
+            let conn_id = next_id.fetch_add(1, Ordering::SeqCst);
+            Box::pin(future::ok(Self {
+                port,
+                conn_id,
+                handler,
+            }))
+        }
+    }
+
+    impl ConnectionLike for AsyncMockConnection {
+        fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            (self.handler)(self.port, self.conn_id, cmd.get_packed_command())
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a redis::Pipeline,
+            _offset: usize,
+            _count: usize,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            Box::pin(future::ok(Vec::new()))
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    struct AsyncMockGuard(String);
+
+    impl Drop for AsyncMockGuard {
+        fn drop(&mut self) {
+            ASYNC_MOCK_HANDLERS.write().unwrap().remove(&self.0);
+        }
+    }
+
+    fn install_async_mock(
+        name: &str,
+        handler: impl Fn(u16, usize, Vec<u8>) -> RedisFuture<'static, Value> + Send + Sync + 'static,
+    ) -> AsyncMockGuard {
+        ASYNC_MOCK_HANDLERS.write().unwrap().insert(
+            name.to_string(),
+            (Arc::new(handler), Arc::new(atomic::AtomicUsize::new(0))),
+        );
+        AsyncMockGuard(name.to_string())
+    }
+
+    fn slots_value(name: &str, ranges: &[(u16, u16, u16, &[u16])]) -> Value {
+        Value::Array(
+            ranges
+                .iter()
+                .map(|(start, end, primary, replicas)| {
+                    let mut entry = vec![
+                        Value::Int(i64::from(*start)),
+                        Value::Int(i64::from(*end)),
+                        Value::Array(vec![
+                            Value::BulkString(name.as_bytes().to_vec()),
+                            Value::Int(i64::from(*primary)),
+                        ]),
+                    ];
+                    for replica in *replicas {
+                        entry.push(Value::Array(vec![
+                            Value::BulkString(name.as_bytes().to_vec()),
+                            Value::Int(i64::from(*replica)),
+                        ]));
+                    }
+                    Value::Array(entry)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_async_cluster_late_replies_from_before_a_refresh_do_not_refresh_again() {
+        let name = "test_async_cluster_late_replies_from_before_a_refresh_do_not_refresh_again";
+        let runtime_phase = Arc::new(AtomicBool::new(false));
+        let runtime_phase_handler = runtime_phase.clone();
+        let slots_calls = Arc::new(atomic::AtomicUsize::new(0));
+        let slots_calls_handler = slots_calls.clone();
+        let late_replies = Arc::new(tokio::sync::Semaphore::new(0));
+        let held_moved = Arc::new(AtomicBool::new(false));
+        let held_readonly = Arc::new(AtomicBool::new(false));
+        let triggered_refresh = Arc::new(AtomicBool::new(false));
+
+        let _guard = install_async_mock(name, move |_port, _conn_id, cmd| {
+            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
+            if is_connection_check(&cmd) {
+                return Box::pin(future::ok(Value::SimpleString("OK".into())));
+            }
+            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
+                if is_runtime {
+                    slots_calls_handler.fetch_add(1, Ordering::SeqCst);
+                }
+                return Box::pin(future::ok(slots_value(
+                    name,
+                    &[(0, 8191, 6379, &[]), (8192, 16383, 6380, &[])],
+                )));
+            }
+            // Both are sent before the refresh, and their replies arrive after it has finished.
+            if contains_slice(&cmd, b"{bar}moved") && !held_moved.swap(true, Ordering::SeqCst) {
+                let late = late_replies.clone();
+                return Box::pin(async move {
+                    late.acquire().await.unwrap().forget();
+                    parse_redis_value(format!("-MOVED 5061 {name}:6379\r\n").as_bytes())
+                });
+            }
+            if contains_slice(&cmd, b"{bar}readonly") && !held_readonly.swap(true, Ordering::SeqCst)
+            {
+                let late = late_replies.clone();
+                return Box::pin(async move {
+                    late.acquire().await.unwrap().forget();
+                    parse_redis_value(b"-READONLY You can't write against a read only replica.\r\n")
+                });
+            }
+            if is_runtime
+                && contains_slice(&cmd, b"SET")
+                && !triggered_refresh.swap(true, Ordering::SeqCst)
+            {
+                return Box::pin(future::ready(parse_redis_value(
+                    b"-READONLY You can't write against a read only replica.\r\n",
+                )));
+            }
+            if contains_slice(&cmd, b"{foo}") {
+                // New requests are dispatched only after the refresh completes.
+                late_replies.add_permits(2);
+            }
+            Box::pin(future::ok(Value::Okay))
+        });
+
+        let runtime = current_thread_runtime();
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
+            .retries(3)
+            .build()
+            .unwrap();
+        let mut connection = runtime
+            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
+            .unwrap();
+
+        runtime_phase.store(true, Ordering::SeqCst);
+
+        let mut moved_conn = connection.clone();
+        let mut readonly_conn = connection.clone();
+        let mut refresh_conn = connection.clone();
+        let (moved, readonly, (refresh, release)) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async {
+                        cmd("GET")
+                            .arg("{bar}moved")
+                            .query_async::<Value>(&mut moved_conn)
+                            .await
+                    },
+                    async {
+                        cmd("GET")
+                            .arg("{bar}readonly")
+                            .query_async::<Value>(&mut readonly_conn)
+                            .await
+                    },
+                    async {
+                        let refresh = cmd("SET")
+                            .arg("{bar}refresh")
+                            .arg("v")
+                            .query_async::<Value>(&mut refresh_conn)
+                            .await;
+                        let release = cmd("GET")
+                            .arg("{foo}")
+                            .query_async::<Value>(&mut refresh_conn)
+                            .await;
+                        (refresh, release)
+                    },
+                )
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(refresh, Ok(Value::Okay));
+        assert_eq!(release, Ok(Value::Okay));
+        assert_eq!(moved, Ok(Value::Okay));
+        assert_eq!(readonly, Ok(Value::Okay));
+
+        // A refresh started by the late replies would hold this request until it finished.
+        let after = runtime
+            .block_on(
+                cmd("GET")
+                    .arg("{bar}after")
+                    .query_async::<Value>(&mut connection),
+            )
+            .unwrap();
+        assert_eq!(after, Value::Okay);
+        assert_eq!(slots_calls.load(Ordering::SeqCst), 1);
+    }
 }
