@@ -284,7 +284,10 @@ mod cluster_async {
         assert_eq!(new_info, info);
     }
 
+    // Routing doesn't depend on the protocol, and the cluster this needs, with replicas, is slow to
+    // set up, so this runs over one protocol only.
     #[async_cluster_test(
+        protocol = "resp2",
         config = "RedisClusterConfiguration::default().num_nodes(6).num_replicas(1)"
     )]
     async fn test_async_cluster_route_info_to_nodes(cluster: TestClusterContext) {
@@ -313,6 +316,7 @@ mod cluster_async {
             .map(|server| server.connection_info())
             .collect();
         let client = ClusterClient::builder(cluster_addresses.clone())
+            .use_protocol(cluster.protocol)
             .read_routing_strategy(RandomReplicaStrategy::new())
             .build()
             .unwrap();
