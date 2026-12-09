@@ -3542,38 +3542,26 @@ mod cluster_async {
             subscribe_to_channels(&mut pubsub_conn, &mut rx, supports_redis_7).await;
 
             check_publishing(&mut publish_conn, &mut rx, supports_redis_7).await;
-        }
 
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_subscription_with_config(ctx: TestClusterContext) {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let config = redis::cluster::ClusterConfig::new().set_push_sender(tx.clone());
+            if supports_redis_7 {
+                let res = cmd("pubsub")
+                    .arg("SHARDNUMSUB")
+                    .arg("sphonewave")
+                    .query_async::<(String, usize)>(&mut pubsub_conn)
+                    .await
+                    .unwrap();
+                assert_eq!(res, ("sphonewave".to_string(), 1));
+            }
 
-            let (mut publish_conn, mut pubsub_conn) = join!(
-                ctx.async_connection_with_config(config.clone()),
-                ctx.async_connection_with_config(config)
+            // The connection stays usable after the push receiver is dropped.
+            drop(rx);
+            assert_eq!(
+                cmd("PING")
+                    .query_async::<String>(&mut pubsub_conn)
+                    .await
+                    .unwrap(),
+                "PONG".to_string()
             );
-            let supports_redis_7 = ctx.supports(REDIS_CE_7_0);
-
-            subscribe_to_channels(&mut pubsub_conn, &mut rx, supports_redis_7).await;
-
-            check_publishing(&mut publish_conn, &mut rx, supports_redis_7).await;
-        }
-
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_shardnumsub(ctx: TestClusterContext) {
-            skip_if_context_does_not_support!(ctx, REDIS_CE_7_0);
-
-            let mut pubsub_conn = ctx.async_connection().await;
-            let _: () = pubsub_conn.ssubscribe("foo").await.unwrap();
-
-            let res = cmd("pubsub")
-                .arg("SHARDNUMSUB")
-                .arg("foo")
-                .query_async::<(String, usize)>(&mut pubsub_conn)
-                .await
-                .unwrap();
-            assert_eq!(res, ("foo".to_string(), 1));
         }
 
         #[async_cluster_test(protocol = "resp3")]
@@ -3650,40 +3638,8 @@ mod cluster_async {
                 rx.try_recv(),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty)
             );
-        }
 
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_connection_is_still_usable_if_pubsub_receiver_is_dropped(
-            ctx: TestClusterContext,
-        ) {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let config = redis::cluster::ClusterConfig::new().set_push_sender(tx.clone());
-
-            let mut pubsub_conn = ctx.async_connection_with_config(config).await;
-            let supports_redis_7 = ctx.supports(REDIS_CE_7_0);
-
-            subscribe_to_channels(&mut pubsub_conn, &mut rx, supports_redis_7).await;
-
-            drop(rx);
-
-            assert_eq!(
-                cmd("PING")
-                    .query_async::<String>(&mut pubsub_conn)
-                    .await
-                    .unwrap(),
-                "PONG".to_string()
-            );
-        }
-
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_multiple_subscribes_and_unsubscribes_work(ctx: TestClusterContext) {
-            // In this test we subscribe on all subscription variations to 3 channels in a single call, then unsubscribe from 2 channels.
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let config = redis::cluster::ClusterConfig::new().set_push_sender(tx.clone());
-
-            let mut pubsub_conn = ctx.async_connection_with_config(config).await;
-            let supports_redis_7 = ctx.supports(REDIS_CE_7_0);
-
+            // Subscribing and unsubscribing several channels at once.
             let _: () = pubsub_conn
                 .subscribe(&[
                     "regular-phonewave1",
