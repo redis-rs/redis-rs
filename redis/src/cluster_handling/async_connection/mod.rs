@@ -540,7 +540,7 @@ fn mark_reconnecting<C>(connections: &mut ConnectionMap<C>, addr: NodeAddress) {
 /// as common parameters for connecting to nodes and executing commands.
 struct InnerCore<C> {
     conn_lock: Mutex<(ConnectionMap<C>, SlotMap)>,
-    // Counts the slot maps installed in `conn_lock`.
+    // Counts the number of topology refreshes.
     topology_epoch: AtomicU64,
     cluster_params: ClusterParams,
     pending_requests_tx: mpsc::UnboundedSender<PendingRequest<C>>,
@@ -572,11 +572,13 @@ where
         routing: &'a MultipleNodeRoutingInfo,
         response_policy: Option<ResponsePolicy>,
     ) -> OperationResult {
-        let (receivers, requests): (Vec<_>, Vec<_>) = {
+        let (epoch, (receivers, requests)): (_, (Vec<_>, Vec<_>)) = {
             let guard = self.conn_lock.lock().unwrap();
+            let epoch = self.topology_epoch.load(Ordering::Relaxed);
             if guard.0.is_empty() {
                 return (
                     OperationTarget::FanOut,
+                    epoch,
                     Result::Err(
                         (
                             ErrorKind::ClusterConnectionNotFound,
@@ -621,7 +623,7 @@ where
             // succeed although it wasn't sent to some of them, while the sync connection fails it. Now that
             // the policies wait for every node, mapping a missing node to an error here wouldn't keep the
             // requests to the other nodes from being sent.
-            match routing {
+            let requests = match routing {
                 MultipleNodeRoutingInfo::AllNodes => slot_map
                     .addresses_for_all_nodes()
                     .into_iter()
@@ -647,7 +649,8 @@ where
                         })
                     })
                     .unzip(),
-            }
+            };
+            (epoch, requests)
         };
         for request in requests {
             let _ = self.pending_requests_tx.send(request);
@@ -655,6 +658,7 @@ where
 
         (
             OperationTarget::FanOut,
+            epoch,
             Self::aggregate_results(receivers, routing, response_policy)
                 .await
                 .map(Response::Single),
@@ -825,11 +829,12 @@ where
         };
 
         match self.get_connection(route).await {
-            Ok((addr, mut conn)) => (
+            (epoch, Ok((addr, mut conn))) => (
                 addr.into(),
+                epoch,
                 conn.req_packed_command(&cmd).await.map(Response::Single),
             ),
-            Err(err) => (OperationTarget::NotFound, Err(err)),
+            (epoch, Err(err)) => (OperationTarget::NotFound, epoch, Err(err)),
         }
     }
 
@@ -841,13 +846,14 @@ where
         route: InternalSingleNodeRouting<C>,
     ) -> OperationResult {
         match self.get_connection(route).await {
-            Ok((addr, mut conn)) => (
+            (epoch, Ok((addr, mut conn))) => (
                 OperationTarget::Node { address: addr },
+                epoch,
                 conn.req_packed_commands(&pipeline, offset, count)
                     .await
                     .map(Response::Multiple),
             ),
-            Err(err) => (OperationTarget::NotFound, Err(err)),
+            (epoch, Err(err)) => (OperationTarget::NotFound, epoch, Err(err)),
         }
     }
 
@@ -855,6 +861,7 @@ where
         match cmd {
             CmdArg::Reconnect(addr) => (
                 OperationTarget::Node { address: addr },
+                self.topology_epoch.load(Ordering::Relaxed),
                 // this is intended to make the caller trigger reconnection
                 Err(RedisError::from((ErrorKind::Io, "connection dropped"))),
             ),
@@ -871,43 +878,55 @@ where
         }
     }
 
+    /// Also returns the topology epoch of the slot map and connections the route was resolved by.
     async fn get_connection(
         &self,
         route: InternalSingleNodeRouting<C>,
-    ) -> RedisResult<(NodeAddress, C)> {
+    ) -> (u64, RedisResult<(NodeAddress, C)>) {
         let route = match route {
             InternalSingleNodeRouting::Random => {
                 let guard = self.conn_lock.lock().unwrap();
+                let epoch = self.topology_epoch.load(Ordering::Relaxed);
                 return match get_random_connection(&guard.0) {
-                    Some((addr, conn)) => Ok((addr, conn)),
-                    None => {
-                        Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into())
-                    }
+                    Some((addr, conn)) => (epoch, Ok((addr, conn))),
+                    None => (
+                        epoch,
+                        Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into()),
+                    ),
                 };
             }
             InternalSingleNodeRouting::SpecificNode(route) => route,
             InternalSingleNodeRouting::Connection { identifier, conn } => {
-                return Ok((identifier, conn));
+                return (
+                    self.topology_epoch.load(Ordering::Relaxed),
+                    Ok((identifier, conn)),
+                );
             }
             InternalSingleNodeRouting::Redirect { redirect, .. } => {
+                let epoch = self.topology_epoch.load(Ordering::Relaxed);
                 // redirected requests shouldn't use a random connection, so they have a separate codepath.
-                return self.get_redirected_connection(redirect).await;
+                return (epoch, self.get_redirected_connection(redirect).await);
             }
             InternalSingleNodeRouting::ByAddress(address) => {
                 let guard = self.conn_lock.lock().unwrap();
+                let epoch = self.topology_epoch.load(Ordering::Relaxed);
                 return match guard.0.get(&address).and_then(ConnState::connected) {
-                    Some(conn) => Ok((address, conn)),
-                    None => Err((
-                        ErrorKind::ClusterConnectionNotFound,
-                        "Requested connection not found",
-                        address.to_string(),
-                    )
-                        .into()),
+                    Some(conn) => (epoch, Ok((address, conn))),
+                    None => (
+                        epoch,
+                        Err((
+                            ErrorKind::ClusterConnectionNotFound,
+                            "Requested connection not found",
+                            address.to_string(),
+                        )
+                            .into()),
+                    ),
                 };
             }
         };
 
         let guard = self.conn_lock.lock().unwrap();
+        let epoch = self.topology_epoch.load(Ordering::Relaxed);
         let preferred = guard
             .1
             .slot_addr_for_route(route, self.routing_strategy.as_deref())
@@ -916,7 +935,7 @@ where
         if let Some(ref addr) = preferred
             && let Some(conn) = guard.0.get(addr).and_then(ConnState::connected)
         {
-            return Ok((addr.clone(), conn));
+            return (epoch, Ok((addr.clone(), conn)));
         }
 
         // The preferred node is not connected (e.g. it is being repaired by the `reconnect_loop` future).
@@ -933,16 +952,19 @@ where
                     .map(|conn| (candidate, conn))
             });
         if let Some(found) = fallback {
-            return Ok(found);
+            return (epoch, Ok(found));
         }
 
         // Pick the random connection under the same lock as the slot lookup: a recovery in between
         // would have changed the connections and the slot map it was made against.
         if let Some((random_addr, random_conn)) = get_random_connection(&guard.0) {
-            return Ok((random_addr, random_conn));
+            return (epoch, Ok((random_addr, random_conn)));
         }
 
-        Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into())
+        (
+            epoch,
+            Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into()),
+        )
     }
 
     async fn get_redirected_connection(&self, redirect: Redirect) -> RedisResult<(NodeAddress, C)> {
@@ -1291,7 +1313,8 @@ enum OperationTarget {
     NotFound,
     FanOut,
 }
-type OperationResult = (OperationTarget, Result<Response, RedisError>);
+// The `u64` is the topology epoch the request was routed under.
+type OperationResult = (OperationTarget, u64, Result<Response, RedisError>);
 
 impl From<NodeAddress> for OperationTarget {
     fn from(address: NodeAddress) -> Self {
@@ -1533,7 +1556,6 @@ where
                 let future = self.inner.clone().try_request(request.cmd.clone());
                 self.in_flight_requests.push(Box::pin(Request {
                     retry_params: self.inner.cluster_params.retry_params.clone(),
-                    epoch: self.inner.topology_epoch.load(Ordering::Relaxed),
                     request: Some(request),
                     future: RequestState::Future {
                         future: Box::pin(future),
@@ -1549,7 +1571,6 @@ where
                 };
                 self.in_flight_requests.push(Box::pin(Request {
                     retry_params: self.inner.cluster_params.retry_params.clone(),
-                    epoch: self.inner.topology_epoch.load(Ordering::Relaxed),
                     request: Some(request),
                     future,
                 }));
@@ -1572,7 +1593,6 @@ where
             let future = self.inner.clone().try_request(request.cmd.clone()).boxed();
             self.in_flight_requests.push(Box::pin(Request {
                 retry_params: self.inner.cluster_params.retry_params.clone(),
-                epoch: self.inner.topology_epoch.load(Ordering::Relaxed),
                 request: Some(request),
                 future: RequestState::Future { future },
             }));
@@ -1585,17 +1605,16 @@ where
         loop {
             let (request_handling, next) =
                 match Pin::new(&mut self.in_flight_requests).poll_next(cx) {
-                    Poll::Ready(Some((request_handling, next, epoch))) => {
-                        // A request sent before the last refresh says nothing about the slot map
-                        // installed since; its retry is stamped again and reports a problem anew.
-                        if next == PollFlushAction::RebuildSlots
-                            && epoch < self.inner.topology_epoch.load(Ordering::Relaxed)
+                    Poll::Ready(Some((request_handling, next))) => match next {
+                        // A request routed before the last refresh says nothing about the slot map
+                        // installed since; its retry is routed again and reports a problem anew.
+                        PollFlushAction::RebuildSlots { from_epoch }
+                            if from_epoch < self.inner.topology_epoch.load(Ordering::Relaxed) =>
                         {
                             (request_handling, PollFlushAction::None)
-                        } else {
-                            (request_handling, next)
                         }
-                    }
+                        next => (request_handling, next),
+                    },
                     Poll::Ready(None) | Poll::Pending => break,
                 };
 
@@ -1640,7 +1659,11 @@ where
         for (pending_request, retry_params) in inflight_requests {
             self.handle_retries(
                 request::choose_response(
-                    (OperationTarget::NotFound, Err(refresh_error.clone())),
+                    (
+                        OperationTarget::NotFound,
+                        self.inner.topology_epoch.load(Ordering::Relaxed),
+                        Err(refresh_error.clone()),
+                    ),
                     pending_request,
                     &retry_params,
                 )
@@ -1708,7 +1731,7 @@ where
 #[derive(Debug, PartialEq)]
 enum PollFlushAction {
     None,
-    RebuildSlots,
+    RebuildSlots { from_epoch: u64 },
     Reconnect(HashSet<NodeAddress>),
     ReconnectFromInitialConnections,
 }
@@ -1720,7 +1743,9 @@ impl PollFlushAction {
             (Self::ReconnectFromInitialConnections, _)
             | (_, Self::ReconnectFromInitialConnections) => Self::ReconnectFromInitialConnections,
 
-            (Self::RebuildSlots, _) | (_, Self::RebuildSlots) => Self::RebuildSlots,
+            (rebuild @ Self::RebuildSlots { .. }, _) | (_, rebuild @ Self::RebuildSlots { .. }) => {
+                rebuild
+            }
 
             (Self::Reconnect(mut addrs), Self::Reconnect(new_addrs)) => {
                 addrs.extend(new_addrs);
@@ -1784,7 +1809,7 @@ where
 
             match ready!(self.poll_complete(cx)) {
                 PollFlushAction::None => return Poll::Ready(Ok(())),
-                PollFlushAction::RebuildSlots => {
+                PollFlushAction::RebuildSlots { .. } => {
                     warn!("async cluster client recovery: beginning slot refresh");
                     self.state = ConnectionState::Recover(RecoverFuture::RecoverSlots(Box::pin(
                         self.inner.clone().refresh_slots(),
