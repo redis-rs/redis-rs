@@ -280,7 +280,11 @@ impl ConnectionAddr {
         }
     }
 
-    #[cfg(feature = "cluster")]
+    #[cfg(any(
+        feature = "cluster",
+        feature = "tls-rustls",
+        feature = "tls-native-tls"
+    ))]
     pub(crate) fn tls_mode(&self) -> Option<TlsMode> {
         match self {
             Self::TcpTls { insecure, .. } => {

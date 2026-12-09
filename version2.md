@@ -54,7 +54,7 @@ Insecure TLS (`rediss://...#insecure` or `TlsMode::Insecure`) skips server certi
 
 The case existing code is most likely to hit is the cluster one: `ClusterClientBuilder::certs` used to switch the TLS mode to secure when none was set, which upgraded `#insecure` seed nodes to verified TLS. With a `root_cert`, the builder now returns an error if `.tls(TlsMode::Insecure)` is set, or if no mode is set and any seed node uses `#insecure`. The check no longer depends on whether `.tls()` or `.certs()` is called first.
 
-Client certificates without a `root_cert` are unaffected and still build with insecure TLS.
+Client certificates without a `root_cert` are unaffected. On the cluster builder they still enforce secure TLS when no mode is set, as documented on `ClusterClientBuilder::certs`, so `#insecure` seed nodes are upgraded to verified TLS in that case.
 
 **Migration:** to keep the old cluster behavior, set the secure mode explicitly:
 

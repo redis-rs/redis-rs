@@ -9,7 +9,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::connection::TlsConnParams;
 use crate::types::redacted_if_set;
-use crate::{Client, ConnectionAddr, ConnectionInfo, ErrorKind, RedisError, RedisResult};
+use crate::{Client, ConnectionAddr, ConnectionInfo, ErrorKind, RedisError, RedisResult, TlsMode};
 
 /// Structure to hold mTLS client _certificate_ and _key_ binaries in PEM format
 ///
@@ -102,7 +102,7 @@ impl std::fmt::Debug for TlsCertificates {
 
 const ROOT_CERT_WITH_INSECURE_ERROR: &str = "A root certificate cannot be used with insecure TLS, which skips server certificate verification.";
 
-pub(crate) fn validate_root_cert(has_root_cert: bool, insecure: bool) -> RedisResult<()> {
+fn validate_root_cert(has_root_cert: bool, insecure: bool) -> RedisResult<()> {
     if has_root_cert && insecure {
         return Err(RedisError::from((
             ErrorKind::InvalidClientConfig,
@@ -110,6 +110,33 @@ pub(crate) fn validate_root_cert(has_root_cert: bool, insecure: bool) -> RedisRe
         )));
     }
     Ok(())
+}
+
+/// Rejects a root certificate in `certificates` when `mode` skips server certificate verification.
+pub(crate) fn validate_certificates(
+    certificates: &TlsCertificates,
+    mode: TlsMode,
+) -> RedisResult<()> {
+    validate_root_cert(certificates.root_cert.is_some(), mode == TlsMode::Insecure)
+}
+
+/// Rejects an address whose already parsed TLS parameters hold a root certificate while the
+/// address uses insecure TLS.
+#[cfg(feature = "sentinel")]
+pub(crate) fn validate_addr_tls_params(addr: &ConnectionAddr) -> RedisResult<()> {
+    match addr {
+        ConnectionAddr::TcpTls {
+            insecure,
+            tls_params,
+            ..
+        } => validate_root_cert(
+            tls_params
+                .as_ref()
+                .is_some_and(TlsConnParams::has_root_cert),
+            *insecure,
+        ),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(feature = "sentinel")]
@@ -133,8 +160,8 @@ pub(crate) fn inner_build_with_tls(
     mut connection_info: ConnectionInfo,
     certificates: &TlsCertificates,
 ) -> RedisResult<Client> {
-    if let ConnectionAddr::TcpTls { insecure, .. } = connection_info.addr {
-        validate_root_cert(certificates.root_cert.is_some(), insecure)?;
+    if let Some(mode) = connection_info.addr.tls_mode() {
+        validate_certificates(certificates, mode)?;
     }
 
     let tls_params = retrieve_tls_certificates(certificates)?;

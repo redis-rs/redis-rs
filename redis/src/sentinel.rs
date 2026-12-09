@@ -141,6 +141,10 @@ use crate::aio::MultiplexedConnection;
 use crate::client::AsyncConnectionConfig;
 #[cfg(feature = "tls-rustls")]
 use crate::tls::retrieve_tls_certificates;
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+use crate::tls::validate_addr_tls_params;
+#[cfg(feature = "tls-rustls")]
+use crate::tls::validate_certificates;
 use crate::{
     Client, Cmd, Connection, ConnectionAddr, ErrorKind, FromRedisValue, IntoConnectionInfo,
     ProtocolVersion, RedisConnectionInfo, RedisError, Role, TlsMode, cmd,
@@ -149,8 +153,6 @@ use crate::{
     io::tcp::TcpSettings,
     types::{RedisResult, redacted_if_set},
 };
-#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-use crate::{connection::TlsConnParams, tls::validate_root_cert};
 
 fn not_a_sentinel_error() -> RedisError {
     const ERR_MSG: &str = "Address does not point to a sentinel node";
@@ -1565,11 +1567,11 @@ impl SentinelClientBuilder {
             )));
         }
         #[cfg(feature = "tls-rustls")]
-        if let Some(certs) = &self.client_to_redis_params.certificates {
-            validate_root_cert(
-                certs.root_cert.is_some(),
-                self.client_to_redis_params.tls_mode == Some(TlsMode::Insecure),
-            )?;
+        if let (Some(certs), Some(mode)) = (
+            &self.client_to_redis_params.certificates,
+            self.client_to_redis_params.tls_mode,
+        ) {
+            validate_certificates(certs, mode)?;
         }
 
         let mut client_to_redis_connection_info = RedisConnectionInfo::default();
@@ -1615,7 +1617,7 @@ impl SentinelClientBuilder {
                 }
                 ConnectionAddr::TcpTls {
                     insecure,
-                    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+                    #[cfg(feature = "tls-rustls")]
                     tls_params,
                     ..
                 } => {
@@ -1624,16 +1626,8 @@ impl SentinelClientBuilder {
                     }
                     #[cfg(feature = "tls-rustls")]
                     if let Some(certs) = &self.client_to_sentinel_params.certificates {
-                        validate_root_cert(certs.root_cert.is_some(), *insecure)?;
                         *tls_params = Some(retrieve_tls_certificates(certs)?);
                     }
-                    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-                    validate_root_cert(
-                        tls_params
-                            .as_ref()
-                            .is_some_and(TlsConnParams::has_root_cert),
-                        *insecure,
-                    )?;
                 }
                 ConnectionAddr::Unix(_) => {
                     if self.client_to_sentinel_params.tls_mode.is_some() {
@@ -1651,6 +1645,8 @@ impl SentinelClientBuilder {
                     }
                 }
             }
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+            validate_addr_tls_params(sentinel)?;
         }
 
         let mut client_to_sentinel_redis_connection_info = RedisConnectionInfo::default();

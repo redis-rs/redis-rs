@@ -40,7 +40,7 @@ use crate::connection::TlsConnParams;
 use crate::cluster_async;
 
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-use crate::tls::{TlsCertificates, retrieve_tls_certificates, validate_root_cert};
+use crate::tls::{TlsCertificates, retrieve_tls_certificates, validate_certificates};
 
 /// Parameters specific to builder, so that
 /// builder parameters may have different types
@@ -472,13 +472,17 @@ impl ClusterClientBuilder {
         let builder_params = {
             let mut params = builder_params;
             if let Some(certs) = &params.certs {
-                let insecure = match params.tls {
-                    Some(mode) => mode == TlsMode::Insecure,
-                    None => initial_nodes
+                let mode = params.tls.unwrap_or_else(|| {
+                    if initial_nodes
                         .iter()
-                        .any(|node| node.addr.tls_mode() == Some(TlsMode::Insecure)),
-                };
-                validate_root_cert(certs.root_cert.is_some(), insecure)?;
+                        .any(|node| node.addr.tls_mode() == Some(TlsMode::Insecure))
+                    {
+                        TlsMode::Insecure
+                    } else {
+                        TlsMode::Secure
+                    }
+                });
+                validate_certificates(certs, mode)?;
                 params.tls.get_or_insert(TlsMode::Secure);
             }
             params
@@ -606,8 +610,8 @@ impl ClusterClientBuilder {
 
     /// Sets TLS mode for the new ClusterClient.
     ///
-    /// If no mode is set, the builder uses [`TlsMode::Secure`] with certificates
-    /// or infers the mode from the first initial node without certificates.
+    /// If no mode is set, the builder infers it from the first initial node, or uses
+    /// [`TlsMode::Secure`] when certificates are set with [`ClusterClientBuilder::certs`].
     #[cfg(any(feature = "tls-native-tls", feature = "tls-rustls"))]
     pub fn tls(mut self, tls: TlsMode) -> Self {
         self.builder_params.tls = Some(tls);
@@ -635,8 +639,11 @@ impl ClusterClientBuilder {
 
     /// Sets raw TLS certificates for the new ClusterClient.
     ///
-    /// When certificates are supplied, the TLS mode defaults to [`TlsMode::Secure`].
-    /// With a `root_cert`, [`Self::build`] returns
+    /// If no TLS mode is set with [`ClusterClientBuilder::tls`], setting certificates makes the
+    /// connection use [`TlsMode::Secure`], even if the initial nodes use `#insecure`. This only
+    /// ever raises the security of the connection.
+    ///
+    /// A `root_cert` cannot be combined with insecure TLS: [`Self::build`] returns
     /// [`InvalidClientConfig`](ErrorKind::InvalidClientConfig) if the mode is explicitly
     /// [`TlsMode::Insecure`], or if no mode is set and any initial node uses `#insecure`.
     ///
@@ -1479,6 +1486,8 @@ mod tests {
 
             assert_eq!(inferred.tls, Some(TlsMode::Insecure));
             assert_eq!(explicit.tls, Some(TlsMode::Insecure));
+            // Certificates without a `root_cert` and without an explicit mode enforce secure TLS,
+            // as documented on `ClusterClientBuilder::certs`.
             assert_eq!(with_certs.tls, Some(TlsMode::Secure));
         }
     }
