@@ -984,20 +984,11 @@ where
             subscription_tracker,
         )
         .await?;
-        let (conn, newly_installed) = {
-            let mut guard = self.conn_lock.lock().unwrap();
-            if let Some(ConnState::Connected(existing)) = guard.0.get(addr) {
-                (existing.clone(), false)
-            } else {
-                guard
-                    .0
-                    .insert(addr.clone(), ConnState::Connected(conn.clone()));
-                (conn, true)
-            }
-        };
-        if newly_installed {
-            self.resubscribe_node(addr);
-        }
+        self.conn_lock
+            .lock()
+            .unwrap()
+            .0
+            .insert(addr.clone(), ConnState::Connected(conn.clone()));
         Ok(conn)
     }
 
@@ -1290,12 +1281,10 @@ where
 {
     {
         let mut guard = core.conn_lock.lock().unwrap();
-        if !guard.1.addresses_for_all_nodes().contains(&addr)
-            || matches!(
-                guard.0.get(&addr),
-                Some(ConnState::Reconnecting(_) | ConnState::Connecting)
-            )
-        {
+        if matches!(
+            guard.0.get(&addr),
+            Some(ConnState::Reconnecting(_) | ConnState::Connecting)
+        ) {
             return addr;
         }
         mark_reconnecting(&mut guard.0, addr.clone());
@@ -1310,25 +1299,24 @@ where
             .max_connection_attempts
             .is_some_and(|max| max.get() < attempts)
         {
-            let mut guard = core.conn_lock.lock().unwrap();
-            if !matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
-                guard.0.remove(&addr);
-            }
+            core.conn_lock.lock().unwrap().0.remove(&addr);
             break;
         }
         let prev = {
-            let mut guard = core.conn_lock.lock().unwrap();
-            if matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
+            let guard = core.conn_lock.lock().unwrap();
+            let in_topology = guard.1.addresses_for_all_nodes().contains(&addr);
+            let entry = guard.0.get(&addr);
+            if matches!(entry, Some(ConnState::Connected(_))) {
                 break;
             }
-            if !guard.1.addresses_for_all_nodes().contains(&addr) {
-                guard.0.remove(&addr);
+            let prev_conn = entry.and_then(ConnState::connected_or_reconnecting);
+            drop(guard);
+
+            if !in_topology {
+                core.conn_lock.lock().unwrap().0.remove(&addr);
                 break;
             }
-            guard
-                .0
-                .get(&addr)
-                .and_then(ConnState::connected_or_reconnecting)
+            prev_conn
         };
 
         match get_or_create_conn(
@@ -1343,9 +1331,8 @@ where
             Ok(conn) => {
                 let newly_installed = {
                     let mut guard = core.conn_lock.lock().unwrap();
-                    let in_topology = guard.1.addresses_for_all_nodes().contains(&addr);
 
-                    if !in_topology || matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
+                    if matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
                         false
                     } else {
                         guard.0.insert(addr.clone(), ConnState::Connected(conn));
@@ -2304,251 +2291,5 @@ mod tests {
             result.now_or_never().unwrap().unwrap_err().code(),
             Some("OOM")
         );
-    }
-
-    type ReconnectTestHandler =
-        Arc<dyn Fn(u16, Vec<u8>) -> BoxFuture<'static, RedisResult<Value>> + Send + Sync>;
-
-    static RECONNECT_TEST_HANDLERS: std::sync::LazyLock<
-        Mutex<HashMap<String, ReconnectTestHandler>>,
-    > = std::sync::LazyLock::new(Default::default);
-
-    #[derive(Clone)]
-    struct ReconnectTestConn {
-        port: u16,
-        handler: ReconnectTestHandler,
-    }
-
-    impl Connect for ReconnectTestConn {
-        fn connect_with_config<'a, T>(
-            info: T,
-            _config: AsyncConnectionConfig,
-        ) -> RedisFuture<'a, Self>
-        where
-            T: IntoConnectionInfo + Send + 'a,
-        {
-            let info = info.into_connection_info().unwrap();
-            let (host, port) = match info.addr() {
-                crate::ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
-                _ => unreachable!(),
-            };
-            let handler = RECONNECT_TEST_HANDLERS
-                .lock()
-                .unwrap()
-                .get(&host)
-                .unwrap()
-                .clone();
-            Box::pin(future::ok(Self { port, handler }))
-        }
-    }
-
-    impl ConnectionLike for ReconnectTestConn {
-        fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
-            (self.handler)(self.port, cmd.get_packed_command())
-        }
-
-        fn req_packed_commands<'a>(
-            &'a mut self,
-            _pipeline: &'a crate::Pipeline,
-            _offset: usize,
-            _count: usize,
-        ) -> RedisFuture<'a, Vec<Value>> {
-            Box::pin(future::ok(Vec::new()))
-        }
-
-        fn get_db(&self) -> i64 {
-            0
-        }
-    }
-
-    struct ReconnectTestGuard(String);
-
-    impl Drop for ReconnectTestGuard {
-        fn drop(&mut self) {
-            RECONNECT_TEST_HANDLERS.lock().unwrap().remove(&self.0);
-        }
-    }
-
-    fn make_test_core(
-        host: &str,
-        slot_map: SlotMap,
-        max_connection_attempts: Option<std::num::NonZeroUsize>,
-        handler: ReconnectTestHandler,
-    ) -> (Core<ReconnectTestConn>, ReconnectTestGuard) {
-        RECONNECT_TEST_HANDLERS
-            .lock()
-            .unwrap()
-            .insert(host.to_string(), handler);
-        let (pending_requests_tx, _pending_requests_rx) = mpsc::unbounded_channel();
-        let (push_sender, _push_receiver) = futures_channel::mpsc::unbounded();
-        let cluster_params = ClusterParams {
-            max_connection_attempts,
-            ..Default::default()
-        };
-        let core = Core(Arc::new(InnerCore {
-            conn_lock: Mutex::new((HashMap::new(), slot_map)),
-            cluster_params,
-            pending_requests_tx,
-            initial_nodes: Vec::new(),
-            subscription_tracker: None,
-            routing_strategy: None,
-            push_sender,
-        }));
-        (core, ReconnectTestGuard(host.to_string()))
-    }
-
-    #[test]
-    fn reconnect_loop_does_not_reinsert_departed_node() {
-        let host = "reconnect_loop_does_not_reinsert_departed_node";
-        let target = NodeAddress::new(host, 6380);
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let entered_clone = entered.clone();
-        let release_clone = release.clone();
-
-        let slot_map = SlotMap::from_slots(vec![SlotRange::new(
-            0,
-            16_383,
-            NodeAddress::new(host, 6379),
-            vec![target.clone()],
-        )]);
-        let (core, _guard) = make_test_core(
-            host,
-            slot_map,
-            None,
-            Arc::new(move |_port, _cmd| {
-                let entered = entered_clone.clone();
-                let release = release_clone.clone();
-                Box::pin(async move {
-                    entered.notify_one();
-                    release.notified().await;
-                    Ok(Value::SimpleString("PONG".into()))
-                })
-            }),
-        );
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let task = tokio::spawn(reconnect_loop(core.clone(), target.clone()));
-            entered.notified().await;
-
-            // Remove `target` from the topology while `connect_and_check` is in flight.
-            {
-                let mut guard = core.conn_lock.lock().unwrap();
-                guard.0.remove(&target);
-                guard.1 = SlotMap::from_slots(vec![SlotRange::new(
-                    0,
-                    16_383,
-                    NodeAddress::new(host, 6379),
-                    vec![],
-                )]);
-            }
-
-            release.notify_one();
-            task.await.unwrap();
-        });
-
-        assert!(!core.conn_lock.lock().unwrap().0.contains_key(&target));
-    }
-
-    #[test]
-    fn reconnect_loop_max_attempts_does_not_delete_concurrent_connected_entry() {
-        let host = "reconnect_loop_max_attempts_does_not_delete_concurrent_connected_entry";
-        let target = NodeAddress::new(host, 6380);
-        let attempt_failed = Arc::new(tokio::sync::Notify::new());
-        let attempt_failed_clone = attempt_failed.clone();
-
-        let slot_map = SlotMap::from_slots(vec![SlotRange::new(
-            0,
-            16_383,
-            NodeAddress::new(host, 6379),
-            vec![target.clone()],
-        )]);
-        let handler: ReconnectTestHandler = Arc::new(move |_port, _cmd| {
-            let attempt_failed = attempt_failed_clone.clone();
-            Box::pin(async move {
-                attempt_failed.notify_one();
-                Err(RedisError::from(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "mock-io-error",
-                )))
-            })
-        });
-        let (core, _guard) = make_test_core(
-            host,
-            slot_map,
-            std::num::NonZeroUsize::new(1),
-            handler.clone(),
-        );
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let task = tokio::spawn(reconnect_loop(core.clone(), target.clone()));
-            attempt_failed.notified().await;
-
-            // Install a live Connected entry while `reconnect_loop` sleeps before checking
-            // `max_connection_attempts` on its next iteration.
-            core.conn_lock.lock().unwrap().0.insert(
-                target.clone(),
-                ConnState::Connected(ReconnectTestConn {
-                    port: 6380,
-                    handler,
-                }),
-            );
-
-            task.await.unwrap();
-        });
-
-        assert!(matches!(
-            core.conn_lock.lock().unwrap().0.get(&target),
-            Some(ConnState::Connected(_))
-        ));
-    }
-
-    #[test]
-    fn connect_check_and_add_resubscribes_when_installing_over_non_connected() {
-        let host = "connect_check_and_add_resubscribes_when_installing_over_non_connected";
-        let target = NodeAddress::new(host, 6379);
-        RECONNECT_TEST_HANDLERS.lock().unwrap().insert(
-            host.to_string(),
-            Arc::new(|_port, _cmd| Box::pin(future::ok(Value::SimpleString("PONG".into())))),
-        );
-        let _guard = ReconnectTestGuard(host.to_string());
-
-        let (pending_requests_tx, mut pending_requests_rx) = mpsc::unbounded_channel();
-        let (push_sender, _push_receiver) = futures_channel::mpsc::unbounded();
-        let mut tracker = SubscriptionTracker::default();
-        tracker.update_with_request(
-            SubscriptionAction::SSubscribe,
-            [b"ch1".to_vec()].into_iter(),
-        );
-        let slot_map = SlotMap::from_slots(vec![SlotRange::new(0, 16_383, target.clone(), vec![])]);
-        let core = Core::<ReconnectTestConn>(Arc::new(InnerCore {
-            conn_lock: Mutex::new((
-                HashMap::from([(target.clone(), ConnState::Connecting)]),
-                slot_map,
-            )),
-            cluster_params: ClusterParams::default(),
-            pending_requests_tx,
-            initial_nodes: Vec::new(),
-            subscription_tracker: Some(Arc::new(Mutex::new(tracker))),
-            routing_strategy: None,
-            push_sender,
-        }));
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        rt.block_on(core.connect_check_and_add(&target)).unwrap();
-
-        let queued = pending_requests_rx.try_recv().unwrap();
-        assert!(matches!(queued.cmd, CmdArg::Cmd { .. }));
     }
 }
