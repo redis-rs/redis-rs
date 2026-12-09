@@ -999,11 +999,17 @@ where
             subscription_tracker,
         )
         .await?;
-        self.conn_lock
-            .lock()
-            .unwrap()
-            .0
-            .insert(addr.clone(), ConnState::Connected(conn.clone()));
+        {
+            let mut guard = self.conn_lock.lock().unwrap();
+            // `reconnect_loop` may have installed and resubscribed a connection meanwhile.
+            if let Some(ConnState::Connected(existing)) = guard.0.get(addr) {
+                return Ok(existing.clone());
+            }
+            guard
+                .0
+                .insert(addr.clone(), ConnState::Connected(conn.clone()));
+        }
+        self.resubscribe_node(addr);
         Ok(conn)
     }
 
@@ -2237,5 +2243,81 @@ mod tests {
             result.now_or_never().unwrap().unwrap_err().code(),
             Some("OOM")
         );
+    }
+
+    /// Connects at once and answers every command with `PONG`.
+    #[derive(Clone)]
+    struct PongConnection;
+
+    impl Connect for PongConnection {
+        fn connect_with_config<'a, T>(
+            _info: T,
+            _config: AsyncConnectionConfig,
+        ) -> RedisFuture<'a, Self>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            Box::pin(future::ok(Self))
+        }
+    }
+
+    impl ConnectionLike for PongConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            Box::pin(future::ok(Value::SimpleString("PONG".into())))
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a crate::Pipeline,
+            _offset: usize,
+            _count: usize,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            Box::pin(future::ok(Vec::new()))
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn connect_check_and_add_resubscribes_the_node_only_when_it_installs_the_connection() {
+        let node = addr("node:6379");
+        let mut tracker = SubscriptionTracker::default();
+        subscribe(&mut tracker, SubscriptionAction::Subscribe, &["foo"]);
+        let (pending_requests_tx, mut pending_requests_rx) = mpsc::unbounded_channel();
+        let core = Core(Arc::new(InnerCore {
+            conn_lock: Mutex::new((
+                HashMap::from([(node.clone(), ConnState::Reconnecting(PongConnection))]),
+                SlotMap::from_slots(vec![SlotRange::new(0, 16_383, node.clone(), vec![])]),
+            )),
+            topology_epoch: AtomicU64::new(0),
+            cluster_params: ClusterParams::default(),
+            pending_requests_tx,
+            initial_nodes: Vec::new(),
+            subscription_tracker: Some(Arc::new(Mutex::new(tracker))),
+            routing_strategy: None,
+            push_sender: futures_channel::mpsc::unbounded().0,
+        }));
+
+        // Like a redirect to a node that `reconnect_loop` is repairing.
+        core.connect_check_and_add(&node)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let CmdArg::Cmd { cmd, .. } = pending_requests_rx.try_recv().unwrap().cmd else {
+            panic!("expected a resubscription command");
+        };
+        assert_eq!(
+            cmd.get_packed_command(),
+            crate::cmd("SUBSCRIBE").arg("foo").get_packed_command()
+        );
+
+        // The node already has a live connection, which was resubscribed when it was installed.
+        core.connect_check_and_add(&node)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(pending_requests_rx.try_recv().is_err());
     }
 }
