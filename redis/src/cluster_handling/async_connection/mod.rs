@@ -886,11 +886,13 @@ where
         let route = match route {
             InternalSingleNodeRouting::Random => {
                 let guard = self.conn_lock.lock().unwrap();
-                let epoch = self.topology_epoch.load(Ordering::Relaxed);
                 return match get_random_connection(&guard.0) {
-                    Some((addr, conn)) => (epoch, Ok((addr, conn))),
+                    Some((addr, conn)) => (
+                        self.topology_epoch.load(Ordering::Relaxed),
+                        Ok((addr, conn)),
+                    ),
                     None => (
-                        epoch,
+                        self.topology_epoch.load(Ordering::Relaxed),
                         Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into()),
                     ),
                 };
@@ -903,17 +905,19 @@ where
                 );
             }
             InternalSingleNodeRouting::Redirect { redirect, .. } => {
-                let epoch = self.topology_epoch.load(Ordering::Relaxed);
                 // redirected requests shouldn't use a random connection, so they have a separate codepath.
-                return (epoch, self.get_redirected_connection(redirect).await);
+                let connection = self.get_redirected_connection(redirect).await;
+                return (self.topology_epoch.load(Ordering::Relaxed), connection);
             }
             InternalSingleNodeRouting::ByAddress(address) => {
                 let guard = self.conn_lock.lock().unwrap();
-                let epoch = self.topology_epoch.load(Ordering::Relaxed);
                 return match guard.0.get(&address).and_then(ConnState::connected) {
-                    Some(conn) => (epoch, Ok((address, conn))),
+                    Some(conn) => (
+                        self.topology_epoch.load(Ordering::Relaxed),
+                        Ok((address, conn)),
+                    ),
                     None => (
-                        epoch,
+                        self.topology_epoch.load(Ordering::Relaxed),
                         Err((
                             ErrorKind::ClusterConnectionNotFound,
                             "Requested connection not found",
@@ -1086,6 +1090,9 @@ where
                 (ErrorKind::ClusterConnectionNotFound, "No connections found").into()
             }));
         }
+        // Bumped before the connections are repaired, which can take a while: a reply to a request
+        // sent after this read may show a topology change the read missed.
+        self.topology_epoch.fetch_add(1, Ordering::Relaxed);
 
         if let Some(ref strategy) = self.routing_strategy {
             strategy.on_topology_changed(slots.topology());
@@ -1103,9 +1110,7 @@ where
         // slots it now owns.
         self.resubscribe_all(connections, slots);
 
-        let mut guard = self.conn_lock.lock().unwrap();
-        *guard = (std::mem::take(connections), std::mem::take(slots));
-        self.topology_epoch.fetch_add(1, Ordering::Relaxed);
+        *self.conn_lock.lock().unwrap() = (std::mem::take(connections), std::mem::take(slots));
 
         Ok(())
     }
@@ -1606,8 +1611,9 @@ where
             let (request_handling, next) =
                 match Pin::new(&mut self.in_flight_requests).poll_next(cx) {
                     Poll::Ready(Some((request_handling, next))) => match next {
-                        // A request routed before the last refresh says nothing about the slot map
-                        // installed since; its retry is routed again and reports a problem anew.
+                        // A request routed before the last refresh read the topology says nothing
+                        // about the slot map built from it; its retry is routed again and reports a
+                        // problem anew.
                         PollFlushAction::RebuildSlots { from_epoch }
                             if from_epoch < self.inner.topology_epoch.load(Ordering::Relaxed) =>
                         {
@@ -1809,8 +1815,10 @@ where
 
             match ready!(self.poll_complete(cx)) {
                 PollFlushAction::None => return Poll::Ready(Ok(())),
-                PollFlushAction::RebuildSlots { .. } => {
-                    warn!("async cluster client recovery: beginning slot refresh");
+                PollFlushAction::RebuildSlots { from_epoch } => {
+                    warn!(
+                        "async cluster client recovery: beginning slot refresh (from epoch {from_epoch})"
+                    );
                     self.state = ConnectionState::Recover(RecoverFuture::RecoverSlots(Box::pin(
                         self.inner.clone().refresh_slots(),
                     )));
