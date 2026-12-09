@@ -50,9 +50,143 @@ mod cluster {
         );
     }
 
+    // Basic commands share a cluster, as setting one up takes much longer than running them.
     #[cluster_test]
-    fn test_cluster_basics(cluster: TestClusterContext) {
+    fn test_cluster_basic_commands(cluster: TestClusterContext) {
+        use redis::FromRedisValue;
+
+        cluster.wait_for_cluster_up();
         smoke_test_connection(cluster.connection());
+
+        let mut con = cluster.connection();
+
+        // Multi-shard commands
+        let res: String = con
+            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
+            .unwrap();
+        assert_eq!(res, "OK");
+        let res: Vec<String> = con.mget(&["baz", "foo", "bar"]).unwrap();
+        assert_eq!(res, vec!["bazz", "bar", "foo"]);
+
+        // Replies are parsed according to the protocol.
+        let _: () = con.hset("hash", "foo", "baz").unwrap();
+        let _: () = con.hset("hash", "bar", "foobar").unwrap();
+        let result: Value = con.hgetall("hash").unwrap();
+        if cluster.protocol.supports_resp3() {
+            assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
+        } else {
+            assert_eq!(result, redis_value!(["foo", "baz", "bar", "foobar"]));
+        }
+
+        // Pipelines
+        let resp = cluster_pipe()
+            .cmd("SET")
+            .arg("key_1")
+            .arg(42)
+            .query::<Vec<String>>(&mut con)
+            .unwrap();
+        assert_eq!(resp, vec!["OK".to_string()]);
+
+        let resp = cluster_pipe()
+            .cmd("HSET")
+            .arg("hash_1")
+            .arg("key_1")
+            .arg("value_1")
+            .cmd("ZADD")
+            .arg("zset")
+            .arg(1)
+            .arg("zvalue_2")
+            .query::<Vec<i64>>(&mut con)
+            .unwrap();
+        assert_eq!(resp, vec![1i64, 1i64]);
+        let resp = cluster_pipe()
+            .cmd("HGET")
+            .arg("hash_1")
+            .arg("key_1")
+            .cmd("ZCARD")
+            .arg("zset")
+            .query::<Vec<redis::Value>>(&mut con)
+            .unwrap();
+        let resp_1: String = FromRedisValue::from_redis_value_ref(&resp[0]).unwrap();
+        assert_eq!(resp_1, "value_1".to_string());
+        let resp_2: usize = FromRedisValue::from_redis_value_ref(&resp[1]).unwrap();
+        assert_eq!(resp_2, 1);
+
+        // Pipeline replies are returned in the order of the commands.
+        let mut pipe = cluster_pipe();
+        let mut queries = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..100 {
+            queries.push(format!("foo{i}"));
+            expected.push(format!("bar{i}"));
+            pipe.set(&queries[i], &expected[i]).ignore();
+        }
+        pipe.exec(&mut con).unwrap();
+        pipe.clear();
+        for q in &queries {
+            pipe.get(q);
+        }
+        let got = pipe.query::<Vec<String>>(&mut con).unwrap();
+        assert_eq!(got, expected);
+
+        // Commands that can't be routed are rejected in pipelines.
+        let err = cluster_pipe()
+            .cmd("SET")
+            .arg("foo")
+            .arg(42)
+            .ignore()
+            .cmd(" SCRIPT kill ")
+            .exec(&mut con)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "This command cannot be safely routed in cluster mode - Client: Command 'SCRIPT KILL' can't be executed in a cluster pipeline."
+        );
+        let err = cluster_pipe().keys("*").exec(&mut con).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "This command cannot be safely routed in cluster mode - Client: Command 'KEYS' can't be executed in a cluster pipeline."
+        );
+
+        // Empty commands are rejected by the client.
+        let error: RedisError = cluster_pipe().query::<String>(&mut con).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
+        let error: RedisError = redis::Cmd::new().query::<String>(&mut con).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
+    }
+
+    #[cluster_test]
+    fn test_cluster_scripts(cluster: TestClusterContext) {
+        let mut con = cluster.connection();
+
+        let rv = redis::cmd("EVAL")
+            .arg(
+                r#"
+            redis.call("SET", KEYS[1], "1");
+            redis.call("SET", KEYS[2], "2");
+            return redis.call("MGET", KEYS[1], KEYS[2]);
+        "#,
+            )
+            .arg("2")
+            .arg("{x}a")
+            .arg("{x}b")
+            .query(&mut con);
+        assert_eq!(rv, Ok(("1".to_string(), "2".to_string())));
+
+        #[cfg(feature = "script")]
+        {
+            let script = redis::Script::new(
+                r#"
+            redis.call("SET", KEYS[1], "3");
+            redis.call("SET", KEYS[2], "4");
+            return redis.call("MGET", KEYS[1], KEYS[2]);
+        "#,
+            );
+            let rv = script.key("{x}a").key("{x}b").invoke(&mut con);
+            assert_eq!(rv, Ok(("3".to_string(), "4".to_string())));
+        }
     }
 
     #[cluster_test]
@@ -199,168 +333,6 @@ mod cluster {
                 .query(&mut con),
             Ok(("foo".to_string(), b"bar".to_vec()))
         );
-    }
-
-    #[cluster_test]
-    fn test_cluster_eval(cluster: TestClusterContext) {
-        let mut con = cluster.connection();
-
-        let rv = redis::cmd("EVAL")
-            .arg(
-                r#"
-            redis.call("SET", KEYS[1], "1");
-            redis.call("SET", KEYS[2], "2");
-            return redis.call("MGET", KEYS[1], KEYS[2]);
-        "#,
-            )
-            .arg("2")
-            .arg("{x}a")
-            .arg("{x}b")
-            .query(&mut con);
-
-        assert_eq!(rv, Ok(("1".to_string(), "2".to_string())));
-    }
-
-    #[cluster_test(protocol = "resp3")]
-    fn test_cluster_resp3(cluster: TestClusterContext) {
-        let mut connection = cluster.connection();
-
-        let _: () = connection.hset("hash", "foo", "baz").unwrap();
-        let _: () = connection.hset("hash", "bar", "foobar").unwrap();
-        let result: Value = connection.hgetall("hash").unwrap();
-
-        assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
-    }
-
-    #[cluster_test]
-    fn test_cluster_multi_shard_commands(cluster: TestClusterContext) {
-        let mut connection = cluster.connection();
-
-        let res: String = connection
-            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
-            .unwrap();
-        assert_eq!(res, "OK");
-        let res: Vec<String> = connection.mget(&["baz", "foo", "bar"]).unwrap();
-        assert_eq!(res, vec!["bazz", "bar", "foo"]);
-    }
-
-    #[cfg(feature = "script")]
-    #[cluster_test]
-    fn test_cluster_script(cluster: TestClusterContext) {
-        let mut con = cluster.connection();
-
-        let script = redis::Script::new(
-            r#"
-        redis.call("SET", KEYS[1], "1");
-        redis.call("SET", KEYS[2], "2");
-        return redis.call("MGET", KEYS[1], KEYS[2]);
-    "#,
-        );
-
-        let rv = script.key("{x}a").key("{x}b").invoke(&mut con);
-        assert_eq!(rv, Ok(("1".to_string(), "2".to_string())));
-    }
-
-    #[cluster_test]
-    fn test_cluster_pipeline(cluster: TestClusterContext) {
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-
-        let resp = cluster_pipe()
-            .cmd("SET")
-            .arg("key_1")
-            .arg(42)
-            .query::<Vec<String>>(&mut con)
-            .unwrap();
-
-        assert_eq!(resp, vec!["OK".to_string()]);
-    }
-
-    #[cluster_test]
-    fn test_cluster_pipeline_multiple_keys(cluster: TestClusterContext) {
-        use redis::FromRedisValue;
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-
-        let resp = cluster_pipe()
-            .cmd("HSET")
-            .arg("hash_1")
-            .arg("key_1")
-            .arg("value_1")
-            .cmd("ZADD")
-            .arg("zset")
-            .arg(1)
-            .arg("zvalue_2")
-            .query::<Vec<i64>>(&mut con)
-            .unwrap();
-
-        assert_eq!(resp, vec![1i64, 1i64]);
-
-        let resp = cluster_pipe()
-            .cmd("HGET")
-            .arg("hash_1")
-            .arg("key_1")
-            .cmd("ZCARD")
-            .arg("zset")
-            .query::<Vec<redis::Value>>(&mut con)
-            .unwrap();
-
-        let resp_1: String = FromRedisValue::from_redis_value_ref(&resp[0]).unwrap();
-        assert_eq!(resp_1, "value_1".to_string());
-
-        let resp_2: usize = FromRedisValue::from_redis_value_ref(&resp[1]).unwrap();
-        assert_eq!(resp_2, 1);
-    }
-
-    #[cluster_test]
-    fn test_cluster_pipeline_invalid_command(cluster: TestClusterContext) {
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-
-        let err = cluster_pipe()
-            .cmd("SET")
-            .arg("foo")
-            .arg(42)
-            .ignore()
-            .cmd(" SCRIPT kill ")
-            .exec(&mut con)
-            .unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            "This command cannot be safely routed in cluster mode - Client: Command 'SCRIPT KILL' can't be executed in a cluster pipeline."
-        );
-
-        let err = cluster_pipe().keys("*").exec(&mut con).unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            "This command cannot be safely routed in cluster mode - Client: Command 'KEYS' can't be executed in a cluster pipeline."
-        );
-    }
-
-    #[cluster_test]
-    fn test_cluster_pipeline_command_ordering(cluster: TestClusterContext) {
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-        let mut pipe = cluster_pipe();
-
-        let mut queries = Vec::new();
-        let mut expected = Vec::new();
-        for i in 0..100 {
-            queries.push(format!("foo{i}"));
-            expected.push(format!("bar{i}"));
-            pipe.set(&queries[i], &expected[i]).ignore();
-        }
-        pipe.exec(&mut con).unwrap();
-
-        pipe.clear();
-        for q in &queries {
-            pipe.get(q);
-        }
-
-        let got = pipe.query::<Vec<String>>(&mut con).unwrap();
-        assert_eq!(got, expected);
     }
 
     // Without a response timeout, reading from a new connection would block forever.
@@ -1461,21 +1433,6 @@ mod cluster {
             )
             .unwrap();
         assert_eq!(result, redis_value!(simple:"PONG"));
-    }
-
-    #[cluster_test]
-    fn fail_on_empty_command(cluster: TestClusterContext) {
-        let mut connection = cluster.connection();
-
-        let error: RedisError = cluster_pipe().query::<String>(&mut connection).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
-
-        let error: RedisError = redis::Cmd::new()
-            .query::<String>(&mut connection)
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
     }
 
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]

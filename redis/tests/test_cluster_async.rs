@@ -64,10 +64,116 @@ mod cluster_async {
         assert_eq!(res, "test_data");
     }
 
+    // Basic commands share a cluster, as setting one up takes much longer than running them.
     #[async_cluster_test]
-    async fn test_async_cluster_basic_cmd(cluster: TestClusterContext) {
-        let connection = cluster.async_connection().await;
-        smoke_test_connection(connection).await;
+    async fn test_async_cluster_basic_commands(cluster: TestClusterContext) {
+        smoke_test_connection(cluster.async_connection().await).await;
+        let lazy_connection = cluster
+            .client
+            .get_pending_async_connection_with_config(Default::default());
+        smoke_test_connection(lazy_connection).await;
+
+        let mut connection = cluster.async_connection().await;
+
+        // Pipeline
+        let mut pipe = redis::pipe();
+        pipe.add_command(cmd("SET").arg("test").arg("test_data").clone());
+        pipe.add_command(cmd("SET").arg("{test}3").arg("test_data3").clone());
+        pipe.exec_async(&mut connection).await.unwrap();
+        let res: String = connection.get("test").await.unwrap();
+        assert_eq!(res, "test_data");
+        let res: String = connection.get("{test}3").await.unwrap();
+        assert_eq!(res, "test_data3");
+
+        // Multi-shard commands
+        let res: String = connection
+            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
+            .await
+            .unwrap();
+        assert_eq!(res, "OK");
+        let res: Vec<String> = connection.mget(&["baz", "foo", "bar"]).await.unwrap();
+        assert_eq!(res, vec!["bazz", "bar", "foo"]);
+
+        // Transaction
+        let result: Vec<Value> = redis::pipe()
+            .atomic()
+            .set("foo", b"bar")
+            .expire("foo", 10)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(result, vec![Value::Okay, redis_value!(1)]);
+
+        // Replies are parsed according to the protocol.
+        let _: () = connection.hset("hash", "foo", "baz").await.unwrap();
+        let _: () = connection.hset("hash", "bar", "foobar").await.unwrap();
+        let result: Value = connection.hgetall("hash").await.unwrap();
+        if cluster.protocol.supports_resp3() {
+            assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
+        } else {
+            assert_eq!(result, redis_value!(["foo", "baz", "bar", "foobar"]));
+        }
+
+        // A command without a response skips its response, even when it's an error.
+        redis::cmd("SET")
+            .arg("key")
+            .arg(b"foo")
+            .set_no_response(true)
+            .exec_async(&mut connection)
+            .await
+            .unwrap();
+        // this should error, since we hset a string value, but we shouldn't receive the error, because we ignore the response
+        redis::cmd("HSET")
+            .arg("key")
+            .arg(b"foo")
+            .arg("bar")
+            .set_no_response(true)
+            .exec_async(&mut connection)
+            .await
+            .unwrap();
+        let result = redis::cmd("GET")
+            .arg("key")
+            .query_async(&mut connection)
+            .await;
+        assert_eq!(result, Ok("foo".to_string()));
+
+        // Empty commands are rejected by the client.
+        let error: RedisError = redis::Pipeline::new()
+            .query_async::<String>(&mut connection)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
+        let error: RedisError = redis::Cmd::new()
+            .query_async::<String>(&mut connection)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
+    }
+
+    #[async_cluster_test]
+    async fn test_async_cluster_scripts(cluster: TestClusterContext) {
+        let mut connection = cluster.async_connection().await;
+        let res: String = cmd("EVAL")
+            .arg(r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#)
+            .arg(1)
+            .arg("key")
+            .arg("test")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(res, "test");
+
+        let res: String = Script::new(
+            r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#,
+        )
+        .key("key")
+        .arg("other")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+        assert_eq!(res, "other");
     }
 
     #[async_cluster_test(
@@ -114,34 +220,6 @@ mod cluster_async {
                 "node {node} should be on db{expected_db}, got: {info}"
             );
         }
-    }
-
-    #[async_cluster_test]
-    async fn test_no_response_skips_response_even_on_error(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-        redis::cmd("SET")
-            .arg("key")
-            .arg(b"foo")
-            .set_no_response(true)
-            .exec_async(&mut connection)
-            .await
-            .unwrap();
-
-        // this should error, since we hset a string value, but we shouldn't receive the error, because we ignore the response
-        redis::cmd("HSET")
-            .arg("key")
-            .arg(b"foo")
-            .arg("bar")
-            .set_no_response(true)
-            .exec_async(&mut connection)
-            .await
-            .unwrap();
-
-        let result = redis::cmd("GET")
-            .arg("key")
-            .query_async(&mut connection)
-            .await;
-        assert_eq!(result, Ok("foo".to_string()));
     }
 
     #[async_cluster_test]
@@ -193,34 +271,6 @@ mod cluster_async {
             .await
             .unwrap();
         assert!(result.is_err_and(|err| err.is_unrecoverable_error()));
-    }
-
-    #[async_cluster_test]
-    async fn test_async_cluster_basic_eval(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-        let res: String = cmd("EVAL")
-            .arg(r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#)
-            .arg(1)
-            .arg("key")
-            .arg("test")
-            .query_async(&mut connection)
-            .await
-            .unwrap();
-        assert_eq!(res, "test");
-    }
-
-    #[async_cluster_test]
-    async fn test_async_cluster_basic_script(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-        let res: String = Script::new(
-            r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#,
-        )
-        .key("key")
-        .arg("test")
-        .invoke_async(&mut connection)
-        .await
-        .unwrap();
-        assert_eq!(res, "test");
     }
 
     #[async_cluster_test]
@@ -362,30 +412,6 @@ mod cluster_async {
         }
     }
 
-    #[async_cluster_test(protocol = "resp3")]
-    async fn test_cluster_resp3(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-
-        let _: () = connection.hset("hash", "foo", "baz").await.unwrap();
-        let _: () = connection.hset("hash", "bar", "foobar").await.unwrap();
-        let result: Value = connection.hgetall("hash").await.unwrap();
-
-        assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
-    }
-
-    #[async_cluster_test]
-    async fn test_async_cluster_basic_pipe(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-        let mut pipe = redis::pipe();
-        pipe.add_command(cmd("SET").arg("test").arg("test_data").clone());
-        pipe.add_command(cmd("SET").arg("{test}3").arg("test_data3").clone());
-        pipe.exec_async(&mut connection).await.unwrap();
-        let res: String = connection.get("test").await.unwrap();
-        assert_eq!(res, "test_data");
-        let res: String = connection.get("{test}3").await.unwrap();
-        assert_eq!(res, "test_data3");
-    }
-
     #[test]
     fn test_pipeline_returns_server_errors() {
         let name = "test_pipeline_returns_server_errors";
@@ -421,34 +447,6 @@ mod cluster_async {
                 .exec_async(&mut connection),
         );
         assert_eq!(res.unwrap_err().kind(), ServerErrorKind::CrossSlot.into());
-    }
-
-    #[async_cluster_test]
-    async fn test_async_cluster_multi_shard_commands(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-
-        let res: String = connection
-            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
-            .await
-            .unwrap();
-        assert_eq!(res, "OK");
-        let res: Vec<String> = connection.mget(&["baz", "foo", "bar"]).await.unwrap();
-        assert_eq!(res, vec!["bazz", "bar", "foo"]);
-    }
-
-    #[async_cluster_test]
-    async fn test_async_cluster_can_run_a_transaction(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-
-        let result: Vec<Value> = redis::pipe()
-            .atomic()
-            .set("foo", b"bar")
-            .expire("foo", 10)
-            .query_async(&mut connection)
-            .await
-            .unwrap();
-
-        assert_eq!(result, vec![Value::Okay, redis_value!(1)]);
     }
 
     #[async_cluster_test]
@@ -3423,33 +3421,6 @@ mod cluster_async {
         });
 
         assert_eq!(request_counter.load(Ordering::Relaxed), 1);
-    }
-
-    #[async_cluster_test]
-    async fn test_async_cluster_connect_lazily(cluster: TestClusterContext) {
-        let connection = cluster
-            .client
-            .get_pending_async_connection_with_config(Default::default());
-        smoke_test_connection(connection).await;
-    }
-
-    #[async_cluster_test]
-    async fn test_fail_on_empty_command(cluster: TestClusterContext) {
-        let mut connection = cluster.async_connection().await;
-
-        let error: RedisError = redis::Pipeline::new()
-            .query_async::<String>(&mut connection)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
-
-        let error: RedisError = redis::Cmd::new()
-            .query_async::<String>(&mut connection)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
     }
 
     mod pubsub {
