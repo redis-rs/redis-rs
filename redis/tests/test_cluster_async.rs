@@ -4636,4 +4636,104 @@ mod cluster_async {
             "a nested redirect survived reset_routing and bypassed the refreshed slot map"
         );
     }
+
+    #[test]
+    fn test_async_cluster_late_replies_from_before_a_refresh_do_not_refresh_again() {
+        let name = "test_async_cluster_late_replies_from_before_a_refresh_do_not_refresh_again";
+        let slot_refreshes = Arc::new(atomic::AtomicUsize::new(0));
+        let slot_refreshes_handler = slot_refreshes.clone();
+        let held_moved = Arc::new(AtomicBool::new(false));
+        let held_readonly = Arc::new(AtomicBool::new(false));
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let MockEnv {
+            async_connection: connection,
+            handler: _handler,
+            runtime,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            move |cmd: &[u8], _port| {
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    slot_refreshes_handler.fetch_add(1, Ordering::SeqCst);
+                }
+                respond_startup_two_nodes(name, cmd)?;
+                if contains_slice(cmd, b"{bar}moved") && !held_moved.swap(true, Ordering::SeqCst) {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 5061 {name}:6379\r\n").as_bytes(),
+                    ));
+                }
+                let readonly = || {
+                    Err(parse_redis_value(
+                        b"-READONLY You can't write against a read only replica.\r\n",
+                    ))
+                };
+                if contains_slice(cmd, b"{bar}readonly")
+                    && !held_readonly.swap(true, Ordering::SeqCst)
+                {
+                    return readonly();
+                }
+                if contains_slice(cmd, b"{bar}refresh") && !refreshed.swap(true, Ordering::SeqCst) {
+                    return readonly();
+                }
+                Err(Ok(Value::Okay))
+            },
+        );
+        // The first MOVED and READONLY replies arrive after the refresh started by `{bar}refresh`
+        // has finished.
+        let held = Arc::new(atomic::AtomicUsize::new(0));
+        add_mock_delay(name, move |cmd, _| {
+            if (contains_slice(cmd, b"{bar}moved") || contains_slice(cmd, b"{bar}readonly"))
+                && held.fetch_add(1, Ordering::SeqCst) < 2
+            {
+                Duration::from_millis(100)
+            } else {
+                Duration::ZERO
+            }
+        });
+        let startup_refreshes = slot_refreshes.load(Ordering::SeqCst);
+
+        let mut moved_conn = connection.clone();
+        let mut readonly_conn = connection.clone();
+        let mut refresh_conn = connection.clone();
+        let mut after_conn = connection;
+        let (moved, readonly, refresh, after) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (moved, readonly, refresh) = join!(
+                    async {
+                        cmd("GET")
+                            .arg("{bar}moved")
+                            .query_async::<Value>(&mut moved_conn)
+                            .await
+                    },
+                    async {
+                        cmd("GET")
+                            .arg("{bar}readonly")
+                            .query_async::<Value>(&mut readonly_conn)
+                            .await
+                    },
+                    async {
+                        cmd("SET")
+                            .arg("{bar}refresh")
+                            .arg("v")
+                            .query_async::<Value>(&mut refresh_conn)
+                            .await
+                    },
+                );
+                // A refresh started by the late replies would hold this request until it finished.
+                let after = cmd("GET")
+                    .arg("{bar}after")
+                    .query_async::<Value>(&mut after_conn)
+                    .await;
+                (moved, readonly, refresh, after)
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(moved, Ok(Value::Okay));
+        assert_eq!(readonly, Ok(Value::Okay));
+        assert_eq!(refresh, Ok(Value::Okay));
+        assert_eq!(after, Ok(Value::Okay));
+        assert_eq!(slot_refreshes.load(Ordering::SeqCst) - startup_refreshes, 1);
+    }
 }
