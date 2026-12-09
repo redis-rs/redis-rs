@@ -4736,4 +4736,73 @@ mod cluster_async {
         assert_eq!(after, Ok(Value::Okay));
         assert_eq!(slot_refreshes.load(Ordering::SeqCst) - startup_refreshes, 1);
     }
+
+    #[test]
+    fn test_async_cluster_reconnect_does_not_restore_a_node_that_left_the_topology() {
+        let name = "test_async_cluster_reconnect_does_not_restore_a_node_that_left_the_topology";
+        let left_topology = Arc::new(AtomicBool::new(false));
+        let left_topology_handler = left_topology.clone();
+        let broke = AtomicBool::new(false);
+        let moved = AtomicBool::new(false);
+        let MockEnv {
+            async_connection: mut connection,
+            handler: _handler,
+            runtime,
+            ..
+        } = MockEnv::new(name, move |cmd: &[u8], port| {
+            if left_topology_handler.load(Ordering::SeqCst) {
+                respond_startup(name, cmd)?;
+            }
+            respond_startup_two_nodes(name, cmd)?;
+            if port == 6380 && contains_slice(cmd, b"{foo}") && !broke.swap(true, Ordering::SeqCst)
+            {
+                return Err(Err(broken_pipe_error()));
+            }
+            if contains_slice(cmd, b"{bar}") && !moved.swap(true, Ordering::SeqCst) {
+                return Err(parse_redis_value(
+                    format!("-MOVED 5061 {name}:6379\r\n").as_bytes(),
+                ));
+            }
+            Err(Ok(Value::Int(port.into())))
+        });
+        // The reconnect to 6380 is still checking its connection when the refresh drops 6380.
+        add_mock_delay(name, |cmd, port| {
+            if port == 6380 && is_connection_check(cmd) {
+                Duration::from_millis(300)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        let ports = runtime.block_on(async {
+            cmd("GET")
+                .arg("{foo}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            left_topology.store(true, Ordering::SeqCst);
+            cmd("GET")
+                .arg("{bar}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            // Each of these picks a node at random, so a restored 6380 shows up in about half.
+            let mut ports = Vec::new();
+            for _ in 0..20 {
+                ports.push(
+                    connection
+                        .route_command(
+                            cmd("ECHO").arg("random").clone(),
+                            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
+            ports
+        });
+        assert_eq!(ports, vec![Value::Int(6379); 20]);
+    }
 }

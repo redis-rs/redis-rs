@@ -1268,8 +1268,10 @@ where
             Ok(conn) => {
                 let newly_installed = {
                     let mut guard = core.conn_lock.lock().unwrap();
+                    // A refresh may have dropped the node while it was connecting.
+                    let in_topology = guard.1.addresses_for_all_nodes().contains(&addr);
 
-                    if matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
+                    if !in_topology || matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
                         false
                     } else {
                         guard.0.insert(addr.clone(), ConnState::Connected(conn));
