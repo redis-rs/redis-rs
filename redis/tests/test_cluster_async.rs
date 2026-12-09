@@ -4805,4 +4805,82 @@ mod cluster_async {
         });
         assert_eq!(ports, vec![Value::Int(6379); 20]);
     }
+
+    #[test]
+    fn test_async_cluster_reconnect_out_of_attempts_keeps_a_connection_a_redirect_installed() {
+        let name =
+            "test_async_cluster_reconnect_out_of_attempts_keeps_a_connection_a_redirect_installed";
+        let broke = AtomicBool::new(false);
+        let failed_checks = AtomicU32::new(0);
+        let asked = AtomicBool::new(false);
+        let MockEnv {
+            async_connection: mut connection,
+            handler: _handler,
+            runtime,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .max_connection_attempts(NonZeroUsize::new(1).unwrap()),
+            name,
+            move |cmd: &[u8], port| {
+                // The reconnect's only attempt fails: both the old and the new connection's checks.
+                if port == 6380
+                    && is_connection_check(cmd)
+                    && broke.load(Ordering::SeqCst)
+                    && failed_checks.fetch_add(1, Ordering::SeqCst) < 2
+                {
+                    return Err(Err(broken_pipe_error()));
+                }
+                respond_startup_two_nodes(name, cmd)?;
+                if port == 6380
+                    && contains_slice(cmd, b"{foo}")
+                    && !broke.swap(true, Ordering::SeqCst)
+                {
+                    return Err(Err(broken_pipe_error()));
+                }
+                if port == 6379
+                    && contains_slice(cmd, b"{bar}")
+                    && !asked.swap(true, Ordering::SeqCst)
+                {
+                    return Err(parse_redis_value(
+                        format!("-ASK 5061 {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::Int(port.into())))
+            },
+        );
+        // The ASK below connects to 6380 while the reconnect's new connection is being checked.
+        let checks = AtomicU32::new(0);
+        add_mock_delay(name, move |cmd, port| {
+            if port == 6380
+                && is_connection_check(cmd)
+                && checks.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                Duration::from_millis(300)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        let (asked, after) = runtime.block_on(async {
+            cmd("GET")
+                .arg("{foo}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let asked = cmd("GET")
+                .arg("{bar}")
+                .query_async::<Value>(&mut connection)
+                .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let after = cmd("GET")
+                .arg("{foo}")
+                .query_async::<Value>(&mut connection)
+                .await;
+            (asked, after)
+        });
+        assert_eq!(asked, Ok(Value::Int(6380)));
+        assert_eq!(after, Ok(Value::Int(6380)));
+    }
 }

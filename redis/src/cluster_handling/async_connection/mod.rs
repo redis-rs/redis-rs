@@ -1231,29 +1231,23 @@ where
     let mut attempts = 0;
     loop {
         attempts += 1;
-        if core
-            .cluster_params
-            .max_connection_attempts
-            .is_some_and(|max| max.get() < attempts)
-        {
-            core.conn_lock.lock().unwrap().0.remove(&addr);
-            break;
-        }
         let prev = {
-            let guard = core.conn_lock.lock().unwrap();
-            let in_topology = guard.1.addresses_for_all_nodes().contains(&addr);
-            let entry = guard.0.get(&addr);
-            if matches!(entry, Some(ConnState::Connected(_))) {
+            let mut guard = core.conn_lock.lock().unwrap();
+            if matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
                 break;
             }
-            let prev_conn = entry.and_then(ConnState::connected_or_reconnecting);
-            drop(guard);
-
-            if !in_topology {
-                core.conn_lock.lock().unwrap().0.remove(&addr);
+            let out_of_attempts = core
+                .cluster_params
+                .max_connection_attempts
+                .is_some_and(|max| max.get() < attempts);
+            if out_of_attempts || !guard.1.addresses_for_all_nodes().contains(&addr) {
+                guard.0.remove(&addr);
                 break;
             }
-            prev_conn
+            guard
+                .0
+                .get(&addr)
+                .and_then(ConnState::connected_or_reconnecting)
         };
 
         match get_or_create_conn(
