@@ -1411,25 +1411,6 @@ mod cluster {
         assert_matches!(res, Ok(_));
     }
 
-    #[cluster_test(client_builder = "|builder| builder.retries(2)")]
-    fn test_cluster_handle_complete_server_disconnect_without_panicking(
-        cluster: TestClusterContext,
-    ) {
-        let mut connection = cluster.connection();
-        drop(cluster);
-        for _ in 0..5 {
-            let cmd = cmd("PING");
-            let result = connection
-                .route_command(&cmd, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
-            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-            assert_matches!(result, Err(_));
-            // This will route to all nodes - different path through the code.
-            let result = connection.req_packed_command(&cmd.get_packed_command());
-            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-            assert_matches!(result, Err(_));
-        }
-    }
-
     #[cluster_test(
         config = "RedisClusterConfiguration::default()",
         client_builder = "|builder| builder.retries(3)"
@@ -1444,15 +1425,18 @@ mod cluster {
 
         let cmd = cmd("PING");
 
-        let result =
-            connection.route_command(&cmd, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
-        // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-        assert_matches!(result, Err(_));
+        // Requests keep failing, without panicking, while the cluster is down.
+        for _ in 0..5 {
+            let result = connection
+                .route_command(&cmd, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
+            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
+            assert_matches!(result, Err(_));
 
-        // This will route to all nodes - different path through the code.
-        let result = connection.req_packed_command(&cmd.get_packed_command());
-        // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-        assert_matches!(result, Err(_));
+            // This will route to all nodes - different path through the code.
+            let result = connection.req_packed_command(&cmd.get_packed_command());
+            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
+            assert_matches!(result, Err(_));
+        }
 
         let _cluster = RedisCluster::new(
             RedisClusterConfiguration::default()
