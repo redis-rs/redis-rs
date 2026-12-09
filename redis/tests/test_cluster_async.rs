@@ -3898,52 +3898,10 @@ mod cluster_async {
         // of the scenario's subscriptions, and its probe key, to the same slot and node.
         const CLUSTER_TAG: &str = "{issue-2423-cluster}";
 
-        // Runs a scenario on a fresh cluster connection that passes its pushes to the returned
-        // channel. Subscriptions on a cluster connection require RESP3.
-        async fn assert_scenario_on_cluster(
-            kind: SubscriptionKind,
-            scenario: Scenario,
-            ctx: TestClusterContext,
-        ) {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = ctx.with_cluster_client_builder(|builder| builder.push_sender(tx.clone()));
-            let conn = ctx.async_connection().await;
-
-            assert_scenario_on(CLUSTER_TAG, kind, scenario, conn, &mut rx).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_subscribe_awaits_all_confirmations_issue_2423(
-            ctx: TestClusterContext,
-        ) {
-            assert_scenario_on_cluster(SubscriptionKind::Channel, Scenario::Subscribe, ctx).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_psubscribe_awaits_all_confirmations_issue_2423(
-            ctx: TestClusterContext,
-        ) {
-            assert_scenario_on_cluster(SubscriptionKind::Pattern, Scenario::Subscribe, ctx).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_unsubscribe_awaits_all_confirmations_issue_2423(
-            ctx: TestClusterContext,
-        ) {
-            assert_scenario_on_cluster(SubscriptionKind::Channel, Scenario::Unsubscribe, ctx).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_punsubscribe_awaits_all_confirmations_issue_2423(
-            ctx: TestClusterContext,
-        ) {
-            assert_scenario_on_cluster(SubscriptionKind::Pattern, Scenario::Unsubscribe, ctx).await;
-        }
-
+        // Runs each scenario on a fresh cluster connection that passes its pushes to a channel of
+        // its own, so the scenarios share the cluster but not their subscriptions or pushes.
+        // Subscriptions on a cluster connection require RESP3.
+        //
         // A zero-argument unsubscribe isn't routed by a key, so it is sent to a random node that
         // might not hold the tested subscriptions, and its confirmation count can't be derived.
         // Unsubscribing with explicit arguments is routed by the first argument's slot, so it is
@@ -3951,28 +3909,20 @@ mod cluster_async {
         //
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_partial_unsubscribe_leaves_connection_usable_issue_2423(
-            ctx: TestClusterContext,
-        ) {
-            assert_scenario_on_cluster(
-                SubscriptionKind::Channel,
+        async fn test_pub_sub_awaits_all_confirmations_issue_2423(ctx: TestClusterContext) {
+            for scenario in [
+                Scenario::Subscribe,
+                Scenario::Unsubscribe,
                 Scenario::PartialUnsubscribe,
-                ctx,
-            )
-            .await;
-        }
+            ] {
+                for kind in [SubscriptionKind::Channel, SubscriptionKind::Pattern] {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let config = redis::cluster::ClusterConfig::new().set_push_sender(tx);
+                    let conn = ctx.async_connection_with_config(config).await;
 
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_cluster_test(protocol = "resp3")]
-        async fn test_pub_sub_partial_punsubscribe_leaves_connection_usable_issue_2423(
-            ctx: TestClusterContext,
-        ) {
-            assert_scenario_on_cluster(
-                SubscriptionKind::Pattern,
-                Scenario::PartialUnsubscribe,
-                ctx,
-            )
-            .await;
+                    assert_scenario_on(CLUSTER_TAG, kind, scenario, conn, &mut rx).await;
+                }
+            }
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
