@@ -4233,8 +4233,11 @@ mod cluster_async {
             }
         }
 
+        // The transaction logic itself is tested against a single server. This checks that the keys
+        // are watched and unwatched on the cluster nodes when a transaction succeeds, is retried
+        // and is aborted.
         #[async_cluster_test]
-        async fn test_simple_case_success(cluster: TestClusterContext) {
+        async fn test_transaction(cluster: TestClusterContext) {
             let mut con = cluster.async_connection().await;
 
             let res: Vec<usize> = redis::aio::transaction_async(
@@ -4253,8 +4256,57 @@ mod cluster_async {
             )
             .await
             .unwrap();
-
             assert_eq!(&res, &[42, 21]);
+            check_unwatched(&mut con).await;
+
+            // Retried while the closure returns `None`.
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let res: Vec<usize> = redis::aio::transaction_async(
+                con.clone(),
+                &["{test}x", "{test}y"],
+                |_con, _pipe| {
+                    let attempts = attempts.clone();
+                    async move {
+                        let res = attempts.fetch_add(1, Ordering::Relaxed);
+                        if res > 1 {
+                            return Ok(Some(vec![res]));
+                        }
+                        Ok(None)
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(&res, &[2]);
+            check_unwatched(&mut con).await;
+
+            // Aborted when the closure returns an error.
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let err = redis::aio::transaction_async::<_, _, (), _, _>(
+                con.clone(),
+                &["z"],
+                |_con, _pipe| {
+                    let attempts = attempts.clone();
+                    async move {
+                        let curr_attempts = attempts.fetch_add(1, Ordering::SeqCst);
+                        if curr_attempts > 1 {
+                            return Err(redis::RedisError::from((
+                                redis::ErrorKind::Io,
+                                "Internal error",
+                            )));
+                        }
+                        // this triggers a retry of the transaction
+                        Ok(None)
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err,
+                redis::RedisError::from((redis::ErrorKind::Io, "Internal error",))
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
             check_unwatched(&mut con).await;
         }
 
@@ -4304,73 +4356,6 @@ mod cluster_async {
 
             assert_eq!(&res, &[1]);
             check_unwatched(&mut con1.clone()).await;
-        }
-
-        #[async_cluster_test]
-        async fn test_transaction_should_retry_on_none_from_closure(cluster: TestClusterContext) {
-            let con = cluster.async_connection().await;
-
-            let attempts = Arc::new(AtomicUsize::new(0));
-
-            let res: Vec<usize> = redis::aio::transaction_async(
-                con.clone(),
-                &["{test}x", "{test}y"],
-                |_con, _pipe| {
-                    let attempts = attempts.clone();
-                    async move {
-                        let res = attempts.fetch_add(1, Ordering::Relaxed);
-
-                        if res > 1 {
-                            return Ok(Some(vec![res]));
-                        }
-
-                        Ok(None)
-                    }
-                },
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(&res, &[2]);
-            check_unwatched(&mut con.clone()).await;
-        }
-
-        #[async_cluster_test]
-        async fn test_transaction_abort_if_internal_function_returns_error(
-            cluster: TestClusterContext,
-        ) {
-            let con = cluster.async_connection().await;
-            let attempts = Arc::new(AtomicUsize::new(0));
-
-            let res = redis::aio::transaction_async::<_, _, (), _, _>(
-                con.clone(),
-                &["z"],
-                |_con, _pipe| {
-                    let attempts = attempts.clone();
-                    async move {
-                        let curr_attempts = attempts.fetch_add(1, Ordering::SeqCst);
-
-                        if curr_attempts > 1 {
-                            return Err(redis::RedisError::from((
-                                redis::ErrorKind::Io,
-                                "Internal error",
-                            )));
-                        }
-
-                        // this triggers a retry of the transaction
-                        Ok(None)
-                    }
-                },
-            )
-            .await
-            .unwrap_err();
-
-            assert_eq!(
-                res,
-                redis::RedisError::from((redis::ErrorKind::Io, "Internal error",))
-            );
-            assert_eq!(attempts.load(Ordering::SeqCst), 3);
-            check_unwatched(&mut con.clone()).await;
         }
     }
 
