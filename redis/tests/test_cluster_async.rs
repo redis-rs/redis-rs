@@ -4637,745 +4637,357 @@ mod cluster_async {
         );
     }
 
-    type AsyncMockHandler =
-        Arc<dyn Fn(u16, usize, Vec<u8>) -> RedisFuture<'static, Value> + Send + Sync>;
-
-    type AsyncMockEntry = (AsyncMockHandler, Arc<atomic::AtomicUsize>);
-
-    static ASYNC_MOCK_HANDLERS: LazyLock<std::sync::RwLock<HashMap<String, AsyncMockEntry>>> =
-        LazyLock::new(Default::default);
-
-    #[derive(Clone)]
-    struct AsyncMockConnection {
-        port: u16,
-        conn_id: usize,
-        handler: AsyncMockHandler,
-    }
-
-    impl Connect for AsyncMockConnection {
-        fn connect_with_config<'a, T>(
-            info: T,
-            _config: redis::AsyncConnectionConfig,
-        ) -> RedisFuture<'a, Self>
-        where
-            T: IntoConnectionInfo + Send + 'a,
-        {
-            let info = info.into_connection_info().unwrap();
-            let (host, port) = match info.addr() {
-                redis::ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
-                _ => unreachable!(),
-            };
-            let (handler, next_id) = {
-                let map = ASYNC_MOCK_HANDLERS.read().unwrap();
-                let (handler, next_id) = map.get(&host).unwrap();
-                (handler.clone(), next_id.clone())
-            };
-            let conn_id = next_id.fetch_add(1, Ordering::SeqCst);
-            Box::pin(future::ok(Self {
-                port,
-                conn_id,
-                handler,
-            }))
-        }
-    }
-
-    impl ConnectionLike for AsyncMockConnection {
-        fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
-            (self.handler)(self.port, self.conn_id, cmd.get_packed_command())
-        }
-
-        fn req_packed_commands<'a>(
-            &'a mut self,
-            _pipeline: &'a redis::Pipeline,
-            _offset: usize,
-            _count: usize,
-        ) -> RedisFuture<'a, Vec<Value>> {
-            Box::pin(future::ok(Vec::new()))
-        }
-
-        fn get_db(&self) -> i64 {
-            0
-        }
-    }
-
-    struct AsyncMockGuard(String);
-
-    impl Drop for AsyncMockGuard {
-        fn drop(&mut self) {
-            ASYNC_MOCK_HANDLERS.write().unwrap().remove(&self.0);
-        }
-    }
-
-    fn install_async_mock(
-        name: &str,
-        handler: impl Fn(u16, usize, Vec<u8>) -> RedisFuture<'static, Value> + Send + Sync + 'static,
-    ) -> AsyncMockGuard {
-        ASYNC_MOCK_HANDLERS.write().unwrap().insert(
-            name.to_string(),
-            (Arc::new(handler), Arc::new(atomic::AtomicUsize::new(0))),
-        );
-        AsyncMockGuard(name.to_string())
-    }
-
-    fn slots_value(name: &str, ranges: &[(u16, u16, u16, &[u16])]) -> Value {
-        Value::Array(
-            ranges
-                .iter()
-                .map(|(start, end, primary, replicas)| {
-                    let mut entry = vec![
-                        Value::Int(i64::from(*start)),
-                        Value::Int(i64::from(*end)),
-                        Value::Array(vec![
-                            Value::BulkString(name.as_bytes().to_vec()),
-                            Value::Int(i64::from(*primary)),
-                        ]),
-                    ];
-                    for replica in *replicas {
-                        entry.push(Value::Array(vec![
-                            Value::BulkString(name.as_bytes().to_vec()),
-                            Value::Int(i64::from(*replica)),
-                        ]));
-                    }
-                    Value::Array(entry)
-                })
-                .collect(),
-        )
-    }
-
     #[test]
-    fn test_async_cluster_refresh_slots_queries_primaries_before_replicas() {
-        let name = "test_async_cluster_refresh_slots_queries_primaries_before_replicas";
-        let runtime_phase = Arc::new(AtomicBool::new(false));
-        let runtime_phase_handler = runtime_phase.clone();
-        let primary_slots = Arc::new(atomic::AtomicUsize::new(0));
-        let primary_slots_handler = primary_slots.clone();
-        let replica_slots = Arc::new(atomic::AtomicUsize::new(0));
-        let replica_slots_handler = replica_slots.clone();
-        let triggered_readonly = Arc::new(AtomicBool::new(false));
-
-        let _guard = install_async_mock(name, move |port, _conn_id, cmd| {
-            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
-            if is_connection_check(&cmd) {
-                return Box::pin(future::ok(Value::SimpleString("OK".into())));
-            }
-            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
-                if is_runtime {
-                    if port == 6379 {
-                        primary_slots_handler.fetch_add(1, Ordering::SeqCst);
+    fn test_async_cluster_runtime_refresh_leaves_replicas_to_reconnect_loop() {
+        let name = "test_async_cluster_runtime_refresh_leaves_replicas_to_reconnect_loop";
+        let started = Arc::new(AtomicBool::new(false));
+        let replica_slot_queries = Arc::new(atomic::AtomicUsize::new(0));
+        let replica_pings = Arc::new(atomic::AtomicUsize::new(0));
+        let refreshed = AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(1)
+                .read_routing_strategy(RandomReplicaStrategy::new()),
+            name,
+            {
+                let started = started.clone();
+                let replica_slot_queries = replica_slot_queries.clone();
+                let replica_pings = replica_pings.clone();
+                move |cmd: &[u8], port| {
+                    if port != 6379 {
+                        if contains_slice(cmd, b"SLOTS") {
+                            replica_slot_queries.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // With read routing, new connections send READONLY, and checks send PING.
+                        if contains_slice(cmd, b"PING") {
+                            replica_pings.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    // Replica 6400 joins after startup.
+                    let last_replica = if started.load(Ordering::SeqCst) {
+                        6400
                     } else {
-                        replica_slots_handler.fetch_add(1, Ordering::SeqCst);
-                        return Box::pin(async move {
-                            sleep(Duration::from_secs(60).into()).await;
-                            Ok(slots_value(
-                                name,
-                                &[(0, 16383, 6379, &[6380, 6381, 6382, 6383, 6384, 6385])],
-                            ))
-                        });
+                        6399
+                    };
+                    respond_startup_with_replica_using_config(
+                        name,
+                        cmd,
+                        Some(vec![MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: (6380..=last_replica).collect(),
+                            slot_range: (0..16383),
+                        }]),
+                    )?;
+                    if !refreshed.swap(true, Ordering::SeqCst) {
+                        return Err(parse_redis_value(
+                            b"-READONLY You can't write against a read only replica.\r\n",
+                        ));
                     }
+                    Err(Ok(Value::Okay))
                 }
-                return Box::pin(future::ok(slots_value(
-                    name,
-                    &[(0, 16383, 6379, &[6380, 6381, 6382, 6383, 6384, 6385])],
-                )));
+            },
+        );
+        started.store(true, Ordering::SeqCst);
+        let startup_replica_slot_queries = replica_slot_queries.load(Ordering::SeqCst);
+        let startup_replica_pings = replica_pings.load(Ordering::SeqCst);
+        // A refresh that connected the new replica itself would wait 60s for it.
+        add_mock_delay(name, |cmd, port| {
+            if port == 6400 && is_connection_check(cmd) {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
             }
-            if !triggered_readonly.swap(true, Ordering::SeqCst) {
-                return Box::pin(future::ready(parse_redis_value(
-                    b"-READONLY You can't write against a read only replica.\r\n",
-                )));
-            }
-            Box::pin(future::ok(Value::Okay))
         });
 
-        let runtime = current_thread_runtime();
-        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
-            .retries(2)
-            .read_routing_strategy(RandomReplicaStrategy::new())
-            .build()
-            .unwrap();
-        let mut connection = runtime
-            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
-            .unwrap();
-
-        runtime_phase.store(true, Ordering::SeqCst);
-
-        let result = runtime.block_on(async {
+        let set = runtime.block_on(async {
             tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(5),
                 cmd("SET")
                     .arg("test")
-                    .arg("val")
+                    .arg("v")
                     .query_async::<Value>(&mut connection),
             )
             .await
             .unwrap()
         });
-        assert_eq!(result, Ok(Value::Okay));
-        assert_eq!(primary_slots.load(Ordering::SeqCst), 1);
-        assert_eq!(replica_slots.load(Ordering::SeqCst), 0);
+        assert_eq!(set, Ok(Value::Okay));
+        assert_eq!(
+            replica_slot_queries.load(Ordering::SeqCst) - startup_replica_slot_queries,
+            0
+        );
+        assert_eq!(
+            replica_pings.load(Ordering::SeqCst) - startup_replica_pings,
+            0
+        );
     }
 
     #[test]
-    fn test_async_cluster_refresh_slots_does_not_block_on_slow_or_unreachable_replica() {
-        let name = "test_async_cluster_refresh_slots_does_not_block_on_slow_or_unreachable_replica";
-        let runtime_phase = Arc::new(AtomicBool::new(false));
-        let runtime_phase_handler = runtime_phase.clone();
-        let existing_replica_checks = Arc::new(atomic::AtomicUsize::new(0));
-        let existing_replica_checks_handler = existing_replica_checks.clone();
-        let triggered_refresh = Arc::new(AtomicBool::new(false));
-
-        let _guard = install_async_mock(name, move |port, _conn_id, cmd| {
-            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
-            if is_connection_check(&cmd) {
-                if is_runtime && port == 6380 {
-                    existing_replica_checks_handler.fetch_add(1, Ordering::SeqCst);
-                    return Box::pin(async {
-                        sleep(Duration::from_secs(60).into()).await;
-                        Ok(Value::SimpleString("OK".into()))
-                    });
+    fn test_async_cluster_runtime_refresh_hands_unreachable_nodes_to_reconnect_loop() {
+        let name = "test_async_cluster_runtime_refresh_hands_unreachable_nodes_to_reconnect_loop";
+        let started = Arc::new(AtomicBool::new(false));
+        let nodes_up = Arc::new(AtomicBool::new(false));
+        let slot_queries = Arc::new(atomic::AtomicUsize::new(0));
+        let refreshed = AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(1)
+                .read_routing_strategy(RandomReplicaStrategy::new()),
+            name,
+            {
+                let started = started.clone();
+                let nodes_up = nodes_up.clone();
+                let slot_queries = slot_queries.clone();
+                move |cmd: &[u8], port| {
+                    if contains_slice(cmd, b"SLOTS") {
+                        slot_queries.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Primary 6380 and replica 6381 join after startup, unreachable until `nodes_up`.
+                    if port != 6379 && is_connection_check(cmd) && !nodes_up.load(Ordering::SeqCst)
+                    {
+                        return Err(Err(broken_pipe_error()));
+                    }
+                    let slots = if started.load(Ordering::SeqCst) {
+                        vec![
+                            MockSlotRange {
+                                primary_port: 6379,
+                                replica_ports: vec![6381],
+                                slot_range: (0..8191),
+                            },
+                            MockSlotRange {
+                                primary_port: 6380,
+                                replica_ports: vec![],
+                                slot_range: (8192..16383),
+                            },
+                        ]
+                    } else {
+                        vec![MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![],
+                            slot_range: (0..16383),
+                        }]
+                    };
+                    respond_startup_with_replica_using_config(name, cmd, Some(slots))?;
+                    if contains_slice(cmd, b"SET") && !refreshed.swap(true, Ordering::SeqCst) {
+                        return Err(parse_redis_value(
+                            b"-READONLY You can't write against a read only replica.\r\n",
+                        ));
+                    }
+                    Err(Ok(Value::BulkString(port.to_string().into_bytes())))
                 }
-                if port == 6383 {
-                    // Newly discovered replica hangs during connect check.
-                    return Box::pin(async {
-                        sleep(Duration::from_secs(60).into()).await;
-                        Err(broken_pipe_error())
-                    });
-                }
-                return Box::pin(future::ok(Value::SimpleString("OK".into())));
-            }
-            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
-                let value = if is_runtime {
-                    slots_value(name, &[(0, 16383, 6379, &[6380, 6383])])
-                } else {
-                    slots_value(name, &[(0, 16383, 6379, &[6380])])
-                };
-                return Box::pin(future::ok(value));
-            }
-            if !triggered_refresh.swap(true, Ordering::SeqCst) {
-                return Box::pin(future::ready(parse_redis_value(
-                    b"-READONLY You can't write against a read only replica.\r\n",
-                )));
-            }
-            Box::pin(future::ok(Value::Okay))
-        });
+            },
+        );
+        started.store(true, Ordering::SeqCst);
 
-        let runtime = current_thread_runtime();
-        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
-            .retries(2)
-            .read_routing_strategy(RandomReplicaStrategy::new())
-            .build()
-            .unwrap();
-        let mut connection = runtime
-            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
-            .unwrap();
-
-        runtime_phase.store(true, Ordering::SeqCst);
-
-        let result = runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                cmd("SET")
-                    .arg("test")
-                    .arg("val")
-                    .query_async::<Value>(&mut connection),
-            )
-            .await
-            .unwrap()
-        });
-        assert_eq!(result, Ok(Value::Okay));
-        assert_eq!(existing_replica_checks.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn test_async_cluster_refresh_slots_connects_new_replica_in_background() {
-        let name = "test_async_cluster_refresh_slots_connects_new_replica_in_background";
-        let runtime_phase = Arc::new(AtomicBool::new(false));
-        let runtime_phase_handler = runtime_phase.clone();
-        let replica_up = Arc::new(AtomicBool::new(false));
-        let replica_up_handler = replica_up.clone();
-        let triggered_refresh = Arc::new(AtomicBool::new(false));
-
-        let _guard = install_async_mock(name, move |port, _conn_id, cmd| {
-            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
-            if is_connection_check(&cmd) {
-                if port == 6380 && !replica_up_handler.load(Ordering::SeqCst) {
-                    return Box::pin(future::err(broken_pipe_error()));
-                }
-                return Box::pin(future::ok(Value::SimpleString("OK".into())));
-            }
-            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
-                let value = if is_runtime {
-                    slots_value(name, &[(0, 16383, 6379, &[6380])])
-                } else {
-                    slots_value(name, &[(0, 16383, 6379, &[])])
-                };
-                return Box::pin(future::ok(value));
-            }
-            if contains_slice(&cmd, b"SET") {
-                if !triggered_refresh.swap(true, Ordering::SeqCst) {
-                    return Box::pin(future::ready(parse_redis_value(
-                        b"-READONLY You can't write against a read only replica.\r\n",
-                    )));
-                }
-                return Box::pin(future::ok(Value::Okay));
-            }
-            Box::pin(future::ok(Value::BulkString(
-                format!("from-{port}").into_bytes(),
-            )))
-        });
-
-        let runtime = current_thread_runtime();
-        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
-            .retries(2)
-            .read_routing_strategy(RandomReplicaStrategy::new())
-            .build()
-            .unwrap();
-        let mut connection = runtime
-            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
-            .unwrap();
-
-        runtime_phase.store(true, Ordering::SeqCst);
-
-        // Trigger refresh while replica 6380 is still unreachable; write completes immediately.
-        let write_res: Value = runtime
-            .block_on(cmd("SET").arg("test").arg("v").query_async(&mut connection))
-            .unwrap();
-        assert_eq!(write_res, Value::Okay);
-
-        // Bring replica 6380 up; background `reconnect_loop` connects it and reads land on 6380.
-        replica_up.store(true, Ordering::SeqCst);
-        let served_by_replica = runtime.block_on(async {
+        let (write, slot_queries_after_refresh) = runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let res: String = cmd("GET")
+                // The refresh completes while 6380 and 6381 are down.
+                let write = cmd("SET")
+                    .arg("test")
+                    .arg("v")
+                    .query_async::<String>(&mut connection)
+                    .await;
+                let slot_queries_after_refresh = slot_queries.load(Ordering::SeqCst);
+                nodes_up.store(true, Ordering::SeqCst);
+                // {foo} is in 6380's slots; "test" is in 6379's, whose reads go to replica 6381.
+                while cmd("GET")
+                    .arg("{foo}")
+                    .query_async::<String>(&mut connection)
+                    .await
+                    != Ok("6380".to_string())
+                    || cmd("GET")
                         .arg("test")
-                        .query_async(&mut connection)
+                        .query_async::<String>(&mut connection)
                         .await
-                        .unwrap();
-                    if res == "from-6380" {
-                        return res;
-                    }
-                    sleep(Duration::from_millis(20).into()).await;
-                }
-            })
-            .await
-            .unwrap()
-        });
-        assert_eq!(served_by_replica, "from-6380");
-    }
-
-    #[test]
-    fn test_async_cluster_refresh_slots_skips_already_reconnecting_primary() {
-        let name = "test_async_cluster_refresh_slots_skips_already_reconnecting_primary";
-        let runtime_phase = Arc::new(AtomicBool::new(false));
-        let runtime_phase_handler = runtime_phase.clone();
-        let p2_reconnect_entered = Arc::new(tokio::sync::Notify::new());
-        let p2_reconnect_entered_handler = p2_reconnect_entered.clone();
-        let p2_reconnect_release = Arc::new(tokio::sync::Notify::new());
-        let p2_reconnect_release_handler = p2_reconnect_release.clone();
-        let p2_runtime_checks = Arc::new(atomic::AtomicUsize::new(0));
-        let p2_runtime_checks_handler = p2_runtime_checks.clone();
-        let p1_readonly_once = Arc::new(AtomicBool::new(false));
-
-        let _guard = install_async_mock(name, move |port, _conn_id, cmd| {
-            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
-            if is_connection_check(&cmd) {
-                if is_runtime && port == 6380 {
-                    p2_runtime_checks_handler.fetch_add(1, Ordering::SeqCst);
-                    let entered = p2_reconnect_entered_handler.clone();
-                    let release = p2_reconnect_release_handler.clone();
-                    return Box::pin(async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        Err(broken_pipe_error())
-                    });
-                }
-                return Box::pin(future::ok(Value::SimpleString("OK".into())));
-            }
-            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
-                return Box::pin(future::ok(slots_value(
-                    name,
-                    &[(0, 8191, 6379, &[]), (8192, 16383, 6380, &[])],
-                )));
-            }
-            if port == 6380 {
-                return Box::pin(future::err(broken_pipe_error()));
-            }
-            if contains_slice(&cmd, b"GET") {
-                // Retry fallback from dead 6380 to 6379 completes cleanly without triggering
-                // ReconnectFromInitialConnections.
-                return Box::pin(future::ok(Value::Nil));
-            }
-            if !p1_readonly_once.swap(true, Ordering::SeqCst) {
-                return Box::pin(future::ready(parse_redis_value(
-                    b"-READONLY You can't write against a read only replica.\r\n",
-                )));
-            }
-            Box::pin(future::ok(Value::Okay))
-        });
-
-        let runtime = current_thread_runtime();
-        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
-            .retries(1)
-            .build()
-            .unwrap();
-        let mut connection = runtime
-            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
-            .unwrap();
-
-        runtime_phase.store(true, Ordering::SeqCst);
-
-        runtime.block_on(async {
-            // Put primary 6380 into `ConnState::Reconnecting` via an IO error.
-            let mut conn_for_p2 = connection.clone();
-            let p2_err_task = tokio::spawn(async move {
-                cmd("GET")
-                    .arg("{foo}")
-                    .query_async::<Value>(&mut conn_for_p2)
-                    .await
-            });
-            tokio::time::timeout(Duration::from_secs(2), p2_reconnect_entered.notified())
-                .await
-                .unwrap();
-
-            // Trigger runtime `refresh_slots` on healthy primary 6379 while 6380's `reconnect_loop`
-            // is blocked. `refresh_slots` must skip 6380 and complete immediately.
-            let res = tokio::time::timeout(
-                Duration::from_secs(2),
-                cmd("SET")
-                    .arg("bar")
-                    .arg("v")
-                    .query_async::<Value>(&mut connection),
-            )
-            .await
-            .unwrap();
-            assert_eq!(res, Ok(Value::Okay));
-            assert_eq!(p2_runtime_checks.load(Ordering::SeqCst), 1);
-
-            p2_reconnect_release.notify_waiters();
-            let _ = p2_err_task.await;
-        });
-    }
-
-    #[test]
-    fn test_async_cluster_refresh_slots_hands_failed_primary_to_reconnect_loop() {
-        let name = "test_async_cluster_refresh_slots_hands_failed_primary_to_reconnect_loop";
-        let runtime_phase = Arc::new(AtomicBool::new(false));
-        let runtime_phase_handler = runtime_phase.clone();
-        let p2_up = Arc::new(AtomicBool::new(false));
-        let p2_up_handler = p2_up.clone();
-        let slots_calls = Arc::new(atomic::AtomicUsize::new(0));
-        let slots_calls_handler = slots_calls.clone();
-        let triggered_refresh = Arc::new(AtomicBool::new(false));
-
-        let _guard = install_async_mock(name, move |port, _conn_id, cmd| {
-            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
-            if is_connection_check(&cmd) {
-                if port == 6380 && !p2_up_handler.load(Ordering::SeqCst) {
-                    return Box::pin(future::err(broken_pipe_error()));
-                }
-                return Box::pin(future::ok(Value::SimpleString("OK".into())));
-            }
-            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
-                slots_calls_handler.fetch_add(1, Ordering::SeqCst);
-                let value = if is_runtime {
-                    slots_value(name, &[(0, 8191, 6379, &[]), (8192, 16383, 6380, &[])])
-                } else {
-                    slots_value(name, &[(0, 16383, 6379, &[])])
-                };
-                return Box::pin(future::ok(value));
-            }
-            if port == 6379 && contains_slice(&cmd, b"SET") {
-                if !triggered_refresh.swap(true, Ordering::SeqCst) {
-                    return Box::pin(future::ready(parse_redis_value(
-                        b"-READONLY You can't write against a read only replica.\r\n",
-                    )));
-                }
-                return Box::pin(future::ok(Value::Okay));
-            }
-            if port == 6380 {
-                return Box::pin(future::ok(Value::BulkString(b"p2-ok".to_vec())));
-            }
-            // Until 6380 is connected, reads of its slots fall back to 6379.
-            Box::pin(future::ok(Value::BulkString(b"p1-fallback".to_vec())))
-        });
-
-        let runtime = current_thread_runtime();
-        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
-            .retries(2)
-            .build()
-            .unwrap();
-        let mut connection = runtime
-            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
-            .unwrap();
-
-        runtime_phase.store(true, Ordering::SeqCst);
-
-        // Trigger refresh discovering new primary 6380 while 6380 is down.
-        let write_res: Value = runtime
-            .block_on(cmd("SET").arg("bar").arg("v").query_async(&mut connection))
-            .unwrap();
-        assert_eq!(write_res, Value::Okay);
-        let slots_after_refresh = slots_calls.load(Ordering::SeqCst);
-
-        // Bring 6380 up; `reconnect_loop` connects it in the background with no further refresh.
-        p2_up.store(true, Ordering::SeqCst);
-        let value = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let val: String = cmd("GET")
-                        .arg("{foo}")
-                        .query_async(&mut connection)
-                        .await
-                        .unwrap();
-                    if val == "p2-ok" {
-                        return val;
-                    }
-                    sleep(Duration::from_millis(20).into()).await;
-                }
-            })
-            .await
-            .unwrap()
-        });
-        assert_eq!(value, "p2-ok");
-        assert_eq!(slots_calls.load(Ordering::SeqCst), slots_after_refresh);
-    }
-
-    #[test]
-    fn test_async_cluster_refresh_slots_merge_preserves_concurrent_reconnect_loop() {
-        let name = "test_async_cluster_refresh_slots_merge_preserves_concurrent_reconnect_loop";
-        let runtime_phase = Arc::new(AtomicBool::new(false));
-        let runtime_phase_handler = runtime_phase.clone();
-        let p2_reconnect_entered = Arc::new(tokio::sync::Notify::new());
-        let p2_reconnect_entered_handler = p2_reconnect_entered.clone();
-        let p2_reconnect_release = Arc::new(tokio::sync::Notify::new());
-        let p2_reconnect_release_handler = p2_reconnect_release.clone();
-        let p2_reconnected = Arc::new(tokio::sync::Notify::new());
-        let p2_reconnected_handler = p2_reconnected.clone();
-        let p1_check_entered = Arc::new(tokio::sync::Notify::new());
-        let p1_check_entered_handler = p1_check_entered.clone();
-        let p1_check_release = Arc::new(tokio::sync::Notify::new());
-        let p1_check_release_handler = p1_check_release.clone();
-        let p2_broken_once = Arc::new(AtomicBool::new(false));
-        let p1_readonly_once = Arc::new(AtomicBool::new(false));
-        let p2_runtime_checks = Arc::new(atomic::AtomicUsize::new(0));
-        let p2_runtime_checks_handler = p2_runtime_checks.clone();
-
-        let _guard = install_async_mock(name, move |port, conn_id, cmd| {
-            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
-            if is_connection_check(&cmd) {
-                if is_runtime && port == 6380 {
-                    let check_num = p2_runtime_checks_handler.fetch_add(1, Ordering::SeqCst);
-                    if check_num == 0 {
-                        // First check in `reconnect_loop` (`check_connection` on old dead handle):
-                        // wait until test triggers `refresh_slots`, then fail so `connect_and_check`
-                        // installs a fresh connection.
-                        let entered = p2_reconnect_entered_handler.clone();
-                        let release = p2_reconnect_release_handler.clone();
-                        return Box::pin(async move {
-                            entered.notify_one();
-                            release.notified().await;
-                            Err(broken_pipe_error())
-                        });
-                    }
-                    // Second check (`connect_and_check` in `reconnect_loop`): succeed & signal.
-                    p2_reconnected_handler.notify_one();
-                    return Box::pin(future::ok(Value::SimpleString("OK".into())));
-                }
-                if is_runtime && port == 6379 {
-                    // Pause `refresh_slots` during its primary check so `reconnect_loop(6380)`
-                    // completes concurrently before `refresh_slots` merges into `conn_lock`.
-                    let entered = p1_check_entered_handler.clone();
-                    let release = p1_check_release_handler.clone();
-                    return Box::pin(async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        Ok(Value::SimpleString("OK".into()))
-                    });
-                }
-                return Box::pin(future::ok(Value::SimpleString("OK".into())));
-            }
-            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
-                return Box::pin(future::ok(slots_value(
-                    name,
-                    &[(0, 8191, 6379, &[]), (8192, 16383, 6380, &[])],
-                )));
-            }
-            if port == 6380 {
-                if !p2_broken_once.swap(true, Ordering::SeqCst) {
-                    return Box::pin(future::err(broken_pipe_error()));
-                }
-                return Box::pin(future::ok(Value::Int(conn_id as i64)));
-            }
-            if contains_slice(&cmd, b"GET") {
-                return Box::pin(future::ok(Value::Nil));
-            }
-            if !p1_readonly_once.swap(true, Ordering::SeqCst) {
-                return Box::pin(future::ready(parse_redis_value(
-                    b"-READONLY You can't write against a read only replica.\r\n",
-                )));
-            }
-            Box::pin(future::ok(Value::Okay))
-        });
-
-        let runtime = current_thread_runtime();
-        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
-            .retries(1)
-            .build()
-            .unwrap();
-        let mut connection = runtime
-            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
-            .unwrap();
-
-        runtime_phase.store(true, Ordering::SeqCst);
-
-        runtime.block_on(async {
-            // 1. Trigger IO error on 6380 so `reconnect_loop(6380)` starts and pauses.
-            let mut p2_conn = connection.clone();
-            let p2_fail = tokio::spawn(async move {
-                cmd("GET")
-                    .arg("{foo}")
-                    .query_async::<Value>(&mut p2_conn)
-                    .await
-            });
-            tokio::time::timeout(Duration::from_secs(2), p2_reconnect_entered.notified())
-                .await
-                .unwrap();
-
-            // 2. Start runtime `refresh_slots` (triggered by READONLY on 6379) and wait until it
-            //    reaches Step 4 (`check_nodes` on 6379, having skipped Reconnecting 6380).
-            let mut p1_conn = connection.clone();
-            let refresh_req = tokio::spawn(async move {
-                cmd("SET")
-                    .arg("bar")
-                    .arg("v")
-                    .query_async::<Value>(&mut p1_conn)
-                    .await
-            });
-            tokio::time::timeout(Duration::from_secs(2), p1_check_entered.notified())
-                .await
-                .unwrap();
-
-            // 3. Let `reconnect_loop(6380)` finish and install its fresh Connected entry while
-            //    `refresh_slots` is still in flight.
-            p2_reconnect_release.notify_one();
-            tokio::time::timeout(Duration::from_secs(2), p2_reconnected.notified())
-                .await
-                .unwrap();
-            // Yield so `reconnect_loop` stores `ConnState::Connected` in `conn_lock`.
-            sleep(Duration::from_millis(20).into()).await;
-
-            // 4. Let `refresh_slots` finish its Step 5 merge.
-            p1_check_release.notify_one();
-            let refresh_res = tokio::time::timeout(Duration::from_secs(2), refresh_req)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(refresh_res, Ok(Value::Okay));
-            let _ = p2_fail.await;
-
-            // 5. Verify 6380 is immediately Connected via the `reconnect_loop` connection (and
-            //    `refresh_slots` did not overwrite it with the stale snapshot).
-            let served_conn_id: i64 = cmd("GET")
-                .arg("{foo}")
-                .query_async(&mut connection)
-                .await
-                .unwrap();
-            // Startup created conn_id 0 (6379) and 1 (6380); `reconnect_loop` created conn_id 2.
-            assert!(
-                served_conn_id >= 2,
-                "expected fresh reconnected handle, got {served_conn_id}"
-            );
-            assert_eq!(p2_runtime_checks.load(Ordering::SeqCst), 2);
-        });
-    }
-
-    #[test]
-    fn test_async_cluster_refresh_slots_hands_pass1_failed_replica_to_reconnect_loop() {
-        let name = "test_async_cluster_refresh_slots_hands_pass1_failed_replica_to_reconnect_loop";
-        let runtime_phase = Arc::new(AtomicBool::new(false));
-        let runtime_phase_handler = runtime_phase.clone();
-        let triggered_refresh = Arc::new(AtomicBool::new(false));
-        let old_primary_conn_id = Arc::new(atomic::AtomicUsize::new(usize::MAX));
-        let old_primary_conn_id_handler = old_primary_conn_id.clone();
-
-        let _guard = install_async_mock(name, move |port, conn_id, cmd| {
-            let is_runtime = runtime_phase_handler.load(Ordering::SeqCst);
-            if !is_runtime && port == 6379 {
-                old_primary_conn_id_handler.store(conn_id, Ordering::SeqCst);
-            }
-            if is_connection_check(&cmd) {
-                // Old connection on 6379 fails PING once demoted, forcing `reconnect_loop` to
-                // establish a fresh connection with a higher `conn_id`.
-                if is_runtime
-                    && port == 6379
-                    && conn_id == old_primary_conn_id_handler.load(Ordering::SeqCst)
+                        != Ok("6381".to_string())
                 {
-                    return Box::pin(future::err(broken_pipe_error()));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                return Box::pin(future::ok(Value::SimpleString("OK".into())));
-            }
-            if contains_slice(&cmd, b"CLUSTER") && contains_slice(&cmd, b"SLOTS") {
-                if is_runtime && port == 6379 {
-                    // Pass 1 queries primary 6379 first; it fails, falling back to replica 6380.
-                    return Box::pin(future::err(broken_pipe_error()));
-                }
-                let value = if is_runtime {
-                    // Failover: 6380 is now primary, 6379 is demoted to replica.
-                    slots_value(name, &[(0, 16383, 6380, &[6379])])
-                } else {
-                    slots_value(name, &[(0, 16383, 6379, &[6380])])
-                };
-                return Box::pin(future::ok(value));
-            }
-            if contains_slice(&cmd, b"SET") {
-                if port == 6379 && !triggered_refresh.swap(true, Ordering::SeqCst) {
-                    return Box::pin(future::ready(parse_redis_value(
-                        b"-READONLY You can't write against a read only replica.\r\n",
-                    )));
-                }
-                return Box::pin(future::ok(Value::Okay));
-            }
-            // GET on replica 6379 returns its `conn_id` so the test verifies it was repaired.
-            Box::pin(future::ok(Value::Int(conn_id as i64)))
-        });
-
-        let runtime = current_thread_runtime();
-        let client = ClusterClient::builder(vec![&*format!("redis://{name}:6379")])
-            .retries(2)
-            .read_routing_strategy(RandomReplicaStrategy::new())
-            .build()
-            .unwrap();
-        let mut connection = runtime
-            .block_on(client.get_async_generic_connection::<AsyncMockConnection>())
-            .unwrap();
-
-        let initial_6379_conn_id = old_primary_conn_id.load(Ordering::SeqCst);
-        runtime_phase.store(true, Ordering::SeqCst);
-
-        // Trigger failover refresh: 6379 fails Pass 1, 6380 reports 6379 is now a replica.
-        let set_res: Value = runtime
-            .block_on(cmd("SET").arg("test").arg("v").query_async(&mut connection))
-            .unwrap();
-        assert_eq!(set_res, Value::Okay);
-
-        // Background `reconnect_loop` must repair the Pass-1-failed demoted replica 6379.
-        let repaired_conn_id = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let id: i64 = cmd("GET")
-                        .arg("test")
-                        .query_async(&mut connection)
-                        .await
-                        .unwrap();
-                    if id as usize > initial_6379_conn_id {
-                        return id as usize;
-                    }
-                    sleep(Duration::from_millis(20).into()).await;
-                }
+                (write, slot_queries_after_refresh)
             })
             .await
             .unwrap()
         });
-        assert!(repaired_conn_id > initial_6379_conn_id);
+        assert_eq!(write, Ok("6379".to_string()));
+        assert_eq!(
+            slot_queries.load(Ordering::SeqCst),
+            slot_queries_after_refresh
+        );
+    }
+
+    #[test]
+    fn test_async_cluster_refresh_keeps_the_connection_reconnect_loop_installed() {
+        let name = "test_async_cluster_refresh_keeps_the_connection_reconnect_loop_installed";
+        let started = Arc::new(AtomicBool::new(false));
+        let checks_6380 = Arc::new(atomic::AtomicUsize::new(0));
+        let broke_6380 = AtomicBool::new(false);
+        let failed_check_6380 = AtomicBool::new(false);
+        let refreshed = AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            {
+                let started = started.clone();
+                let checks_6380 = checks_6380.clone();
+                move |cmd: &[u8], port| {
+                    if port == 6380 && is_connection_check(cmd) {
+                        checks_6380.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if started.load(Ordering::SeqCst) && port == 6380 {
+                        // The broken connection fails `reconnect_loop`'s check; the new one passes.
+                        if is_connection_check(cmd) {
+                            if !failed_check_6380.swap(true, Ordering::SeqCst) {
+                                return Err(Err(broken_pipe_error()));
+                            }
+                        } else if !broke_6380.swap(true, Ordering::SeqCst) {
+                            return Err(Err(broken_pipe_error()));
+                        }
+                    }
+                    respond_startup_two_nodes(name, cmd)?;
+                    if port == 6379
+                        && contains_slice(cmd, b"SET")
+                        && !refreshed.swap(true, Ordering::SeqCst)
+                    {
+                        return Err(parse_redis_value(
+                            b"-READONLY You can't write against a read only replica.\r\n",
+                        ));
+                    }
+                    Err(Ok(Value::BulkString(port.to_string().into_bytes())))
+                }
+            },
+        );
+        started.store(true, Ordering::SeqCst);
+        let startup_checks_6380 = checks_6380.load(Ordering::SeqCst);
+        // `reconnect_loop` repairs 6380 in about 100ms; the refresh checks 6379 for 500ms.
+        add_mock_delay(name, |cmd, port| match (is_connection_check(cmd), port) {
+            (true, 6380) => Duration::from_millis(50),
+            (true, _) => Duration::from_millis(500),
+            _ => Duration::ZERO,
+        });
+
+        let (fallback, set, repaired) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // The IO error starts `reconnect_loop(6380)`, and the retry falls back to 6379.
+                let fallback = cmd("GET")
+                    .arg("{foo}")
+                    .query_async::<String>(&mut connection)
+                    .await;
+                // READONLY starts a refresh, which skips 6380 while `reconnect_loop` repairs it.
+                let set = cmd("SET")
+                    .arg("{bar}")
+                    .arg("v")
+                    .query_async::<String>(&mut connection)
+                    .await;
+                let repaired = cmd("GET")
+                    .arg("{foo}")
+                    .query_async::<String>(&mut connection)
+                    .await;
+                (fallback, set, repaired)
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(fallback, Ok("6379".to_string()));
+        assert_eq!(set, Ok("6379".to_string()));
+        // The merge kept the connection that `reconnect_loop` installed while the refresh ran.
+        assert_eq!(repaired, Ok("6380".to_string()));
+        // Only `reconnect_loop` checked 6380: its old connection, then its new one.
+        assert_eq!(checks_6380.load(Ordering::SeqCst) - startup_checks_6380, 2);
+    }
+
+    #[test]
+    fn test_async_cluster_refresh_reconnects_a_replica_that_failed_the_slot_query() {
+        let name = "test_async_cluster_refresh_reconnects_a_replica_that_failed_the_slot_query";
+        let started = Arc::new(AtomicBool::new(false));
+        let connects_6379 = Arc::new(atomic::AtomicUsize::new(0));
+        let refreshed = AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(1)
+                .read_routing_strategy(RandomReplicaStrategy::new()),
+            name,
+            {
+                let started = started.clone();
+                let connects_6379 = connects_6379.clone();
+                move |cmd: &[u8], port| {
+                    let started = started.load(Ordering::SeqCst);
+                    // With read routing, new connections send READONLY, and checks send PING.
+                    if port == 6379 && contains_slice(cmd, b"READONLY") {
+                        connects_6379.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // After the failover, 6379's old connection is broken, and new ones work.
+                    if started
+                        && port == 6379
+                        && (contains_slice(cmd, b"SLOTS") || contains_slice(cmd, b"PING"))
+                    {
+                        return Err(Err(broken_pipe_error()));
+                    }
+                    let (primary_port, replica_port) =
+                        if started { (6380, 6379) } else { (6379, 6380) };
+                    respond_startup_with_replica_using_config(
+                        name,
+                        cmd,
+                        Some(vec![MockSlotRange {
+                            primary_port,
+                            replica_ports: vec![replica_port],
+                            slot_range: (0..16383),
+                        }]),
+                    )?;
+                    if port == 6379
+                        && contains_slice(cmd, b"SET")
+                        && !refreshed.swap(true, Ordering::SeqCst)
+                    {
+                        return Err(parse_redis_value(
+                            b"-READONLY You can't write against a read only replica.\r\n",
+                        ));
+                    }
+                    Err(Ok(Value::BulkString(port.to_string().into_bytes())))
+                }
+            },
+        );
+        started.store(true, Ordering::SeqCst);
+        let startup_connects_6379 = connects_6379.load(Ordering::SeqCst);
+
+        let write = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // The slot query fails on 6379, and 6380 reports the failover.
+                let write = cmd("SET")
+                    .arg("test")
+                    .arg("v")
+                    .query_async::<String>(&mut connection)
+                    .await;
+                // Nothing is sent to 6379 from here on, so only `reconnect_loop` can connect it.
+                while connects_6379.load(Ordering::SeqCst) == startup_connects_6379 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                write
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(write, Ok("6380".to_string()));
+        assert_eq!(
+            connects_6379.load(Ordering::SeqCst) - startup_connects_6379,
+            1
+        );
     }
 }
