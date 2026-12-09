@@ -488,37 +488,17 @@ mod cluster_async {
         transport = "tls",
         config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts()"
     )]
-    async fn test_async_cluster_default_reject_invalid_hostnames(ctx: TestClusterContext) {
-        if let redis::ConnectionAddr::TcpTls { .. } = ctx
-            .cluster
-            .iter_servers()
-            .next()
-            .unwrap()
-            .connection_info()
-            .addr()
-        {
-            assert!(ctx.client.get_async_connection().await.is_err());
-        }
-    }
+    async fn test_async_cluster_invalid_hostnames(ctx: TestClusterContext) {
+        // The certificates don't cover the IP address the nodes are reached by, so they are
+        // rejected by default.
+        assert!(ctx.client.get_async_connection().await.is_err());
 
-    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    #[async_cluster_test(
-        transport = "tls",
-        config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts()"
-    )]
-    async fn test_async_cluster_danger_accept_invalid_hostnames(ctx: TestClusterContext) {
-        let ctx = ctx
-            .with_cluster_client_builder(|builder| builder.danger_accept_invalid_hostnames(true));
-        if let redis::ConnectionAddr::TcpTls { .. } = ctx
-            .cluster
-            .iter_servers()
-            .next()
-            .unwrap()
-            .connection_info()
-            .addr()
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
         {
-            let connection = ctx.async_connection().await;
-            smoke_test_connection(connection).await;
+            let ctx = ctx.with_cluster_client_builder(|builder| {
+                builder.danger_accept_invalid_hostnames(true)
+            });
+            smoke_test_connection(ctx.async_connection().await).await;
         }
     }
 

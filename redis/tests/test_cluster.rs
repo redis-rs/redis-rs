@@ -138,38 +138,16 @@ mod cluster {
         transport = "tls",
         config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts()"
     )]
-    fn test_default_reject_invalid_hostnames(ctx: TestClusterContext) {
-        if let redis::ConnectionAddr::TcpTls { .. } = ctx
-            .cluster
-            .iter_servers()
-            .next()
-            .unwrap()
-            .connection_info()
-            .addr()
-        {
-            // Only TLS causes invalid certificates to be rejected as desired.
-            assert!(ctx.client.get_connection().is_err());
-        }
-    }
+    fn test_invalid_hostnames(ctx: TestClusterContext) {
+        // The certificates don't cover the IP address the nodes are reached by, so they are
+        // rejected by default.
+        assert!(ctx.client.get_connection().is_err());
 
-    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    #[cluster_test(
-        transport = "tls",
-        config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts()"
-    )]
-    fn test_danger_accept_invalid_hostnames(ctx: TestClusterContext) {
-        let ctx = ctx
-            .with_cluster_client_builder(|builder| builder.danger_accept_invalid_hostnames(true));
-
-        if let redis::ConnectionAddr::TcpTls { .. } = ctx
-            .cluster
-            .iter_servers()
-            .next()
-            .unwrap()
-            .connection_info()
-            .addr()
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
         {
-            // Only TLS-specific mode is relevant if servers accept TLS.
+            let ctx = ctx.with_cluster_client_builder(|builder| {
+                builder.danger_accept_invalid_hostnames(true)
+            });
             smoke_test_connection(ctx.connection());
         }
     }
