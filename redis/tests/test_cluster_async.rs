@@ -4,10 +4,7 @@ mod support;
 
 #[cfg(test)]
 mod cluster_async {
-    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-    use redis_test::cluster::ClusterType;
-    #[cfg(feature = "tls-rustls")]
-    use redis_test::utils::load_certs_from_file;
+    // TLS cluster type checks are done at runtime against the created cluster.
     use std::{
         collections::HashMap,
         num::NonZeroUsize,
@@ -36,16 +33,17 @@ mod cluster_async {
     };
     use redis::{PushInfo, PushKind, cluster_async::ClusterConnection};
     use redis_test::cluster::{RedisCluster, RedisClusterConfiguration};
-    use redis_test::server::use_protocol;
+    #[allow(unused_imports)]
     use redis_test::utils::build_single_client;
+    #[allow(unused_imports)]
     use redis_test::{
         REDIS_CE_7_0, TestContextVersioning, VALKEY_9_0, redis_value,
         run_test_if_version_supported, skip_if_context_does_not_support,
     };
-    use std::assert_matches;
-
     use rstest::rstest;
-    use test_macros::async_test;
+    #[allow(unused_imports)]
+    use std::assert_matches;
+    use test_macros::async_cluster_test;
     use tokio::{join, sync::mpsc::UnboundedReceiver};
 
     use crate::support::*;
@@ -66,25 +64,124 @@ mod cluster_async {
         assert_eq!(res, "test_data");
     }
 
-    #[async_test]
-    async fn test_async_cluster_basic_cmd() {
-        let cluster = TestClusterContext::new();
+    // Basic commands share a cluster, as setting one up takes much longer than running them.
+    #[async_cluster_test]
+    async fn test_async_cluster_basic_commands(cluster: TestClusterContext) {
+        smoke_test_connection(cluster.async_connection().await).await;
+        let lazy_connection = cluster
+            .client
+            .get_pending_async_connection_with_config(Default::default());
+        smoke_test_connection(lazy_connection).await;
 
-        let connection = cluster.async_connection().await;
-        smoke_test_connection(connection).await;
+        let mut connection = cluster.async_connection().await;
+
+        // Pipeline
+        let mut pipe = redis::pipe();
+        pipe.add_command(cmd("SET").arg("test").arg("test_data").clone());
+        pipe.add_command(cmd("SET").arg("{test}3").arg("test_data3").clone());
+        pipe.exec_async(&mut connection).await.unwrap();
+        let res: String = connection.get("test").await.unwrap();
+        assert_eq!(res, "test_data");
+        let res: String = connection.get("{test}3").await.unwrap();
+        assert_eq!(res, "test_data3");
+
+        // Multi-shard commands
+        let res: String = connection
+            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
+            .await
+            .unwrap();
+        assert_eq!(res, "OK");
+        let res: Vec<String> = connection.mget(&["baz", "foo", "bar"]).await.unwrap();
+        assert_eq!(res, vec!["bazz", "bar", "foo"]);
+
+        // Transaction
+        let result: Vec<Value> = redis::pipe()
+            .atomic()
+            .set("foo", b"bar")
+            .expire("foo", 10)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(result, vec![Value::Okay, redis_value!(1)]);
+
+        // Replies are parsed according to the protocol.
+        let _: () = connection.hset("hash", "foo", "baz").await.unwrap();
+        let _: () = connection.hset("hash", "bar", "foobar").await.unwrap();
+        let result: Value = connection.hgetall("hash").await.unwrap();
+        if cluster.protocol.supports_resp3() {
+            assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
+        } else {
+            assert_eq!(result, redis_value!(["foo", "baz", "bar", "foobar"]));
+        }
+
+        // A command without a response skips its response, even when it's an error.
+        redis::cmd("SET")
+            .arg("key")
+            .arg(b"foo")
+            .set_no_response(true)
+            .exec_async(&mut connection)
+            .await
+            .unwrap();
+        // this should error, since we hset a string value, but we shouldn't receive the error, because we ignore the response
+        redis::cmd("HSET")
+            .arg("key")
+            .arg(b"foo")
+            .arg("bar")
+            .set_no_response(true)
+            .exec_async(&mut connection)
+            .await
+            .unwrap();
+        let result = redis::cmd("GET")
+            .arg("key")
+            .query_async(&mut connection)
+            .await;
+        assert_eq!(result, Ok("foo".to_string()));
+
+        // Empty commands are rejected by the client.
+        let error: RedisError = redis::Pipeline::new()
+            .query_async::<String>(&mut connection)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
+        let error: RedisError = redis::Cmd::new()
+            .query_async::<String>(&mut connection)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
     }
 
-    #[async_test]
-    async fn test_async_cluster_numbered_database() {
-        run_test_if_version_supported!(VALKEY_9_0);
+    #[async_cluster_test]
+    async fn test_async_cluster_scripts(cluster: TestClusterContext) {
+        let mut connection = cluster.async_connection().await;
+        let res: String = cmd("EVAL")
+            .arg(r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#)
+            .arg(1)
+            .arg("key")
+            .arg("test")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(res, "test");
 
-        let cluster = TestClusterContext::new_with_config_and_builder(
-            RedisClusterConfiguration::default()
-                .cluster_databases(16)
-                .insecure_tls(),
-            |builder| builder.database_id(4),
-        );
+        let res: String = Script::new(
+            r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#,
+        )
+        .key("key")
+        .arg("other")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+        assert_eq!(res, "other");
+    }
 
+    #[async_cluster_test(
+        config = "redis_test::cluster::RedisClusterConfiguration::default().cluster_databases(16).insecure_tls()",
+        database_id = 4,
+        supported_versions = "VALKEY_9_0"
+    )]
+    async fn test_async_cluster_numbered_database(cluster: TestClusterContext) {
         let mut con = cluster.async_connection().await;
 
         assert_all_nodes_on_db(&mut con, 4).await;
@@ -125,40 +222,12 @@ mod cluster_async {
         }
     }
 
-    #[async_test]
-    async fn test_no_response_skips_response_even_on_error() {
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.async_connection().await;
-        redis::cmd("SET")
-            .arg("key")
-            .arg(b"foo")
-            .set_no_response(true)
-            .exec_async(&mut connection)
-            .await
-            .unwrap();
-
-        // this should error, since we hset a string value, but we shouldn't receive the error, because we ignore the response
-        redis::cmd("HSET")
-            .arg("key")
-            .arg(b"foo")
-            .arg("bar")
-            .set_no_response(true)
-            .exec_async(&mut connection)
-            .await
-            .unwrap();
-
-        let result = redis::cmd("GET")
-            .arg("key")
-            .query_async(&mut connection)
-            .await;
-        assert_eq!(result, Ok("foo".to_string()));
-    }
-
-    #[async_test]
-    async fn test_reconnect_only_the_disconnected_node_leave_other_connections_intact() {
+    #[async_cluster_test]
+    async fn test_reconnect_only_the_disconnected_node_leave_other_connections_intact(
+        ctx: TestClusterContext,
+    ) {
         // we remove retries in order to know that a request will fail immediately when discovering that a connection disconnected, instead of reconnecting and succeeding
-        let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| builder.retries(0));
+        let ctx = ctx.with_cluster_client_builder(|builder| builder.retries(0));
 
         let first_node = ctx.cluster.servers[0]
             .host_and_port()
@@ -204,42 +273,8 @@ mod cluster_async {
         assert!(result.is_err_and(|err| err.is_unrecoverable_error()));
     }
 
-    #[async_test]
-    async fn test_async_cluster_basic_eval() {
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.async_connection().await;
-        let res: String = cmd("EVAL")
-            .arg(r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#)
-            .arg(1)
-            .arg("key")
-            .arg("test")
-            .query_async(&mut connection)
-            .await
-            .unwrap();
-        assert_eq!(res, "test");
-    }
-
-    #[async_test]
-    async fn test_async_cluster_basic_script() {
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.async_connection().await;
-        let res: String = Script::new(
-            r#"redis.call("SET", KEYS[1], ARGV[1]); return redis.call("GET", KEYS[1])"#,
-        )
-        .key("key")
-        .arg("test")
-        .invoke_async(&mut connection)
-        .await
-        .unwrap();
-        assert_eq!(res, "test");
-    }
-
-    #[async_test]
-    async fn test_async_cluster_route_flush_to_specific_node() {
-        let cluster = TestClusterContext::new();
-
+    #[async_cluster_test]
+    async fn test_async_cluster_route_flush_to_specific_node(cluster: TestClusterContext) {
         let mut connection = cluster.async_connection().await;
         let _: () = connection.set("foo", "bar").await.unwrap();
         let _: () = connection.set("bar", "foo").await.unwrap();
@@ -265,10 +300,8 @@ mod cluster_async {
         assert_eq!(res2, None);
     }
 
-    #[async_test]
-    async fn test_async_cluster_route_flush_to_node_by_address() {
-        let cluster = TestClusterContext::new();
-
+    #[async_cluster_test]
+    async fn test_async_cluster_route_flush_to_node_by_address(cluster: TestClusterContext) {
         let mut connection = cluster.async_connection().await;
         let mut cmd = redis::cmd("INFO");
         // The other sections change with time.
@@ -301,14 +334,13 @@ mod cluster_async {
         assert_eq!(new_info, info);
     }
 
-    #[async_test]
-    async fn test_async_cluster_route_info_to_nodes() {
-        let cluster = TestClusterContext::new_with_config(
-            RedisClusterConfiguration::default()
-                .num_nodes(6)
-                .num_replicas(1),
-        );
-
+    // Routing doesn't depend on the protocol, and the cluster this needs, with replicas, is slow to
+    // set up, so this runs over one protocol only.
+    #[async_cluster_test(
+        protocol = "resp2",
+        config = "RedisClusterConfiguration::default().num_nodes(6).num_replicas(1)"
+    )]
+    async fn test_async_cluster_route_info_to_nodes(cluster: TestClusterContext) {
         let split_to_addresses_and_info = |res| -> (Vec<String>, Vec<String>) {
             if let Value::Map(values) = res {
                 let mut pairs: Vec<_> = values
@@ -334,6 +366,7 @@ mod cluster_async {
             .map(|server| server.connection_info())
             .collect();
         let client = ClusterClient::builder(cluster_addresses.clone())
+            .use_protocol(cluster.protocol)
             .read_routing_strategy(RandomReplicaStrategy::new())
             .build()
             .unwrap();
@@ -345,7 +378,7 @@ mod cluster_async {
             .route_command(redis::cmd("INFO"), routing)
             .await
             .unwrap();
-        let (addresses, info) = split_to_addresses_and_info(res);
+        let (addresses, infos) = split_to_addresses_and_info(res);
 
         let mut cluster_addresses: Vec<_> = cluster_addresses
             .into_iter()
@@ -355,10 +388,10 @@ mod cluster_async {
 
         assert_eq!(addresses.len(), 6);
         assert_eq!(addresses, cluster_addresses);
-        assert_eq!(info.len(), 6);
+        assert_eq!(infos.len(), 6);
         for i in 0..6 {
             let split: Vec<_> = addresses[i].split(':').collect();
-            assert!(info[i].contains(&format!("tcp_port:{}", split[1])));
+            assert!(infos[i].contains(&format!("tcp_port:{}", split[1])));
         }
 
         let route_to_all_primaries = MultipleNodeRoutingInfo::AllMasters;
@@ -367,48 +400,16 @@ mod cluster_async {
             .route_command(redis::cmd("INFO"), routing)
             .await
             .unwrap();
-        let (addresses, info) = split_to_addresses_and_info(res);
+        let (addresses, infos) = split_to_addresses_and_info(res);
         assert_eq!(addresses.len(), 3);
-        assert_eq!(info.len(), 3);
+        assert_eq!(infos.len(), 3);
         // verify that all primaries have the correct port & host, and are marked as primaries.
         for i in 0..3 {
             assert!(cluster_addresses.contains(&addresses[i]));
             let split: Vec<_> = addresses[i].split(':').collect();
-            assert!(info[i].contains(&format!("tcp_port:{}", split[1])));
-            assert!(info[i].contains("role:primary") || info[i].contains("role:master"));
+            assert!(infos[i].contains(&format!("tcp_port:{}", split[1])));
+            assert!(infos[i].contains("role:primary") || infos[i].contains("role:master"));
         }
-    }
-
-    #[async_test]
-    async fn test_cluster_resp3() {
-        if !use_protocol().supports_resp3() {
-            return;
-        }
-
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.async_connection().await;
-
-        let _: () = connection.hset("hash", "foo", "baz").await.unwrap();
-        let _: () = connection.hset("hash", "bar", "foobar").await.unwrap();
-        let result: Value = connection.hgetall("hash").await.unwrap();
-
-        assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
-    }
-
-    #[async_test]
-    async fn test_async_cluster_basic_pipe() {
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.async_connection().await;
-        let mut pipe = redis::pipe();
-        pipe.add_command(cmd("SET").arg("test").arg("test_data").clone());
-        pipe.add_command(cmd("SET").arg("{test}3").arg("test_data3").clone());
-        pipe.exec_async(&mut connection).await.unwrap();
-        let res: String = connection.get("test").await.unwrap();
-        assert_eq!(res, "test_data");
-        let res: String = connection.get("{test}3").await.unwrap();
-        assert_eq!(res, "test_data3");
     }
 
     #[test]
@@ -448,41 +449,8 @@ mod cluster_async {
         assert_eq!(res.unwrap_err().kind(), ServerErrorKind::CrossSlot.into());
     }
 
-    #[async_test]
-    async fn test_async_cluster_multi_shard_commands() {
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.async_connection().await;
-
-        let res: String = connection
-            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
-            .await
-            .unwrap();
-        assert_eq!(res, "OK");
-        let res: Vec<String> = connection.mget(&["baz", "foo", "bar"]).await.unwrap();
-        assert_eq!(res, vec!["bazz", "bar", "foo"]);
-    }
-
-    #[async_test]
-    async fn test_async_cluster_can_run_a_transaction() {
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.async_connection().await;
-
-        let result: Vec<Value> = redis::pipe()
-            .atomic()
-            .set("foo", b"bar")
-            .expire("foo", 10)
-            .query_async(&mut connection)
-            .await
-            .unwrap();
-
-        assert_eq!(result, vec![Value::Okay, redis_value!(1)]);
-    }
-
-    #[async_test]
-    async fn test_async_cluster_transaction_follows_moved_slot() {
-        let cluster = TestClusterContext::new();
+    #[async_cluster_test]
+    async fn test_async_cluster_transaction_follows_moved_slot(cluster: TestClusterContext) {
         let mut connection = cluster.async_connection().await;
         cluster.move_key_slot("foo");
 
@@ -497,9 +465,8 @@ mod cluster_async {
         assert_eq!(result, vec![Value::Okay, redis_value!(1)]);
     }
 
-    #[async_test]
-    async fn test_async_cluster_transaction_follows_ask_redirect() {
-        let cluster = TestClusterContext::new();
+    #[async_cluster_test]
+    async fn test_async_cluster_transaction_follows_ask_redirect(cluster: TestClusterContext) {
         let mut connection = cluster.async_connection().await;
         cluster.start_key_slot_migration("foo");
 
@@ -515,111 +482,90 @@ mod cluster_async {
     }
 
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-    #[async_test]
-    async fn test_async_cluster_default_reject_invalid_hostnames() {
-        if ClusterType::get_intended() != ClusterType::TcpTls {
-            // Only TLS causes invalid certificates to be rejected as desired.
-            return;
+    #[async_cluster_test(
+        transport = "tls",
+        config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts()"
+    )]
+    async fn test_async_cluster_invalid_hostnames(ctx: TestClusterContext) {
+        // The certificates don't cover the IP address the nodes are reached by, so they are
+        // rejected by default.
+        assert!(ctx.client.get_async_connection().await.is_err());
+
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        {
+            let ctx = ctx.with_cluster_client_builder(|builder| {
+                builder.danger_accept_invalid_hostnames(true)
+            });
+            smoke_test_connection(ctx.async_connection().await).await;
         }
-
-        let cluster = TestClusterContext::new_with_config(
-            RedisClusterConfiguration::default()
-                .insecure_tls()
-                .certs_without_ip_alts(),
-        );
-
-        assert!(cluster.client.get_async_connection().await.is_err());
-    }
-
-    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    #[async_test]
-    async fn test_async_cluster_danger_accept_invalid_hostnames() {
-        if ClusterType::get_intended() != ClusterType::TcpTls {
-            // No point testing this TLS-specific mode in non-TLS configurations.
-            return;
-        }
-
-        let cluster = TestClusterContext::new_with_config_and_builder(
-            RedisClusterConfiguration::default()
-                .insecure_tls()
-                .certs_without_ip_alts(),
-            |builder| builder.danger_accept_invalid_hostnames(true),
-        );
-
-        let connection = cluster.async_connection().await;
-        smoke_test_connection(connection).await;
     }
 
     #[cfg(feature = "tls-rustls")]
-    #[async_test]
-    async fn async_cluster_node_address_map_fixes_tls_hostname_mismatch() {
-        if ClusterType::get_intended() != ClusterType::TcpTls {
-            return;
-        }
-
+    #[async_cluster_test(
+        transport = "tls",
+        config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts().dns_hostname(\"localhost\")"
+    )]
+    async fn async_cluster_node_address_map_fixes_tls_hostname_mismatch(ctx: TestClusterContext) {
         // Certs issued for "localhost" only (no IP SAN), so connecting via
         // 127.0.0.1 will fail TLS verification without node_address_map.
-        let cluster = TestClusterContext::new_with_config(
-            RedisClusterConfiguration::default()
-                .insecure_tls()
-                .certs_without_ip_alts()
-                .dns_hostname("localhost"),
-        );
-
-        let err = match cluster.client.get_async_connection().await {
-            Ok(_) => panic!("connecting via IP address should fail TLS hostname verification"),
-            Err(err) => err,
-        };
-        assert!(
-            err.is_io_error(),
-            "expected a TLS/IO error from hostname verification failure, got: {err:?}"
-        );
-        let err_string = err.to_string();
-        assert!(
-            err_string.contains("certificate") || err_string.contains("NotValidForName"),
-            "expected a certificate hostname verification error, got: {err_string}"
-        );
-
-        let mut address_map = HashMap::new();
-        for server in cluster.cluster.iter_servers() {
-            if let Some((host, port)) = server.host_and_port() {
-                address_map.insert(
-                    redis::cluster::NodeAddress::new(host, port),
-                    redis::cluster::NodeAddress::new("localhost", port),
-                );
-            }
-        }
-
-        let initial_nodes: Vec<redis::ConnectionInfo> = cluster
+        if let redis::ConnectionAddr::TcpTls { .. } = ctx
             .cluster
             .iter_servers()
-            .map(|s| s.connection_info())
-            .collect();
+            .next()
+            .unwrap()
+            .connection_info()
+            .addr()
+        {
+            let err = match ctx.client.get_async_connection().await {
+                Ok(_) => panic!("connecting via IP address should fail TLS hostname verification"),
+                Err(err) => err,
+            };
+            assert!(
+                err.is_io_error(),
+                "expected a TLS/IO error from hostname verification failure, got: {err:?}"
+            );
+            let err_string = err.to_string();
+            assert!(
+                err_string.contains("certificate") || err_string.contains("NotValidForName"),
+                "expected a certificate hostname verification error, got: {err_string}"
+            );
 
-        let mut builder = ClusterClient::builder(initial_nodes)
-            .use_protocol(use_protocol())
-            .node_address_map(address_map);
+            let mut address_map = HashMap::new();
+            for server in ctx.cluster.iter_servers() {
+                if let Some((host, port)) = server.host_and_port() {
+                    address_map.insert(
+                        redis::cluster::NodeAddress::new(host, port),
+                        redis::cluster::NodeAddress::new("localhost", port),
+                    );
+                }
+            }
 
-        if let Some(tls_file_paths) = &cluster.cluster.tls_paths {
-            builder = builder.certs(load_certs_from_file(tls_file_paths));
+            let initial_nodes: Vec<redis::ConnectionInfo> = ctx
+                .cluster
+                .iter_servers()
+                .map(|s| s.connection_info())
+                .collect();
+
+            let mut builder = ClusterClient::builder(initial_nodes)
+                .use_protocol(ctx.protocol)
+                .node_address_map(address_map);
+
+            if let Some(tls_file_paths) = &ctx.cluster.tls_paths {
+                builder = builder.certs(load_certs_from_file(tls_file_paths));
+            }
+
+            let client = builder.build().unwrap();
+            let connection = client.get_async_connection().await.unwrap();
+            smoke_test_connection(connection).await;
         }
-
-        let client = builder.build().unwrap();
-        let connection = client.get_async_connection().await.unwrap();
-        smoke_test_connection(connection).await;
     }
 
-    #[async_test(multi_thread)]
-    async fn test_async_cluster_basic_failover() {
-        test_failover(
-                &TestClusterContext::new_with_config(
-                    RedisClusterConfiguration::single_replica_config(),
-                ),
-                10,
-                123,
-                false,
-            )
-            .await;
+    #[async_cluster_test(
+        multi_thread,
+        config = "RedisClusterConfiguration::single_replica_config()"
+    )]
+    async fn test_async_cluster_basic_failover(ctx: TestClusterContext) {
+        test_failover(&ctx, 10, 123, false).await;
     }
 
     async fn do_failover(
@@ -785,10 +731,8 @@ mod cluster_async {
         }
     }
 
-    #[async_test]
-    async fn test_async_cluster_error_in_inner_connection() {
-        let cluster = TestClusterContext::new();
-
+    #[async_cluster_test]
+    async fn test_async_cluster_error_in_inner_connection(cluster: TestClusterContext) {
         let mut con = cluster.async_generic_connection::<ErrorConnection>().await;
 
         ERROR.store(false, Ordering::SeqCst);
@@ -2849,13 +2793,11 @@ mod cluster_async {
         assert_eq!(asking_called.load(Ordering::Relaxed), 1);
     }
 
-    #[async_test]
-    async fn test_async_cluster_with_username_and_password() {
-        let cluster = TestClusterContext::new_insecure_with_cluster_client_builder(|builder| {
-            builder
-                .username(RedisCluster::username())
-                .password(RedisCluster::password())
-        });
+    #[async_cluster_test(
+        config = "RedisClusterConfiguration::default()",
+        client_builder = "|builder| builder.username(RedisCluster::username()).password(RedisCluster::password())"
+    )]
+    async fn test_async_cluster_with_username_and_password(cluster: TestClusterContext) {
         cluster.disable_default_user();
 
         let mut connection = cluster.async_connection().await;
@@ -3175,15 +3117,24 @@ mod cluster_async {
         assert_matches!(res, Ok(_));
     }
 
-    #[async_test]
-    async fn test_async_cluster_handle_complete_server_disconnect_without_panicking() {
-        let cluster =
-            TestClusterContext::new_with_cluster_client_builder(|builder| builder.retries(2));
+    #[async_cluster_test(
+        config = "RedisClusterConfiguration::default()",
+        client_builder = "|builder| builder.retries(2)"
+    )]
+    async fn test_async_cluster_reconnect_after_complete_server_disconnect(
+        cluster: TestClusterContext,
+    ) {
+        let ports: Vec<_> = cluster.get_ports();
+
+        let cluster_type = cluster.cluster_type();
 
         let mut connection = cluster.async_connection().await;
         drop(cluster);
+
+        let cmd = cmd("PING");
+
+        // Requests keep failing, without panicking, while the cluster is down.
         for _ in 0..5 {
-            let cmd = cmd("PING");
             let result = connection
                 .route_command(
                     cmd.clone(),
@@ -3192,59 +3143,44 @@ mod cluster_async {
                 .await;
             // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
             assert_matches!(result, Err(_));
+
             // This will route to all nodes - different path through the code.
             let result = connection.req_packed_command(&cmd).await;
             // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
             assert_matches!(result, Err(_));
         }
-    }
 
-    #[async_test]
-    async fn test_async_cluster_reconnect_after_complete_server_disconnect() {
-        let cluster = TestClusterContext::new_insecure_with_cluster_client_builder(|builder| {
-            builder.retries(2)
-        });
-
-        let ports: Vec<_> = cluster.get_ports();
-
-        let mut connection = cluster.async_connection().await;
-        drop(cluster);
-
-        let cmd = cmd("PING");
-
-        let result = connection
-            .route_command(
-                cmd.clone(),
-                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-            )
-            .await;
-        // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-        assert_matches!(result, Err(_));
-
-        // This will route to all nodes - different path through the code.
-        let result = connection.req_packed_command(&cmd).await;
-        // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-        assert_matches!(result, Err(_));
-
-        let _cluster = RedisCluster::new(RedisClusterConfiguration::default().ports(ports.clone()));
+        let _cluster = RedisCluster::new(
+            RedisClusterConfiguration::default()
+                .ports(ports.clone())
+                .cluster_type(cluster_type),
+        );
 
         let result = connection.req_packed_command(&cmd).await.unwrap();
         assert_eq!(result, redis_value!(simple:"PONG"));
     }
 
-    #[async_test(multi_thread)]
-    async fn test_async_cluster_reconnect_after_complete_server_disconnect_route_to_many() {
-        let cluster = TestClusterContext::new_insecure_with_cluster_client_builder(|builder| {
-            builder.retries(3)
-        });
-
+    #[async_cluster_test(
+        multi_thread,
+        config = "RedisClusterConfiguration::default()",
+        client_builder = "|builder| builder.retries(3)"
+    )]
+    async fn test_async_cluster_reconnect_after_complete_server_disconnect_route_to_many(
+        cluster: TestClusterContext,
+    ) {
         let ports: Vec<_> = cluster.get_ports();
+
+        let cluster_type = cluster.cluster_type();
 
         let mut connection = cluster.async_connection().await;
         drop(cluster);
 
         // recreate cluster
-        let _cluster = RedisCluster::new(RedisClusterConfiguration::default().ports(ports.clone()));
+        let _cluster = RedisCluster::new(
+            RedisClusterConfiguration::default()
+                .ports(ports.clone())
+                .cluster_type(cluster_type),
+        );
 
         // explicitly route to all primaries and request all succeeded
         let result = connection
@@ -3385,10 +3321,8 @@ mod cluster_async {
         assert_eq!(reconnects_attempts.load(Ordering::Acquire), 5);
     }
 
-    #[async_test]
-    async fn test_kill_connection_on_drop_even_when_blocking() {
-        let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| builder.retries(3));
-
+    #[async_cluster_test(client_builder = "|builder| builder.retries(3)")]
+    async fn test_kill_connection_on_drop_even_when_blocking(ctx: TestClusterContext) {
         async fn count_ids(conn: &mut impl redis::aio::ConnectionLike) -> RedisResult<usize> {
             // we use a pipeline with a fake command in order to ensure that the CLIENT LIST command gets routed to the correct node.
             // we use LIST as the key, in order to ensure that adding CLIENT LIST doesn't trigger a CROSSSLOTS error.
@@ -3489,36 +3423,6 @@ mod cluster_async {
         assert_eq!(request_counter.load(Ordering::Relaxed), 1);
     }
 
-    #[async_test]
-    async fn test_async_cluster_connect_lazily() {
-        let cluster = TestClusterContext::new();
-
-        let connection = cluster
-            .client
-            .get_pending_async_connection_with_config(Default::default());
-        smoke_test_connection(connection).await;
-    }
-
-    #[async_test]
-    async fn test_fail_on_empty_command() {
-        let cluster = TestClusterContext::new();
-        let mut connection = cluster.async_connection().await;
-
-        let error: RedisError = redis::Pipeline::new()
-            .query_async::<String>(&mut connection)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
-
-        let error: RedisError = redis::Cmd::new()
-            .query_async::<String>(&mut connection)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
-    }
-
     mod pubsub {
         use super::*;
 
@@ -3597,16 +3501,10 @@ mod cluster_async {
             }
         }
 
-        #[async_test]
-        async fn test_pub_sub_subscription() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
+        #[async_cluster_test(protocol = "resp3")]
+        async fn test_pub_sub_subscription(ctx: TestClusterContext) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
+            let ctx = ctx.with_cluster_client_builder(|builder| builder.push_sender(tx.clone()));
 
             let (mut publish_conn, mut pubsub_conn) =
                 join!(ctx.async_connection(), ctx.async_connection());
@@ -3615,63 +3513,37 @@ mod cluster_async {
             subscribe_to_channels(&mut pubsub_conn, &mut rx, supports_redis_7).await;
 
             check_publishing(&mut publish_conn, &mut rx, supports_redis_7).await;
-        }
 
-        #[async_test]
-        async fn test_pub_sub_subscription_with_config() {
-            if !use_protocol().supports_resp3() {
-                return;
+            if supports_redis_7 {
+                let res = cmd("pubsub")
+                    .arg("SHARDNUMSUB")
+                    .arg("sphonewave")
+                    .query_async::<(String, usize)>(&mut pubsub_conn)
+                    .await
+                    .unwrap();
+                assert_eq!(res, ("sphonewave".to_string(), 1));
             }
 
+            // The connection stays usable after the push receiver is dropped.
+            drop(rx);
+            assert_eq!(
+                cmd("PING")
+                    .query_async::<String>(&mut pubsub_conn)
+                    .await
+                    .unwrap(),
+                "PONG".to_string()
+            );
+        }
+
+        #[async_cluster_test(protocol = "resp3")]
+        async fn test_pub_sub_unsubscription(ctx: TestClusterContext) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new();
             let config = redis::cluster::ClusterConfig::new().set_push_sender(tx.clone());
 
             let (mut publish_conn, mut pubsub_conn) = join!(
                 ctx.async_connection_with_config(config.clone()),
                 ctx.async_connection_with_config(config)
             );
-            let supports_redis_7 = ctx.supports(REDIS_CE_7_0);
-
-            subscribe_to_channels(&mut pubsub_conn, &mut rx, supports_redis_7).await;
-
-            check_publishing(&mut publish_conn, &mut rx, supports_redis_7).await;
-        }
-
-        #[async_test]
-        async fn test_pub_sub_shardnumsub() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
-            let ctx = TestClusterContext::new();
-            skip_if_context_does_not_support!(ctx, REDIS_CE_7_0);
-
-            let mut pubsub_conn = ctx.async_connection().await;
-            let _: () = pubsub_conn.ssubscribe("foo").await.unwrap();
-
-            let res = cmd("pubsub")
-                .arg("SHARDNUMSUB")
-                .arg("foo")
-                .query_async::<(String, usize)>(&mut pubsub_conn)
-                .await
-                .unwrap();
-            assert_eq!(res, ("foo".to_string(), 1));
-        }
-
-        #[async_test]
-        async fn test_pub_sub_unsubscription() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
-
-            let (mut publish_conn, mut pubsub_conn) =
-                join!(ctx.async_connection(), ctx.async_connection());
             let supports_redis_7 = ctx.supports(REDIS_CE_7_0);
 
             let _: () = pubsub_conn.subscribe("regular-phonewave").await.unwrap();
@@ -3737,50 +3609,8 @@ mod cluster_async {
                 rx.try_recv(),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty)
             );
-        }
 
-        #[async_test]
-        async fn test_connection_is_still_usable_if_pubsub_receiver_is_dropped() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
-
-            let mut pubsub_conn = ctx.async_connection().await;
-            let supports_redis_7 = ctx.supports(REDIS_CE_7_0);
-
-            subscribe_to_channels(&mut pubsub_conn, &mut rx, supports_redis_7).await;
-
-            drop(rx);
-
-            assert_eq!(
-                cmd("PING")
-                    .query_async::<String>(&mut pubsub_conn)
-                    .await
-                    .unwrap(),
-                "PONG".to_string()
-            );
-        }
-
-        #[async_test]
-        async fn test_multiple_subscribes_and_unsubscribes_work() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
-            // In this test we subscribe on all subscription variations to 3 channels in a single call, then unsubscribe from 2 channels.
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
-
-            let mut pubsub_conn = ctx.async_connection().await;
-            let supports_redis_7 = ctx.supports(REDIS_CE_7_0);
-
+            // Subscribing and unsubscribing several channels at once.
             let _: () = pubsub_conn
                 .subscribe(&[
                     "regular-phonewave1",
@@ -3882,21 +3712,21 @@ mod cluster_async {
             );
         }
 
-        #[async_test(multi_thread)]
-        async fn test_pub_sub_reconnect_after_disconnect() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
+        #[async_cluster_test(
+            protocol = "resp3",
+            multi_thread,
+            config = "RedisClusterConfiguration::default()"
+        )]
+        async fn test_pub_sub_reconnect_after_disconnect(ctx: TestClusterContext) {
             // in this test we will subscribe to channels, then restart the server, and check that the connection
             // doesn't send disconnect message, but instead resubscribes automatically.
-
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_insecure_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
+            let ctx =
+                ctx.with_insecure_cluster_client_builder(|builder| builder.push_sender(tx.clone()));
 
             let ports: Vec<_> = ctx.get_ports();
+
+            let cluster_type = ctx.cluster_type();
 
             let (mut publish_conn, mut pubsub_conn) =
                 join!(ctx.async_connection(), ctx.async_connection());
@@ -3908,14 +3738,22 @@ mod cluster_async {
             drop(ctx);
 
             // we expect 1 disconnect per connection to node. 2 connections * 3 node = 6 disconnects.
+            // On a multi-threaded runtime the connections notice the shutdown on different worker
+            // threads, so the disconnects can arrive several milliseconds apart (more so with
+            // native-tls), longer than `get_push`'s default timeout.
             for _ in 0..6 {
-                let push = get_push(&mut rx).await.unwrap();
-                assert_eq!(push, PushInfo::new(PushKind::Disconnection));
+                let push = get_push_with_timeout(&mut rx, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                assert_eq!(push, PushInfo::new(PushKind::Disconnection).data(vec![]));
             }
 
             // recreate cluster
-            let _cluster =
-                RedisCluster::new(RedisClusterConfiguration::default().ports(ports.clone()));
+            let _cluster = RedisCluster::new(
+                RedisClusterConfiguration::default()
+                    .ports(ports.clone())
+                    .cluster_type(cluster_type),
+            );
 
             // verify that we didn't get any disconnect notices, and collect any early resubscriptions.
             let mut pushes = Vec::new();
@@ -3960,19 +3798,16 @@ mod cluster_async {
             check_publishing(&mut publish_conn, &mut rx, supports_redis_7).await;
         }
 
-        #[async_test]
-        async fn test_pub_sub_should_not_reconnect_if_subscription_failed() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
+        #[async_cluster_test(protocol = "resp3", config = "RedisClusterConfiguration::default()")]
+        async fn test_pub_sub_should_not_reconnect_if_subscription_failed(ctx: TestClusterContext) {
             // in this test we will try to subscribe to a disconnected cluster, fail, and check that once the connection reconnects it won't try and resubscribe.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_insecure_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
+            let ctx =
+                ctx.with_insecure_cluster_client_builder(|builder| builder.push_sender(tx.clone()));
 
             let ports: Vec<_> = ctx.get_ports();
+
+            let cluster_type = ctx.cluster_type();
 
             let mut pubsub_conn = ctx.async_connection().await;
 
@@ -3991,12 +3826,18 @@ mod cluster_async {
                     .timeout(futures_time::time::Duration::from_millis(5))
                     .await
                     .unwrap();
-                assert_eq!(push, Some(PushInfo::new(PushKind::Disconnection)));
+                assert_eq!(
+                    push,
+                    Some(PushInfo::new(PushKind::Disconnection).data(vec![]))
+                );
             }
 
             // recreate cluster
-            let _cluster =
-                RedisCluster::new(RedisClusterConfiguration::default().ports(ports.clone()));
+            let _cluster = RedisCluster::new(
+                RedisClusterConfiguration::default()
+                    .ports(ports.clone())
+                    .cluster_type(cluster_type),
+            );
 
             // verify that we didn't get any disconnect notices.
             assert_eq!(
@@ -4028,76 +3869,40 @@ mod cluster_async {
         // of the scenario's subscriptions, and its probe key, to the same slot and node.
         const CLUSTER_TAG: &str = "{issue-2423-cluster}";
 
-        // Runs a scenario on a fresh cluster connection that passes its pushes to the returned
-        // channel. Subscriptions on a cluster connection require RESP3.
-        async fn assert_scenario_on_cluster(kind: SubscriptionKind, scenario: Scenario) {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
-            let conn = ctx.async_connection().await;
-
-            assert_scenario_on(CLUSTER_TAG, kind, scenario, conn, &mut rx).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_test]
-        async fn test_pub_sub_subscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_cluster(SubscriptionKind::Channel, Scenario::Subscribe).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_test]
-        async fn test_pub_sub_psubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_cluster(SubscriptionKind::Pattern, Scenario::Subscribe).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_test]
-        async fn test_pub_sub_unsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_cluster(SubscriptionKind::Channel, Scenario::Unsubscribe).await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_test]
-        async fn test_pub_sub_punsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_cluster(SubscriptionKind::Pattern, Scenario::Unsubscribe).await;
-        }
-
+        // Runs each scenario on a fresh cluster connection that passes its pushes to a channel of
+        // its own, so the scenarios share the cluster but not their subscriptions or pushes.
+        // Subscriptions on a cluster connection require RESP3.
+        //
         // A zero-argument unsubscribe isn't routed by a key, so it is sent to a random node that
         // might not hold the tested subscriptions, and its confirmation count can't be derived.
         // Unsubscribing with explicit arguments is routed by the first argument's slot, so it is
         // served by the same connection as the subscription command.
         //
         // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_test]
-        async fn test_pub_sub_partial_unsubscribe_leaves_connection_usable_issue_2423() {
-            assert_scenario_on_cluster(SubscriptionKind::Channel, Scenario::PartialUnsubscribe)
-                .await;
-        }
+        #[async_cluster_test(protocol = "resp3")]
+        async fn test_pub_sub_awaits_all_confirmations_issue_2423(ctx: TestClusterContext) {
+            for scenario in [
+                Scenario::Subscribe,
+                Scenario::Unsubscribe,
+                Scenario::PartialUnsubscribe,
+            ] {
+                for kind in [SubscriptionKind::Channel, SubscriptionKind::Pattern] {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let config = redis::cluster::ClusterConfig::new().set_push_sender(tx);
+                    let conn = ctx.async_connection_with_config(config).await;
 
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_test]
-        async fn test_pub_sub_partial_punsubscribe_leaves_connection_usable_issue_2423() {
-            assert_scenario_on_cluster(SubscriptionKind::Pattern, Scenario::PartialUnsubscribe)
-                .await;
-        }
-
-        // https://github.com/redis-rs/redis-rs/issues/2423
-        #[async_test]
-        async fn test_pub_sub_multi_channel_ssubscribe_sunsubscribe_issue_2423() {
-            if !use_protocol().supports_resp3() {
-                return;
+                    assert_scenario_on(CLUSTER_TAG, kind, scenario, conn, &mut rx).await;
+                }
             }
+        }
 
+        // https://github.com/redis-rs/redis-rs/issues/2423
+        #[async_cluster_test(protocol = "resp3")]
+        async fn test_pub_sub_multi_channel_ssubscribe_sunsubscribe_issue_2423(
+            ctx: TestClusterContext,
+        ) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
+            let ctx = ctx.with_cluster_client_builder(|builder| builder.push_sender(tx.clone()));
             skip_if_context_does_not_support!(ctx, REDIS_CE_7_0);
 
             let mut connection = ctx.async_connection().await;
@@ -4179,16 +3984,15 @@ mod cluster_async {
         // A node sends `sunsubscribe` on its own to the clients subscribed to a shard channel when
         // the channel's slot moves away from it. The push must not be taken as the reply of a
         // command that's in flight on the subscribed connection.
-        #[async_test]
+        #[async_cluster_test]
         async fn test_pub_sub_sunsubscribe_from_slot_migration_is_not_a_reply() {
-            if !use_protocol().supports_resp3() {
-                return;
-            }
-
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
-                builder.push_sender(tx.clone())
-            });
+            // Pushes are only sent over RESP3.
+            let ctx = TestClusterContext::new_with_config_and_builder_and_protocol(
+                RedisClusterConfiguration::default().insecure_tls(),
+                |builder| builder.push_sender(tx.clone()),
+                redis::ProtocolVersion::RESP3,
+            );
             skip_if_context_does_not_support!(ctx, REDIS_CE_7_0);
 
             // The slot is moved through a separate connection, so that the push arrives while a
@@ -4321,7 +4125,7 @@ mod cluster_async {
 
         use super::*;
 
-        #[async_test]
+        #[async_cluster_test]
         async fn test_async_cluster_basic_cmd_with_mtls() {
             let cluster = TestClusterContext::new_with_mtls();
 
@@ -4342,7 +4146,7 @@ mod cluster_async {
             assert_eq!(res, "test_data");
         }
 
-        #[async_test]
+        #[async_cluster_test]
         async fn test_async_cluster_should_not_connect_without_mtls_enabled() {
             let cluster = TestClusterContext::new_with_mtls();
 
@@ -4400,9 +4204,11 @@ mod cluster_async {
             }
         }
 
-        #[async_test]
-        async fn test_simple_case_success() {
-            let cluster = TestClusterContext::new();
+        // The transaction logic itself is tested against a single server. This checks that the keys
+        // are watched and unwatched on the cluster nodes when a transaction succeeds, is retried
+        // and is aborted.
+        #[async_cluster_test]
+        async fn test_transaction(cluster: TestClusterContext) {
             let mut con = cluster.async_connection().await;
 
             let res: Vec<usize> = redis::aio::transaction_async(
@@ -4421,14 +4227,62 @@ mod cluster_async {
             )
             .await
             .unwrap();
-
             assert_eq!(&res, &[42, 21]);
+            check_unwatched(&mut con).await;
+
+            // Retried while the closure returns `None`.
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let res: Vec<usize> = redis::aio::transaction_async(
+                con.clone(),
+                &["{test}x", "{test}y"],
+                |_con, _pipe| {
+                    let attempts = attempts.clone();
+                    async move {
+                        let res = attempts.fetch_add(1, Ordering::Relaxed);
+                        if res > 1 {
+                            return Ok(Some(vec![res]));
+                        }
+                        Ok(None)
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(&res, &[2]);
+            check_unwatched(&mut con).await;
+
+            // Aborted when the closure returns an error.
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let err = redis::aio::transaction_async::<_, _, (), _, _>(
+                con.clone(),
+                &["z"],
+                |_con, _pipe| {
+                    let attempts = attempts.clone();
+                    async move {
+                        let curr_attempts = attempts.fetch_add(1, Ordering::SeqCst);
+                        if curr_attempts > 1 {
+                            return Err(redis::RedisError::from((
+                                redis::ErrorKind::Io,
+                                "Internal error",
+                            )));
+                        }
+                        // this triggers a retry of the transaction
+                        Ok(None)
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err,
+                redis::RedisError::from((redis::ErrorKind::Io, "Internal error",))
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
             check_unwatched(&mut con).await;
         }
 
-        #[async_test]
-        async fn test_transaction_should_retry_on_watch() {
-            let cluster = TestClusterContext::new();
+        #[async_cluster_test]
+        async fn test_transaction_should_retry_on_watch(cluster: TestClusterContext) {
             let con1 = cluster.async_connection().await;
             let mut con2 = cluster.async_connection().await;
 
@@ -4473,73 +4327,6 @@ mod cluster_async {
 
             assert_eq!(&res, &[1]);
             check_unwatched(&mut con1.clone()).await;
-        }
-
-        #[async_test]
-        async fn test_transaction_should_retry_on_none_from_closure() {
-            let cluster = TestClusterContext::new();
-            let con = cluster.async_connection().await;
-
-            let attempts = Arc::new(AtomicUsize::new(0));
-
-            let res: Vec<usize> = redis::aio::transaction_async(
-                con.clone(),
-                &["{test}x", "{test}y"],
-                |_con, _pipe| {
-                    let attempts = attempts.clone();
-                    async move {
-                        let res = attempts.fetch_add(1, Ordering::Relaxed);
-
-                        if res > 1 {
-                            return Ok(Some(vec![res]));
-                        }
-
-                        Ok(None)
-                    }
-                },
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(&res, &[2]);
-            check_unwatched(&mut con.clone()).await;
-        }
-
-        #[async_test]
-        async fn test_transaction_abort_if_internal_function_returns_error() {
-            let cluster = TestClusterContext::new();
-            let con = cluster.async_connection().await;
-            let attempts = Arc::new(AtomicUsize::new(0));
-
-            let res = redis::aio::transaction_async::<_, _, (), _, _>(
-                con.clone(),
-                &["z"],
-                |_con, _pipe| {
-                    let attempts = attempts.clone();
-                    async move {
-                        let curr_attempts = attempts.fetch_add(1, Ordering::SeqCst);
-
-                        if curr_attempts > 1 {
-                            return Err(redis::RedisError::from((
-                                redis::ErrorKind::Io,
-                                "Internal error",
-                            )));
-                        }
-
-                        // this triggers a retry of the transaction
-                        Ok(None)
-                    }
-                },
-            )
-            .await
-            .unwrap_err();
-
-            assert_eq!(
-                res,
-                redis::RedisError::from((redis::ErrorKind::Io, "Internal error",))
-            );
-            assert_eq!(attempts.load(Ordering::SeqCst), 3);
-            check_unwatched(&mut con.clone()).await;
         }
     }
 

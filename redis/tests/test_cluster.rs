@@ -4,10 +4,7 @@ mod support;
 
 #[cfg(test)]
 mod cluster {
-    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-    use redis_test::cluster::ClusterType;
-    #[cfg(feature = "tls-rustls")]
-    use redis_test::utils::load_certs_from_file;
+    // TLS cluster type checks are now done at runtime against the created cluster.
     use std::collections::HashMap;
     use std::sync::{
         Arc,
@@ -25,10 +22,14 @@ mod cluster {
         },
         cmd, from_redis_value, parse_redis_value,
     };
-    use redis_test::cluster::{RedisCluster, RedisClusterConfiguration};
-    use redis_test::server::use_protocol;
-    use redis_test::{VALKEY_9_0, redis_value, run_test_if_version_supported};
+    #[allow(unused_imports)]
+    use redis_test::{
+        VALKEY_9_0,
+        cluster::{RedisCluster, RedisClusterConfiguration},
+        redis_value, run_test_if_version_supported,
+    };
     use std::assert_matches;
+    use test_macros::cluster_test;
 
     fn smoke_test_connection(mut con: ClusterConnection) {
         redis::cmd("SET")
@@ -49,15 +50,147 @@ mod cluster {
         );
     }
 
-    #[test]
-    fn test_cluster_basics() {
-        let cluster = TestClusterContext::new();
+    // Basic commands share a cluster, as setting one up takes much longer than running them.
+    #[cluster_test]
+    fn test_cluster_basic_commands(cluster: TestClusterContext) {
+        use redis::FromRedisValue;
+
+        cluster.wait_for_cluster_up();
         smoke_test_connection(cluster.connection());
+
+        let mut con = cluster.connection();
+
+        // Multi-shard commands
+        let res: String = con
+            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
+            .unwrap();
+        assert_eq!(res, "OK");
+        let res: Vec<String> = con.mget(&["baz", "foo", "bar"]).unwrap();
+        assert_eq!(res, vec!["bazz", "bar", "foo"]);
+
+        // Replies are parsed according to the protocol.
+        let _: () = con.hset("hash", "foo", "baz").unwrap();
+        let _: () = con.hset("hash", "bar", "foobar").unwrap();
+        let result: Value = con.hgetall("hash").unwrap();
+        if cluster.protocol.supports_resp3() {
+            assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
+        } else {
+            assert_eq!(result, redis_value!(["foo", "baz", "bar", "foobar"]));
+        }
+
+        // Pipelines
+        let resp = cluster_pipe()
+            .cmd("SET")
+            .arg("key_1")
+            .arg(42)
+            .query::<Vec<String>>(&mut con)
+            .unwrap();
+        assert_eq!(resp, vec!["OK".to_string()]);
+
+        let resp = cluster_pipe()
+            .cmd("HSET")
+            .arg("hash_1")
+            .arg("key_1")
+            .arg("value_1")
+            .cmd("ZADD")
+            .arg("zset")
+            .arg(1)
+            .arg("zvalue_2")
+            .query::<Vec<i64>>(&mut con)
+            .unwrap();
+        assert_eq!(resp, vec![1i64, 1i64]);
+        let resp = cluster_pipe()
+            .cmd("HGET")
+            .arg("hash_1")
+            .arg("key_1")
+            .cmd("ZCARD")
+            .arg("zset")
+            .query::<Vec<redis::Value>>(&mut con)
+            .unwrap();
+        let resp_1: String = FromRedisValue::from_redis_value_ref(&resp[0]).unwrap();
+        assert_eq!(resp_1, "value_1".to_string());
+        let resp_2: usize = FromRedisValue::from_redis_value_ref(&resp[1]).unwrap();
+        assert_eq!(resp_2, 1);
+
+        // Pipeline replies are returned in the order of the commands.
+        let mut pipe = cluster_pipe();
+        let mut queries = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..100 {
+            queries.push(format!("foo{i}"));
+            expected.push(format!("bar{i}"));
+            pipe.set(&queries[i], &expected[i]).ignore();
+        }
+        pipe.exec(&mut con).unwrap();
+        pipe.clear();
+        for q in &queries {
+            pipe.get(q);
+        }
+        let got = pipe.query::<Vec<String>>(&mut con).unwrap();
+        assert_eq!(got, expected);
+
+        // Commands that can't be routed are rejected in pipelines.
+        let err = cluster_pipe()
+            .cmd("SET")
+            .arg("foo")
+            .arg(42)
+            .ignore()
+            .cmd(" SCRIPT kill ")
+            .exec(&mut con)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "This command cannot be safely routed in cluster mode - Client: Command 'SCRIPT KILL' can't be executed in a cluster pipeline."
+        );
+        let err = cluster_pipe().keys("*").exec(&mut con).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "This command cannot be safely routed in cluster mode - Client: Command 'KEYS' can't be executed in a cluster pipeline."
+        );
+
+        // Empty commands are rejected by the client.
+        let error: RedisError = cluster_pipe().query::<String>(&mut con).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
+        let error: RedisError = redis::Cmd::new().query::<String>(&mut con).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Client);
+        assert_eq!(error.to_string(), "empty command - Client");
     }
 
-    #[test]
-    fn test_cluster_transaction_follows_moved_slot() {
-        let cluster = TestClusterContext::new();
+    #[cluster_test]
+    fn test_cluster_scripts(cluster: TestClusterContext) {
+        let mut con = cluster.connection();
+
+        let rv = redis::cmd("EVAL")
+            .arg(
+                r#"
+            redis.call("SET", KEYS[1], "1");
+            redis.call("SET", KEYS[2], "2");
+            return redis.call("MGET", KEYS[1], KEYS[2]);
+        "#,
+            )
+            .arg("2")
+            .arg("{x}a")
+            .arg("{x}b")
+            .query(&mut con);
+        assert_eq!(rv, Ok(("1".to_string(), "2".to_string())));
+
+        #[cfg(feature = "script")]
+        {
+            let script = redis::Script::new(
+                r#"
+            redis.call("SET", KEYS[1], "3");
+            redis.call("SET", KEYS[2], "4");
+            return redis.call("MGET", KEYS[1], KEYS[2]);
+        "#,
+            );
+            let rv = script.key("{x}a").key("{x}b").invoke(&mut con);
+            assert_eq!(rv, Ok(("3".to_string(), "4".to_string())));
+        }
+    }
+
+    #[cluster_test]
+    fn test_cluster_transaction_follows_moved_slot(cluster: TestClusterContext) {
         let mut con = cluster.connection();
         cluster.move_key_slot("foo");
 
@@ -72,9 +205,8 @@ mod cluster {
         assert_eq!(result, vec![Value::Array(vec![Value::Okay, Value::Int(1)])]);
     }
 
-    #[test]
-    fn test_cluster_transaction_follows_ask_redirect() {
-        let cluster = TestClusterContext::new();
+    #[cluster_test]
+    fn test_cluster_transaction_follows_ask_redirect(cluster: TestClusterContext) {
         let mut con = cluster.connection();
         cluster.start_key_slot_migration("foo");
 
@@ -89,18 +221,13 @@ mod cluster {
         assert_eq!(result, vec![Value::Array(vec![Value::Okay, Value::Int(1)])]);
     }
 
-    #[test]
-    fn test_cluster_numbered_database() {
-        run_test_if_version_supported!(VALKEY_9_0);
-
-        let cluster = TestClusterContext::new_with_config_and_builder(
-            RedisClusterConfiguration::default()
-                .cluster_databases(16)
-                .insecure_tls(),
-            |builder| builder.database_id(4),
-        );
-
-        let mut con = cluster.connection();
+    #[cluster_test(
+        config = "RedisClusterConfiguration::default().cluster_databases(16).insecure_tls()",
+        supported_versions = "VALKEY_9_0"
+    )]
+    fn test_cluster_numbered_database(ctx: TestClusterContext) {
+        let ctx = ctx.with_cluster_client_builder(|builder| builder.database_id(4));
+        let mut con = ctx.connection();
 
         assert_all_nodes_on_db(&mut con, 4);
 
@@ -141,68 +268,52 @@ mod cluster {
     }
 
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-    #[test]
-    fn test_default_reject_invalid_hostnames() {
-        if ClusterType::get_intended() != ClusterType::TcpTls {
-            // Only TLS causes invalid certificates to be rejected as desired.
-            return;
-        }
+    #[cluster_test(
+        transport = "tls",
+        config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts()"
+    )]
+    fn test_invalid_hostnames(ctx: TestClusterContext) {
+        // The certificates don't cover the IP address the nodes are reached by, so they are
+        // rejected by default.
+        assert!(ctx.client.get_connection().is_err());
 
-        let cluster = TestClusterContext::new_with_config(
-            RedisClusterConfiguration::default()
-                .insecure_tls()
-                .certs_without_ip_alts(),
-        );
-        assert!(cluster.client.get_connection().is_err());
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        {
+            let ctx = ctx.with_cluster_client_builder(|builder| {
+                builder.danger_accept_invalid_hostnames(true)
+            });
+            smoke_test_connection(ctx.connection());
+        }
     }
 
-    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    #[test]
-    fn test_danger_accept_invalid_hostnames() {
-        if ClusterType::get_intended() != ClusterType::TcpTls {
-            // No point testing this TLS-specific mode in non-TLS configurations.
-            return;
-        }
-
-        let cluster = TestClusterContext::new_with_config_and_builder(
-            RedisClusterConfiguration::default()
-                .insecure_tls()
-                .certs_without_ip_alts(),
-            |builder| builder.danger_accept_invalid_hostnames(true),
-        );
-
-        smoke_test_connection(cluster.connection());
-    }
-
-    #[test]
-    fn test_cluster_with_username_and_password() {
-        let cluster = TestClusterContext::new_with_cluster_client_builder(|builder| {
+    #[cluster_test]
+    fn test_cluster_with_username_and_password(ctx: TestClusterContext) {
+        let ctx = ctx.with_cluster_client_builder(|builder| {
             builder
                 .username(RedisCluster::username())
                 .password(RedisCluster::password())
         });
-        cluster.disable_default_user();
+        ctx.disable_default_user();
 
-        smoke_test_connection(cluster.connection());
+        smoke_test_connection(ctx.connection());
     }
 
-    #[test]
-    fn test_cluster_with_bad_password() {
-        let cluster = TestClusterContext::new_with_cluster_client_builder(|builder| {
+    #[cluster_test]
+    fn test_cluster_with_bad_password(ctx: TestClusterContext) {
+        let ctx = ctx.with_cluster_client_builder(|builder| {
             builder
                 .username(RedisCluster::username())
                 .password("not the right password")
         });
-        assert!(cluster.client.get_connection().is_err());
+        assert!(ctx.client.get_connection().is_err());
     }
 
-    #[test]
-    fn test_cluster_read_from_replicas() {
-        let cluster = TestClusterContext::new_with_config_and_builder(
-            RedisClusterConfiguration::single_replica_config(),
-            |builder| builder.read_routing_strategy(RandomReplicaStrategy::new()),
-        );
-        let mut con = cluster.connection();
+    #[cluster_test(config = "RedisClusterConfiguration::single_replica_config().insecure_tls()")]
+    fn test_cluster_read_from_replicas(ctx: TestClusterContext) {
+        let ctx = ctx.with_cluster_client_builder(|builder| {
+            builder.read_routing_strategy(RandomReplicaStrategy::new())
+        });
+        let mut con = ctx.connection();
 
         // Write commands would go to the primary nodes
         redis::cmd("SET")
@@ -224,190 +335,16 @@ mod cluster {
         );
     }
 
-    #[test]
-    fn test_cluster_eval() {
-        let cluster = TestClusterContext::new();
-        let mut con = cluster.connection();
-
-        let rv = redis::cmd("EVAL")
-            .arg(
-                r#"
-            redis.call("SET", KEYS[1], "1");
-            redis.call("SET", KEYS[2], "2");
-            return redis.call("MGET", KEYS[1], KEYS[2]);
-        "#,
-            )
-            .arg("2")
-            .arg("{x}a")
-            .arg("{x}b")
-            .query(&mut con);
-
-        assert_eq!(rv, Ok(("1".to_string(), "2".to_string())));
-    }
-
-    #[test]
-    fn test_cluster_resp3() {
-        if !use_protocol().supports_resp3() {
-            return;
-        }
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.connection();
-
-        let _: () = connection.hset("hash", "foo", "baz").unwrap();
-        let _: () = connection.hset("hash", "bar", "foobar").unwrap();
-        let result: Value = connection.hgetall("hash").unwrap();
-
-        assert_eq!(result, redis_value!({"foo": "baz", "bar": "foobar"}));
-    }
-
-    #[test]
-    fn test_cluster_multi_shard_commands() {
-        let cluster = TestClusterContext::new();
-
-        let mut connection = cluster.connection();
-
-        let res: String = connection
-            .mset(&[("foo", "bar"), ("bar", "foo"), ("baz", "bazz")])
-            .unwrap();
-        assert_eq!(res, "OK");
-        let res: Vec<String> = connection.mget(&["baz", "foo", "bar"]).unwrap();
-        assert_eq!(res, vec!["bazz", "bar", "foo"]);
-    }
-
-    #[test]
-    #[cfg(feature = "script")]
-    fn test_cluster_script() {
-        let cluster = TestClusterContext::new();
-        let mut con = cluster.connection();
-
-        let script = redis::Script::new(
-            r#"
-        redis.call("SET", KEYS[1], "1");
-        redis.call("SET", KEYS[2], "2");
-        return redis.call("MGET", KEYS[1], KEYS[2]);
-    "#,
-        );
-
-        let rv = script.key("{x}a").key("{x}b").invoke(&mut con);
-        assert_eq!(rv, Ok(("1".to_string(), "2".to_string())));
-    }
-
-    #[test]
-    fn test_cluster_pipeline() {
-        let cluster = TestClusterContext::new();
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-
-        let resp = cluster_pipe()
-            .cmd("SET")
-            .arg("key_1")
-            .arg(42)
-            .query::<Vec<String>>(&mut con)
-            .unwrap();
-
-        assert_eq!(resp, vec!["OK".to_string()]);
-    }
-
-    #[test]
-    fn test_cluster_pipeline_multiple_keys() {
-        use redis::FromRedisValue;
-        let cluster = TestClusterContext::new();
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-
-        let resp = cluster_pipe()
-            .cmd("HSET")
-            .arg("hash_1")
-            .arg("key_1")
-            .arg("value_1")
-            .cmd("ZADD")
-            .arg("zset")
-            .arg(1)
-            .arg("zvalue_2")
-            .query::<Vec<i64>>(&mut con)
-            .unwrap();
-
-        assert_eq!(resp, vec![1i64, 1i64]);
-
-        let resp = cluster_pipe()
-            .cmd("HGET")
-            .arg("hash_1")
-            .arg("key_1")
-            .cmd("ZCARD")
-            .arg("zset")
-            .query::<Vec<redis::Value>>(&mut con)
-            .unwrap();
-
-        let resp_1: String = FromRedisValue::from_redis_value_ref(&resp[0]).unwrap();
-        assert_eq!(resp_1, "value_1".to_string());
-
-        let resp_2: usize = FromRedisValue::from_redis_value_ref(&resp[1]).unwrap();
-        assert_eq!(resp_2, 1);
-    }
-
-    #[test]
-    fn test_cluster_pipeline_invalid_command() {
-        let cluster = TestClusterContext::new();
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-
-        let err = cluster_pipe()
-            .cmd("SET")
-            .arg("foo")
-            .arg(42)
-            .ignore()
-            .cmd(" SCRIPT kill ")
-            .exec(&mut con)
-            .unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            "This command cannot be safely routed in cluster mode - Client: Command 'SCRIPT KILL' can't be executed in a cluster pipeline."
-        );
-
-        let err = cluster_pipe().keys("*").exec(&mut con).unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            "This command cannot be safely routed in cluster mode - Client: Command 'KEYS' can't be executed in a cluster pipeline."
-        );
-    }
-
-    #[test]
-    fn test_cluster_pipeline_command_ordering() {
-        let cluster = TestClusterContext::new();
-        cluster.wait_for_cluster_up();
-        let mut con = cluster.connection();
-        let mut pipe = cluster_pipe();
-
-        let mut queries = Vec::new();
-        let mut expected = Vec::new();
-        for i in 0..100 {
-            queries.push(format!("foo{i}"));
-            expected.push(format!("bar{i}"));
-            pipe.set(&queries[i], &expected[i]).ignore();
-        }
-        pipe.exec(&mut con).unwrap();
-
-        pipe.clear();
-        for q in &queries {
-            pipe.get(q);
-        }
-
-        let got = pipe.query::<Vec<String>>(&mut con).unwrap();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn test_cluster_pipeline_does_not_read_replies_from_a_new_connection() {
+    // Without a response timeout, reading from a new connection would block forever.
+    #[cluster_test(
+        client_builder = "|builder| builder.response_timeout(std::time::Duration::from_secs(5))"
+    )]
+    fn test_cluster_pipeline_does_not_read_replies_from_a_new_connection(
+        cluster: TestClusterContext,
+    ) {
         use redis::cluster_routing::{Route, SlotAddr};
         use std::time::{Duration, Instant};
 
-        // Without a response timeout, reading from a new connection would block forever.
-        let cluster = TestClusterContext::new_with_cluster_client_builder(|builder| {
-            builder.response_timeout(Duration::from_secs(5))
-        });
         cluster.wait_for_cluster_up();
         let mut con = cluster.connection();
 
@@ -447,9 +384,10 @@ mod cluster {
         }
     }
 
-    #[test]
-    fn test_cluster_pipeline_failing_on_a_node_does_not_leave_replies_on_other_nodes() {
-        let mut cluster = TestClusterContext::new();
+    #[cluster_test]
+    fn test_cluster_pipeline_failing_on_a_node_does_not_leave_replies_on_other_nodes(
+        mut cluster: TestClusterContext,
+    ) {
         cluster.wait_for_cluster_up();
         let mut con = cluster.connection();
 
@@ -500,10 +438,9 @@ mod cluster {
         }
     }
 
-    #[test]
     #[ignore] // Flaky
-    fn test_cluster_pipeline_ordering_with_improper_command() {
-        let cluster = TestClusterContext::new();
+    #[cluster_test]
+    fn test_cluster_pipeline_ordering_with_improper_command(cluster: TestClusterContext) {
         cluster.wait_for_cluster_up();
         let mut con = cluster.connection();
         let mut pipe = cluster_pipe();
@@ -1424,50 +1361,38 @@ mod cluster {
         assert_matches!(res, Ok(_));
     }
 
-    #[test]
-    fn test_cluster_handle_complete_server_disconnect_without_panicking() {
-        let cluster =
-            TestClusterContext::new_with_cluster_client_builder(|builder| builder.retries(2));
-
-        let mut connection = cluster.connection();
-        drop(cluster);
-        for _ in 0..5 {
-            let cmd = cmd("PING");
-            let result = connection
-                .route_command(&cmd, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
-            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-            assert_matches!(result, Err(_));
-            // This will route to all nodes - different path through the code.
-            let result = connection.req_packed_command(&cmd.get_packed_command());
-            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-            assert_matches!(result, Err(_));
-        }
-    }
-
-    #[test]
-    fn test_cluster_reconnect_after_complete_server_disconnect() {
-        let cluster = TestClusterContext::new_insecure_with_cluster_client_builder(|builder| {
-            builder.retries(3)
-        });
-
+    #[cluster_test(
+        config = "RedisClusterConfiguration::default()",
+        client_builder = "|builder| builder.retries(3)"
+    )]
+    fn test_cluster_reconnect_after_complete_server_disconnect(cluster: TestClusterContext) {
         let ports: Vec<_> = cluster.get_ports();
+
+        let cluster_type = cluster.cluster_type();
 
         let mut connection = cluster.connection();
         drop(cluster);
 
         let cmd = cmd("PING");
 
-        let result =
-            connection.route_command(&cmd, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
-        // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-        assert_matches!(result, Err(_));
+        // Requests keep failing, without panicking, while the cluster is down.
+        for _ in 0..5 {
+            let result = connection
+                .route_command(&cmd, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
+            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
+            assert_matches!(result, Err(_));
 
-        // This will route to all nodes - different path through the code.
-        let result = connection.req_packed_command(&cmd.get_packed_command());
-        // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
-        assert_matches!(result, Err(_));
+            // This will route to all nodes - different path through the code.
+            let result = connection.req_packed_command(&cmd.get_packed_command());
+            // TODO - this should be a NoConnectionError, but ATM we get the errors from the failing
+            assert_matches!(result, Err(_));
+        }
 
-        let _cluster = RedisCluster::new(RedisClusterConfiguration::default().ports(ports));
+        let _cluster = RedisCluster::new(
+            RedisClusterConfiguration::default()
+                .ports(ports)
+                .cluster_type(cluster_type),
+        );
 
         let result = connection
             .route_command(&cmd, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
@@ -1475,19 +1400,26 @@ mod cluster {
         assert_eq!(result, redis_value!(simple:"PONG"));
     }
 
-    #[test]
-    fn test_cluster_reconnect_after_complete_server_disconnect_route_to_many() {
-        let cluster = TestClusterContext::new_insecure_with_cluster_client_builder(|builder| {
-            builder.retries(3)
-        });
-
+    #[cluster_test(
+        config = "RedisClusterConfiguration::default()",
+        client_builder = "|builder| builder.retries(3)"
+    )]
+    fn test_cluster_reconnect_after_complete_server_disconnect_route_to_many(
+        cluster: TestClusterContext,
+    ) {
         let ports: Vec<_> = cluster.get_ports();
+
+        let cluster_type = cluster.cluster_type();
 
         let mut connection = cluster.connection();
         drop(cluster);
 
         // recreate cluster
-        let _cluster = RedisCluster::new(RedisClusterConfiguration::default().ports(ports));
+        let _cluster = RedisCluster::new(
+            RedisClusterConfiguration::default()
+                .ports(ports)
+                .cluster_type(cluster_type),
+        );
 
         let cmd = cmd("PING");
         // explicitly route to all primaries and request all succeeded
@@ -1501,22 +1433,6 @@ mod cluster {
             )
             .unwrap();
         assert_eq!(result, redis_value!(simple:"PONG"));
-    }
-
-    #[test]
-    fn fail_on_empty_command() {
-        let ctx = TestClusterContext::new();
-        let mut connection = ctx.connection();
-
-        let error: RedisError = cluster_pipe().query::<String>(&mut connection).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
-
-        let error: RedisError = redis::Cmd::new()
-            .query::<String>(&mut connection)
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Client);
-        assert_eq!(error.to_string(), "empty command - Client");
     }
 
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
@@ -1582,10 +1498,8 @@ mod cluster {
         }
     }
 
-    #[test]
-    fn test_cluster_node_address_map_remaps_connections() {
-        let cluster = TestClusterContext::new();
-
+    #[cluster_test]
+    fn test_cluster_node_address_map_remaps_connections(cluster: TestClusterContext) {
         let mut address_map = std::collections::HashMap::new();
         for server in cluster.cluster.iter_servers() {
             if let Some((host, port)) = server.host_and_port() {
@@ -1602,7 +1516,7 @@ mod cluster {
             .collect();
 
         let client = redis::cluster::ClusterClient::builder(initial_nodes)
-            .use_protocol(use_protocol())
+            .use_protocol(cluster.protocol)
             .node_address_map(address_map)
             .build()
             .unwrap();
@@ -1628,63 +1542,62 @@ mod cluster {
     }
 
     #[cfg(feature = "tls-rustls")]
-    #[test]
-    fn test_cluster_node_address_map_fixes_tls_hostname_mismatch() {
-        use redis_test::cluster::ClusterType;
-
-        if ClusterType::get_intended() != ClusterType::TcpTls {
-            return;
-        }
-
+    #[cluster_test(
+        transport = "tls",
+        config = "RedisClusterConfiguration::default().insecure_tls().certs_without_ip_alts().dns_hostname(\"localhost\")"
+    )]
+    fn test_cluster_node_address_map_fixes_tls_hostname_mismatch(cluster: TestClusterContext) {
         // Certs issued for "localhost" only (no IP SAN), so connecting via
         // 127.0.0.1 will fail TLS verification without node_address_map.
-        let cluster = TestClusterContext::new_with_config(
-            RedisClusterConfiguration::default()
-                .insecure_tls()
-                .certs_without_ip_alts()
-                .dns_hostname("localhost"),
-        );
-
-        let err = match cluster.client.get_connection() {
-            Ok(_) => panic!("connecting via IP address should fail TLS hostname verification"),
-            Err(err) => err,
-        };
-        assert!(
-            err.is_io_error(),
-            "expected a TLS/IO error from hostname verification failure, got: {err:?}"
-        );
-        let err_string = err.to_string();
-        assert!(
-            err_string.contains("certificate") || err_string.contains("NotValidForName"),
-            "expected a certificate hostname verification error, got: {err_string}"
-        );
-
-        let mut address_map = std::collections::HashMap::new();
-        for server in cluster.cluster.iter_servers() {
-            if let Some((host, port)) = server.host_and_port() {
-                address_map.insert(
-                    redis::cluster::NodeAddress::new(host, port),
-                    redis::cluster::NodeAddress::new("localhost", port),
-                );
-            }
-        }
-
-        let initial_nodes: Vec<redis::ConnectionInfo> = cluster
+        if let redis::ConnectionAddr::TcpTls { .. } = cluster
             .cluster
             .iter_servers()
-            .map(|s| s.connection_info())
-            .collect();
+            .next()
+            .unwrap()
+            .connection_info()
+            .addr()
+        {
+            let err = match cluster.client.get_connection() {
+                Ok(_) => panic!("connecting via IP address should fail TLS hostname verification"),
+                Err(err) => err,
+            };
+            assert!(
+                err.is_io_error(),
+                "expected a TLS/IO error from hostname verification failure, got: {err:?}"
+            );
+            let err_string = err.to_string();
+            assert!(
+                err_string.contains("certificate") || err_string.contains("NotValidForName"),
+                "expected a certificate hostname verification error, got: {err_string}"
+            );
 
-        let mut builder = redis::cluster::ClusterClient::builder(initial_nodes)
-            .use_protocol(use_protocol())
-            .node_address_map(address_map);
+            let mut address_map = std::collections::HashMap::new();
+            for server in cluster.cluster.iter_servers() {
+                if let Some((host, port)) = server.host_and_port() {
+                    address_map.insert(
+                        redis::cluster::NodeAddress::new(host, port),
+                        redis::cluster::NodeAddress::new("localhost", port),
+                    );
+                }
+            }
 
-        if let Some(tls_file_paths) = &cluster.cluster.tls_paths {
-            builder = builder.certs(load_certs_from_file(tls_file_paths));
+            let initial_nodes: Vec<redis::ConnectionInfo> = cluster
+                .cluster
+                .iter_servers()
+                .map(|s| s.connection_info())
+                .collect();
+
+            let mut builder = redis::cluster::ClusterClient::builder(initial_nodes)
+                .use_protocol(cluster.protocol)
+                .node_address_map(address_map);
+
+            if let Some(tls_file_paths) = &cluster.cluster.tls_paths {
+                builder = builder.certs(load_certs_from_file(tls_file_paths));
+            }
+
+            let client = builder.build().unwrap();
+            smoke_test_connection(client.get_connection().unwrap());
         }
-
-        let client = builder.build().unwrap();
-        smoke_test_connection(client.get_connection().unwrap());
     }
 }
 
@@ -1692,12 +1605,12 @@ mod cluster {
 pub mod pool_tests {
     use crate::support::*;
     use r2d2::ManageConnection;
+    use test_macros::cluster_test;
 
-    #[test]
-    fn is_valid_accepts_a_healthy_cluster_connection() {
-        let cluster = TestClusterContext::new();
-        let mut con = cluster.connection();
+    #[cluster_test]
+    fn is_valid_accepts_a_healthy_cluster_connection(ctx: TestClusterContext) {
+        let mut con = ctx.connection();
 
-        ManageConnection::is_valid(&cluster.client, &mut con).unwrap();
+        ManageConnection::is_valid(&ctx.client, &mut con).unwrap();
     }
 }
