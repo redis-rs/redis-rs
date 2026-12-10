@@ -238,7 +238,10 @@ impl SentinelNodeConnectionInfo {
                 host: ip,
                 port,
                 insecure: true,
+                #[cfg(not(feature = "tls-rustls"))]
                 tls_params: None,
+                #[cfg(feature = "tls-rustls")]
+                tls_params: certs.as_ref().map(retrieve_tls_certificates).transpose()?,
             },
         };
 
@@ -1853,6 +1856,58 @@ mod tls_tests {
             .create_connection_info("127.0.0.1".into(), 6379, &client.sentinel.certs)
             .unwrap();
         assert_eq!(redis.addr.tls_mode(), Some(TlsMode::Secure));
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    fn client_only_certificates() -> TlsCertificates {
+        // Throwaway key; the certificate is the test CA, as only parsing is exercised.
+        let cert = root_certificates().root_cert.unwrap();
+        let key = b"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbtVYWH5jhQ0nf5tK
+e8+VLvStjfAFjDGMhHEuKC/5f/6hRANCAAQ5B55DH0vRCPtGF9OpsEIq8km715WA
+0lsmfj7S/l7qg0hqXF9Z4rGz2K5uFrdQ2LHAa/FnXNSCFZizYCotxhHf
+-----END PRIVATE KEY-----
+";
+        TlsCertificates::new().client_tls_config(crate::ClientTlsConfig::new(cert, key.to_vec()))
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn insecure_redis_nodes_carry_client_certificates() {
+        let client = builder(sentinel_addr(SECURE_SENTINEL))
+            .set_client_to_redis_tls_mode(TlsMode::Insecure)
+            .set_client_to_redis_certificates(client_only_certificates())
+            .build()
+            .unwrap();
+        let redis = client
+            .node_connection_info
+            .create_connection_info("127.0.0.1".into(), 6379, &client.sentinel.certs)
+            .unwrap();
+
+        let ConnectionAddr::TcpTls {
+            insecure,
+            tls_params,
+            ..
+        } = redis.addr
+        else {
+            panic!("expected a TLS address");
+        };
+        assert!(insecure);
+        assert!(tls_params.unwrap().client_tls_params.is_some());
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn insecure_redis_nodes_without_certificates_have_no_tls_params() {
+        let info = SentinelNodeConnectionInfo::default().set_tls_mode(TlsMode::Insecure);
+        let redis = info
+            .create_connection_info("127.0.0.1".into(), 6379, &None)
+            .unwrap();
+
+        let ConnectionAddr::TcpTls { tls_params, .. } = redis.addr else {
+            panic!("expected a TLS address");
+        };
+        assert!(tls_params.is_none());
     }
 
     #[test]

@@ -54,7 +54,9 @@ Insecure TLS (`rediss://...#insecure` or `TlsMode::Insecure`) skips server certi
 
 The case existing code is most likely to hit is the cluster one: `ClusterClientBuilder::certs` used to switch the TLS mode to secure when none was set, which upgraded `#insecure` seed nodes to verified TLS. With a `root_cert`, the builder now returns an error if `.tls(TlsMode::Insecure)` is set, or if no mode is set and any seed node uses `#insecure`. The check no longer depends on whether `.tls()` or `.certs()` is called first.
 
-Client certificates without a `root_cert` are unaffected. On the cluster builder they still enforce secure TLS when no mode is set, as documented on `ClusterClientBuilder::certs`, so `#insecure` seed nodes are upgraded to verified TLS in that case.
+When client certificates are set without a `root_cert` and no TLS mode is set, the cluster builder returns an `InvalidClientConfig` error if any seed node uses `#insecure`. Set `.tls(TlsMode::Secure)` to verify certificates, or `.tls(TlsMode::Insecure)` to skip verification. If all seed nodes use `rediss://` without `#insecure`, the builder still defaults to secure TLS.
+
+With certificates set and no TLS mode, all seed nodes must use TLS; a plain `redis://` seed now returns an `InvalidClientConfig` error instead of being silently upgraded to TLS. Setting `.tls(TlsMode::Secure)` restores the old behavior for plain seeds. In the Sentinel builder, client certificates set for the Redis nodes are now also presented when the mode is insecure.
 
 **Migration:** to keep the old cluster behavior, set the secure mode explicitly:
 
