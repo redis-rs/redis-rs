@@ -23,6 +23,7 @@ pub(crate) struct CommandRecord {
     pub(crate) no_response: bool,
     #[cfg(feature = "cache-aio")]
     pub(crate) cache: Option<CommandCacheConfig>,
+    pub(crate) parsing_options: Option<crate::types::ParsingOptions>,
 }
 
 /// Represents a redis command pipeline.
@@ -383,6 +384,7 @@ macro_rules! implement_pipeline_commands {
                     no_response: false,
                     #[cfg(feature = "cache-aio")]
                     cache: None,
+                    parsing_options: None,
                 });
             }
 
@@ -399,6 +401,7 @@ macro_rules! implement_pipeline_commands {
                 if let Some(record) = self.commands.last_mut() {
                     record.cursor = cmd.cursor_value();
                     record.no_response = cmd.is_no_response();
+                    record.parsing_options = cmd.parsing_options().cloned();
                     #[cfg(feature = "cache-aio")]
                     {
                         record.cache = cmd.get_cache_config().clone();
@@ -466,6 +469,7 @@ macro_rules! implement_pipeline_commands {
                     record.ignored,
                     #[cfg(feature = "cache-aio")]
                     &record.cache,
+                    record.parsing_options.as_ref(),
                 )
             }
 
@@ -512,11 +516,30 @@ macro_rules! implement_pipeline_commands {
                 resp
             }
 
+            fn convert_results<T: FromRedisValue>(&self, results: Value) -> RedisResult<T> {
+                if self
+                    .commands
+                    .iter()
+                    .all(|record| record.parsing_options.is_none())
+                {
+                    return Ok(from_redis_value(results)?);
+                }
+                let options = self
+                    .commands
+                    .iter()
+                    .filter(|record| !record.ignored)
+                    .map(|record| record.parsing_options.clone())
+                    .collect();
+                Ok($crate::types::from_redis_value_with_options(
+                    results,
+                    &$crate::types::ParsingOptions::Pipeline(options),
+                )?)
+            }
+
             fn compose_response<T: FromRedisValue>(&self, response: Vec<Value>) -> RedisResult<T> {
                 if self.ignore_errors {
-                    return Ok(from_redis_value(Value::Array(
-                        self.filter_ignored_results(response),
-                    ))?);
+                    return self
+                        .convert_results(Value::Array(self.filter_ignored_results(response)));
                 }
 
                 let server_errors: Vec<_> = response
@@ -529,9 +552,9 @@ macro_rules! implement_pipeline_commands {
                     .collect();
 
                 if server_errors.is_empty() {
-                    Ok(from_redis_value(
+                    self.convert_results(
                         Value::Array(self.filter_ignored_results(response)).extract_error()?,
-                    )?)
+                    )
                 } else {
                     Err(crate::RedisError::pipeline(server_errors))
                 }
@@ -622,6 +645,7 @@ impl Pipeline {
             record.cursor = cmd.cursor();
             record.no_response = cmd.is_no_response();
             record.cache = cmd.get_cache_config().clone();
+            record.parsing_options = cmd.parsing_options().cloned();
         }
         self
     }
@@ -700,5 +724,51 @@ mod tests {
                 .clone()
                 .is_err_and(|e| e.to_string().contains("CrossSlot"))
         );
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_pipeline_passes_parsing_options_to_each_reply() {
+        use crate::search::{SearchOptions, SearchReply};
+
+        let options = SearchOptions {
+            with_payloads: true,
+            ..Default::default()
+        };
+        let mut pipeline = pipe();
+        pipeline
+            .cmd("SET")
+            .arg("counter")
+            .arg(1)
+            .ignore()
+            .ft_search("idx", "shoes", &options)
+            .incr("counter", 1);
+        let inputs = vec![
+            Value::Okay,
+            Value::Array(vec![Value::Int(0)]),
+            Value::Int(2),
+        ];
+
+        let (reply, count): (SearchReply, i64) = pipeline.complete_request(inputs).unwrap();
+        assert!(reply.foo);
+        assert_eq!(count, 2);
+
+        let inputs = vec![Value::Array(vec![]), Value::Array(vec![])];
+        let replies: Vec<SearchReply> = pipe()
+            .ft_search("idx", "shoes", &options)
+            .ft_search("idx", "boots", &options)
+            .complete_request(inputs)
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().all(|reply| reply.foo));
+
+        let inputs = vec![Value::Array(vec![]), Value::Array(vec![])];
+        let replies: Option<[RedisResult<Box<SearchReply>>; 2]> = pipe()
+            .ft_search("idx", "shoes", &options)
+            .ft_search("idx", "boots", &options)
+            .complete_request(inputs)
+            .unwrap();
+        let replies = replies.unwrap();
+        assert!(replies.iter().all(|reply| reply.as_ref().unwrap().foo));
     }
 }

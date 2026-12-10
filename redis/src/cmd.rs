@@ -11,7 +11,10 @@ use std::time::Duration;
 use std::{fmt, io::Write};
 
 use crate::pipeline::Pipeline;
-use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, from_redis_value};
+use crate::types::{
+    FromRedisValue, ParsingOptions, RedisResult, RedisWrite, ToRedisArgs, from_redis_value,
+    from_redis_value_with_optional_options,
+};
 use crate::{ParsingError, connection::ConnectionLike};
 
 /// An argument to a redis command
@@ -46,6 +49,7 @@ pub struct CmdRef<'a> {
     ignored: bool,
     #[cfg(feature = "cache-aio")]
     cache: &'a Option<CommandCacheConfig>,
+    parsing_options: Option<&'a ParsingOptions>,
 }
 
 impl<'a> CmdRef<'a> {
@@ -58,6 +62,7 @@ impl<'a> CmdRef<'a> {
         no_response: bool,
         ignored: bool,
         #[cfg(feature = "cache-aio")] cache: &'a Option<CommandCacheConfig>,
+        parsing_options: Option<&'a ParsingOptions>,
     ) -> Self {
         CmdRef {
             data,
@@ -68,6 +73,7 @@ impl<'a> CmdRef<'a> {
             ignored,
             #[cfg(feature = "cache-aio")]
             cache,
+            parsing_options,
         }
     }
 
@@ -83,6 +89,7 @@ impl<'a> CmdRef<'a> {
             ignored: false,
             #[cfg(feature = "cache-aio")]
             cache: &cmd.cache,
+            parsing_options: cmd.parsing_options.as_ref(),
         }
     }
 
@@ -135,6 +142,11 @@ impl<'a> CmdRef<'a> {
         self.cache
     }
 
+    #[cfg(feature = "cache-aio")]
+    pub(crate) fn parsing_options(&self) -> Option<&'a ParsingOptions> {
+        self.parsing_options
+    }
+
     /// Returns the end offset of each argument, along with where `data` starts in the buffer
     /// those offsets index into.
     #[cfg(feature = "cache-aio")]
@@ -179,6 +191,7 @@ impl<'a> CmdRef<'a> {
         {
             cmd.cache = self.cache.clone();
         }
+        cmd.parsing_options = self.parsing_options.cloned();
         cmd
     }
 }
@@ -245,6 +258,7 @@ pub struct Cmd {
     pub(crate) skip_concurrency_limit: bool,
     #[cfg(feature = "cache-aio")]
     cache: Option<CommandCacheConfig>,
+    parsing_options: Option<ParsingOptions>,
 }
 
 impl std::fmt::Debug for Cmd {
@@ -651,6 +665,7 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            parsing_options: None,
         }
     }
 
@@ -664,6 +679,7 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            parsing_options: None,
         }
     }
 
@@ -698,6 +714,7 @@ impl Cmd {
         self.cursor = None;
         self.no_response = false;
         self.skip_concurrency_limit = false;
+        self.parsing_options = None;
         #[cfg(feature = "cache-aio")]
         {
             self.cache = None;
@@ -791,15 +808,23 @@ impl Cmd {
         self.cursor
     }
 
+    pub(crate) fn parsing_options(&self) -> Option<&ParsingOptions> {
+        self.parsing_options.as_ref()
+    }
+
     /// Sends the command as query to the connection and converts the
     /// result to the target redis value.  This is the general way how
     /// you can retrieve data.
     #[inline]
     pub fn query<T: FromRedisValue>(&self, con: &mut dyn ConnectionLike) -> RedisResult<T> {
-        match con.req_command(self) {
-            Ok(val) => Ok(from_redis_value(val.extract_error()?)?),
-            Err(e) => Err(e),
-        }
+        self.convert_reply(con.req_command(self)?)
+    }
+
+    fn convert_reply<T: FromRedisValue>(&self, val: crate::Value) -> RedisResult<T> {
+        Ok(from_redis_value_with_optional_options(
+            val.extract_error()?,
+            self.parsing_options.as_ref(),
+        )?)
     }
 
     /// Async version of `query`.
@@ -809,8 +834,7 @@ impl Cmd {
         &self,
         con: &mut impl crate::aio::ConnectionLike,
     ) -> RedisResult<T> {
-        let val = con.req_packed_command(self).await?;
-        Ok(from_redis_value(val.extract_error()?)?)
+        self.convert_reply(con.req_packed_command(self).await?)
     }
 
     /// Sets the cursor and converts the passed value to a batch used by the
@@ -961,6 +985,13 @@ impl Cmd {
     #[inline]
     pub fn set_no_response(&mut self, nr: bool) -> &mut Self {
         self.no_response = nr;
+        self
+    }
+
+    /// Sets the options that the reply parser gets.
+    #[inline]
+    pub(crate) fn set_parsing_options(&mut self, options: ParsingOptions) -> &mut Self {
+        self.parsing_options = Some(options);
         self
     }
 
