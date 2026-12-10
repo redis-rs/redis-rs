@@ -2,6 +2,7 @@ use super::cmd::{CacheableCommand, CacheablePipeline, MultipleCachedCommandPart}
 use super::sharded_lru::*;
 use super::{CacheConfig, CacheMode, CacheStatistics};
 use crate::cmd::{Arg, CmdRef};
+use crate::commands::KeyPositions;
 use crate::{FromRedisValue, Pipeline, PushKind, Value};
 use std::cmp::min;
 use std::ops::Add;
@@ -256,9 +257,10 @@ impl CacheManager {
     fn handle_single_key_command<'a>(
         &self,
         cmd: CmdRef<'a>,
+        key_positions: KeyPositions,
         client_side_expire: Instant,
     ) -> PrepCacheItem<'a> {
-        let redis_key = match cmd.arg_idx(1) {
+        let redis_key = match first_cacheable_key(cmd, key_positions) {
             Some(key) => key,
             None => return PrepCacheItem::NotCacheable,
         };
@@ -311,8 +313,8 @@ impl CacheManager {
             );
         }
 
-        if crate::commands::is_cachable_cmd(command_name) {
-            return self.handle_single_key_command(cmd, client_side_expire);
+        if let Some(key_positions) = crate::commands::cacheable_key_positions(command_name) {
+            return self.handle_single_key_command(cmd, key_positions, client_side_expire);
         }
 
         PrepCacheItem::NotCacheable
@@ -359,6 +361,33 @@ impl CacheManager {
             transaction_mode,
         };
         (cp, packed_pipeline, pipeline_response_counts)
+    }
+}
+
+/// Returns the first key a cacheable command reads, or `None` when it doesn't name the keys
+/// `key_positions` requires; the server rejects such a command anyway.
+///
+/// The key only decides which cache item holds the reply. The reply itself is still found by the
+/// whole command, so `SDIFF a b` and `SDIFF b a` don't share it.
+///
+/// This assumes that the command's name is a single argument, which isn't true of every command
+/// (e.g. `CLIENT INFO`), but is of every cacheable one.
+fn first_cacheable_key(cmd: CmdRef<'_>, key_positions: KeyPositions) -> Option<&[u8]> {
+    match key_positions {
+        KeyPositions::First | KeyPositions::FirstTwo | KeyPositions::All => cmd.arg_idx(1),
+        // The keys follow their count, so the count itself must not be taken for a key.
+        KeyPositions::AfterKeyCount => {
+            let key_count = std::str::from_utf8(cmd.arg_idx(1)?)
+                .ok()?
+                .parse::<usize>()
+                .ok()?;
+            if key_count == 0 {
+                return None;
+            }
+            cmd.arg_idx(2)
+        }
+        // Handled by `handle_multi_key_command`, which caches each key's value on its own.
+        KeyPositions::PerKey => None,
     }
 }
 
@@ -521,6 +550,106 @@ mod tests {
         assert!(matches!(
             cache_manager.get_cached_cmd(CmdRef::from_cmd(&mget)),
             PrepCacheItem::Cached(Value::Array(values)) if values == vec![Value::Int(2)]
+        ));
+    }
+
+    /// Runs `cmd` through the cache the way a connection does: packs it, feeds the resolver the
+    /// server's replies (`-1` for each `PTTL`, then `reply`) and returns the resolved reply.
+    fn cache_reply(cache_manager: &CacheManager, cmd: &Cmd, reply: Value) -> Value {
+        let PrepCacheItem::NotCached(cacheable) =
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(cmd))
+        else {
+            panic!("the command must be cacheable and not cached yet");
+        };
+        let mut pipeline = Pipeline::new();
+        cacheable.pack_command(cache_manager, &mut pipeline);
+        let replies =
+            std::iter::repeat_n(Value::Int(-1), pipeline.len() - 1).chain(std::iter::once(reply));
+        cacheable.resolve(cache_manager, replies).unwrap()
+    }
+
+    fn invalidate(cache_manager: &CacheManager, key: &str) {
+        cache_manager.handle_push_value(
+            &PushKind::Invalidate,
+            &[Value::Array(vec![Value::BulkString(
+                key.as_bytes().to_vec(),
+            )])],
+        );
+    }
+
+    /// The keys of these commands follow their count, so the reply used to be cached under the
+    /// count, with the TTL of a key named "2", and no write to a real key ever evicted it.
+    #[rstest]
+    #[case::sintercard(crate::cmd("SINTERCARD").arg(2).arg("a").arg("b").clone())]
+    #[case::zdiff(crate::cmd("ZDIFF").arg(2).arg("a").arg("b").clone())]
+    #[case::zinter(crate::cmd("ZINTER").arg(2).arg("a").arg("b").arg("WITHSCORES").clone())]
+    #[case::zintercard(crate::cmd("ZINTERCARD").arg(2).arg("a").arg("b").clone())]
+    #[case::zunion(crate::cmd("ZUNION").arg(2).arg("a").arg("b").clone())]
+    fn test_reply_is_cached_under_the_first_key_not_the_key_count(#[case] cmd: Cmd) {
+        let cache_manager = CacheManager::new(CacheConfig::new());
+        assert_eq!(
+            cache_reply(&cache_manager, &cmd, Value::Int(1)),
+            Value::Int(1)
+        );
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&cmd)),
+            PrepCacheItem::Cached(Value::Int(1))
+        ));
+
+        invalidate(&cache_manager, "2");
+        assert!(
+            matches!(
+                cache_manager.get_cached_cmd(CmdRef::from_cmd(&cmd)),
+                PrepCacheItem::Cached(Value::Int(1))
+            ),
+            "the key count must not be taken for a key"
+        );
+
+        invalidate(&cache_manager, "a");
+        assert!(
+            matches!(
+                cache_manager.get_cached_cmd(CmdRef::from_cmd(&cmd)),
+                PrepCacheItem::NotCached(_)
+            ),
+            "the reply must be evicted when its first key changes"
+        );
+    }
+
+    #[test]
+    fn test_ttl_is_probed_for_the_first_key_not_the_key_count() {
+        let cache_manager = CacheManager::new(CacheConfig::new());
+        let cmd = crate::cmd("ZINTER").arg(2).arg("a").arg("b").clone();
+        let PrepCacheItem::NotCached(cacheable) =
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&cmd))
+        else {
+            panic!("the command must be cacheable and not cached yet");
+        };
+        let mut pipeline = Pipeline::new();
+        cacheable.pack_command(&cache_manager, &mut pipeline);
+
+        let packed: Vec<_> = pipeline
+            .cmd_iter()
+            .map(|cmd| cmd.get_packed_command())
+            .collect();
+        assert_eq!(
+            packed,
+            vec![
+                Cmd::pttl("a").get_packed_command(),
+                cmd.get_packed_command(),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::zero_keys(crate::cmd("ZINTER").arg(0).clone())]
+    #[case::no_key_count(crate::cmd("ZINTER"))]
+    #[case::key_count_is_not_a_number(crate::cmd("ZINTER").arg("a").arg("b").clone())]
+    #[case::fewer_keys_than_the_count(crate::cmd("ZINTER").arg(2).clone())]
+    fn test_command_without_a_usable_key_count_is_not_cacheable(#[case] cmd: Cmd) {
+        let cache_manager = CacheManager::new(CacheConfig::new());
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&cmd)),
+            PrepCacheItem::NotCacheable
         ));
     }
 
