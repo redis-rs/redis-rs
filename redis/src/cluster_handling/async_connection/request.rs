@@ -177,7 +177,7 @@ pub(crate) fn choose_response<C>(
         );
     }
 
-    let (target, result) = result;
+    let (target, epoch, result) = result;
     let err = match result {
         Ok(item) => {
             if let Some(error) = match &item {
@@ -255,7 +255,7 @@ pub(crate) fn choose_response<C>(
                     sleep_duration,
                 }
             });
-            (retry, PollFlushAction::RebuildSlots)
+            (retry, PollFlushAction::RebuildSlots { from_epoch: epoch })
         }
 
         (OperationTarget::Node { address }, RetryMethod::AskRedirect) => {
@@ -279,7 +279,7 @@ pub(crate) fn choose_response<C>(
                     }));
                 Retry::Immediately { request }
             });
-            (retry, PollFlushAction::RebuildSlots)
+            (retry, PollFlushAction::RebuildSlots { from_epoch: epoch })
         }
 
         (_, RetryMethod::RefreshSlotsAndRetry) => {
@@ -289,7 +289,7 @@ pub(crate) fn choose_response<C>(
                 request.cmd.reset_routing();
                 Retry::MoveToPending { request }
             });
-            (retry, PollFlushAction::RebuildSlots)
+            (retry, PollFlushAction::RebuildSlots { from_epoch: epoch })
         }
 
         (_, RetryMethod::WaitAndRetry) => (
@@ -417,7 +417,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let err_string = format!("-ASK 123 {ADDRESS}\r\n");
         let err = || single_result(&err_string);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
+        let result = (OperationTarget::Node { address: ADDRESS }, 0, err());
         let retry_params = RetryParams::default();
         let (retry, next) = choose_response(result, request, &retry_params);
 
@@ -431,7 +431,7 @@ mod tests {
 
         // try the same, without remaining retries
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
+        let result = (OperationTarget::Node { address: ADDRESS }, 0, err());
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
@@ -444,7 +444,7 @@ mod tests {
         let err_string = format!("-MOVED 123 {ADDRESS}\r\n");
         let err = || single_result(&err_string);
         let (request, mut receiver) = request_and_receiver(0);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
+        let result = (OperationTarget::Node { address: ADDRESS }, 7, err());
         let retry_params = RetryParams::default();
         let (retry, next) = choose_response(result, request, &retry_params);
 
@@ -453,17 +453,17 @@ mod tests {
         } else {
             panic!("Expected retry");
         }
-        assert_eq!(next, PollFlushAction::RebuildSlots);
+        assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 7 });
         assert_matches!(receiver.try_recv(), Err(_));
 
         // try the same, without remaining retries
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
+        let result = (OperationTarget::Node { address: ADDRESS }, 0, err());
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
-        assert_eq!(next, PollFlushAction::RebuildSlots);
+        assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
     }
 
     #[test]
@@ -471,7 +471,7 @@ mod tests {
         let err_string = "-READONLY You can't write against a read only replica.\r\n";
         let err = || single_result(err_string);
         let (request, mut receiver) = request_and_receiver(0);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
+        let result = (OperationTarget::Node { address: ADDRESS }, 0, err());
         let retry_params = RetryParams::default();
         let (retry, next) = choose_response(result, request, &retry_params);
 
@@ -482,17 +482,17 @@ mod tests {
         } else {
             panic!("Expected a move-to-pending");
         }
-        assert_eq!(next, PollFlushAction::RebuildSlots);
+        assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
         assert_matches!(receiver.try_recv(), Err(_));
 
         // Once retries are exhausted, the error is surfaced (still rebuilding slots).
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
+        let result = (OperationTarget::Node { address: ADDRESS }, 0, err());
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(err_string))));
         assert!(retry.is_none());
-        assert_eq!(next, PollFlushAction::RebuildSlots);
+        assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
     }
 
     fn aborted_transaction(replies: &[String]) -> RedisError {
@@ -536,6 +536,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let result = (
             OperationTarget::Node { address: ADDRESS },
+            0,
             Err(aborted_transaction(&replies)),
         );
         let (retry, next) = choose_response(result, request, &retry_params);
@@ -545,20 +546,21 @@ mod tests {
         } else {
             panic!("Expected retry");
         }
-        assert_eq!(next, PollFlushAction::RebuildSlots);
+        assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
         assert_matches!(receiver.try_recv(), Err(_));
 
         // Once retries are exhausted, the original aborted transaction error is surfaced.
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
         let result = (
             OperationTarget::Node { address: ADDRESS },
+            0,
             Err(aborted_transaction(&replies)),
         );
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_is_aborted_transaction(receiver.try_recv(), &replies);
         assert!(retry.is_none());
-        assert_eq!(next, PollFlushAction::RebuildSlots);
+        assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
     }
 
     #[test]
@@ -572,6 +574,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let result = (
             OperationTarget::Node { address: ADDRESS },
+            0,
             Err(aborted_transaction(&replies)),
         );
         let (retry, next) = choose_response(result, request, &retry_params);
@@ -591,6 +594,7 @@ mod tests {
         let (request, mut receiver) = request_and_receiver(0);
         let result = (
             OperationTarget::Node { address: ADDRESS },
+            0,
             Err(aborted_transaction(&replies)),
         );
         let (retry, next) = choose_response(result, request, &RetryParams::default());
@@ -604,7 +608,7 @@ mod tests {
     fn never_retry_on_fanout_operation_target() {
         let (request, mut receiver) = request_and_receiver(0);
         let err_string = format!("-MOVED 123 {ADDRESS}\r\n");
-        let result = (OperationTarget::FanOut, single_result(&err_string));
+        let result = (OperationTarget::FanOut, 0, single_result(&err_string));
         let retry_params = RetryParams::default();
         let (retry, next) = choose_response(result, request, &retry_params);
 
@@ -619,7 +623,7 @@ mod tests {
         let err = || single_result(&err_string);
 
         let (request, mut receiver) = request_and_receiver(0);
-        let result = (OperationTarget::NotFound, err());
+        let result = (OperationTarget::NotFound, 0, err());
         let retry_params = RetryParams::default();
         let (retry, next) = choose_response(result, request, &retry_params);
 
@@ -629,11 +633,11 @@ mod tests {
         } else {
             panic!("Expected retry");
         }
-        assert_eq!(next, PollFlushAction::RebuildSlots);
+        assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
 
         // try the same, without remaining retries
         let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
-        let result = (OperationTarget::Node { address: ADDRESS }, err());
+        let result = (OperationTarget::Node { address: ADDRESS }, 0, err());
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
@@ -646,7 +650,7 @@ mod tests {
         let err = || RedisError::from((crate::ErrorKind::ClusterConnectionNotFound, ""));
 
         let (request, mut receiver) = request_and_receiver(0);
-        let result = (OperationTarget::NotFound, Err(err()));
+        let result = (OperationTarget::NotFound, 0, Err(err()));
         let retry_params = RetryParams::default();
         let (retry, next) = choose_response(result, request, &retry_params);
 
@@ -660,7 +664,7 @@ mod tests {
 
         // try the same, with a different target
         let (request, mut receiver) = request_and_receiver(0);
-        let result = (OperationTarget::Node { address: ADDRESS }, Err(err()));
+        let result = (OperationTarget::Node { address: ADDRESS }, 0, Err(err()));
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
@@ -673,7 +677,7 @@ mod tests {
 
         // and another target
         let (request, mut receiver) = request_and_receiver(0);
-        let result = (OperationTarget::FanOut, Err(err()));
+        let result = (OperationTarget::FanOut, 0, Err(err()));
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));

@@ -133,17 +133,17 @@ use rand::RngExt;
 use std::sync::Mutex;
 use std::{collections::HashMap, num::NonZeroUsize};
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 use crate::TlsCertificates;
 #[cfg(feature = "aio")]
 use crate::aio::MultiplexedConnection;
 #[cfg(feature = "aio")]
 use crate::client::AsyncConnectionConfig;
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 use crate::tls::retrieve_tls_certificates;
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 use crate::tls::validate_addr_tls_params;
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 use crate::tls::validate_certificates;
 use crate::{
     Client, Cmd, Connection, ConnectionAddr, ErrorKind, FromRedisValue, IntoConnectionInfo,
@@ -173,7 +173,7 @@ pub struct Sentinel {
     #[cfg(feature = "aio")]
     async_connections_cache: Vec<Option<AsyncConnection>>,
     replica_start_index: usize,
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     certs: Option<TlsCertificates>,
 }
 
@@ -221,7 +221,9 @@ impl SentinelNodeConnectionInfo {
         &self,
         ip: String,
         port: u16,
-        #[cfg(feature = "tls-rustls")] certs: &Option<TlsCertificates>,
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))] certs: &Option<
+            TlsCertificates,
+        >,
     ) -> RedisResult<ConnectionInfo> {
         let addr = match self.tls_mode {
             None => crate::ConnectionAddr::Tcp(ip, port),
@@ -229,18 +231,18 @@ impl SentinelNodeConnectionInfo {
                 host: ip,
                 port,
                 insecure: false,
-                #[cfg(not(feature = "tls-rustls"))]
+                #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
                 tls_params: None,
-                #[cfg(feature = "tls-rustls")]
+                #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 tls_params: certs.as_ref().map(retrieve_tls_certificates).transpose()?,
             },
             Some(TlsMode::Insecure) => crate::ConnectionAddr::TcpTls {
                 host: ip,
                 port,
                 insecure: true,
-                #[cfg(not(feature = "tls-rustls"))]
+                #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
                 tls_params: None,
-                #[cfg(feature = "tls-rustls")]
+                #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 tls_params: certs.as_ref().map(retrieve_tls_certificates).transpose()?,
             },
         };
@@ -435,12 +437,12 @@ fn find_valid_master(
     masters: Vec<HashMap<String, String>>,
     service_name: &str,
     node_connection_info: &SentinelNodeConnectionInfo,
-    #[cfg(feature = "tls-rustls")] certs: &Option<TlsCertificates>,
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))] certs: &Option<TlsCertificates>,
 ) -> RedisResult<ConnectionInfo> {
     for (ip, port) in valid_addrs(masters, |m| is_master_valid(m, service_name)) {
-        #[cfg(not(feature = "tls-rustls"))]
+        #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
         let connection_info = node_connection_info.create_connection_info(ip, port)?;
-        #[cfg(feature = "tls-rustls")]
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         let connection_info = node_connection_info.create_connection_info(ip, port, certs)?;
         if determine_master_from_role_or_info_replication(&connection_info)? {
             return Ok(connection_info);
@@ -524,12 +526,12 @@ async fn async_find_valid_master(
     masters: Vec<HashMap<String, String>>,
     service_name: &str,
     node_connection_info: &SentinelNodeConnectionInfo,
-    #[cfg(feature = "tls-rustls")] certs: &Option<TlsCertificates>,
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))] certs: &Option<TlsCertificates>,
 ) -> RedisResult<ConnectionInfo> {
     for (ip, port) in valid_addrs(masters, |m| is_master_valid(m, service_name)) {
-        #[cfg(not(feature = "tls-rustls"))]
+        #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
         let connection_info = node_connection_info.create_connection_info(ip, port)?;
-        #[cfg(feature = "tls-rustls")]
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         let connection_info = node_connection_info.create_connection_info(ip, port, certs)?;
         if async_determine_master_from_role_or_info_replication(&connection_info).await? {
             return Ok(connection_info);
@@ -542,7 +544,7 @@ async fn async_find_valid_master(
     ))
 }
 
-#[cfg(not(feature = "tls-rustls"))]
+#[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
 fn get_valid_replicas_addresses(
     replicas: Vec<HashMap<String, String>>,
     node_connection_info: &SentinelNodeConnectionInfo,
@@ -559,7 +561,7 @@ fn get_valid_replicas_addresses(
         .collect())
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 fn get_valid_replicas_addresses(
     replicas: Vec<HashMap<String, String>>,
     node_connection_info: &SentinelNodeConnectionInfo,
@@ -577,7 +579,10 @@ fn get_valid_replicas_addresses(
         .collect())
 }
 
-#[cfg(all(feature = "aio", not(feature = "tls-rustls")))]
+#[cfg(all(
+    feature = "aio",
+    not(any(feature = "tls-rustls", feature = "tls-native-tls"))
+))]
 async fn async_get_valid_replicas_addresses(
     replicas: Vec<HashMap<String, String>>,
     node_connection_info: &SentinelNodeConnectionInfo,
@@ -605,7 +610,10 @@ async fn async_get_valid_replicas_addresses(
         .await)
 }
 
-#[cfg(all(feature = "aio", feature = "tls-rustls"))]
+#[cfg(all(
+    feature = "aio",
+    any(feature = "tls-rustls", feature = "tls-native-tls")
+))]
 async fn async_get_valid_replicas_addresses(
     replicas: Vec<HashMap<String, String>>,
     node_connection_info: &SentinelNodeConnectionInfo,
@@ -711,7 +719,7 @@ fn try_single_sentinel<T: FromRedisValue>(
 
 // non-async methods
 impl Sentinel {
-    #[cfg(not(feature = "tls-rustls"))]
+    #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
     /// Creates a Sentinel client performing some basic checks on the URLs that might
     /// make the operation fail.
     ///
@@ -720,7 +728,7 @@ impl Sentinel {
         Self::build_inner(params)
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     /// Creates a Sentinel client performing some basic checks on the URLs that might
     /// make the operation fail.
     ///
@@ -731,7 +739,9 @@ impl Sentinel {
 
     fn build_inner<T: IntoConnectionInfo>(
         params: Vec<T>,
-        #[cfg(feature = "tls-rustls")] certs: Option<TlsCertificates>,
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))] certs: Option<
+            TlsCertificates,
+        >,
     ) -> RedisResult<Self> {
         if params.is_empty() {
             fail!((
@@ -757,7 +767,10 @@ impl Sentinel {
         let mut connections_cache = vec![];
         connections_cache.resize_with(sentinels_connection_info.len(), Default::default);
 
-        #[cfg(all(feature = "aio", feature = "tls-rustls"))]
+        #[cfg(all(
+            feature = "aio",
+            any(feature = "tls-rustls", feature = "tls-native-tls")
+        ))]
         {
             let mut async_connections_cache = vec![];
             async_connections_cache.resize_with(sentinels_connection_info.len(), Default::default);
@@ -771,7 +784,10 @@ impl Sentinel {
             })
         }
 
-        #[cfg(all(feature = "aio", not(feature = "tls-rustls")))]
+        #[cfg(all(
+            feature = "aio",
+            not(any(feature = "tls-rustls", feature = "tls-native-tls"))
+        ))]
         {
             let mut async_connections_cache = vec![];
             async_connections_cache.resize_with(sentinels_connection_info.len(), Default::default);
@@ -784,7 +800,10 @@ impl Sentinel {
             })
         }
 
-        #[cfg(all(not(feature = "aio"), feature = "tls-rustls"))]
+        #[cfg(all(
+            not(feature = "aio"),
+            any(feature = "tls-rustls", feature = "tls-native-tls")
+        ))]
         {
             Ok(Sentinel {
                 sentinels_connection_info,
@@ -794,7 +813,10 @@ impl Sentinel {
             })
         }
 
-        #[cfg(all(not(feature = "aio"), not(feature = "tls-rustls")))]
+        #[cfg(all(
+            not(feature = "aio"),
+            not(any(feature = "tls-rustls", feature = "tls-native-tls"))
+        ))]
         {
             Ok(Sentinel {
                 sentinels_connection_info,
@@ -878,9 +900,9 @@ impl Sentinel {
                     continue;
                 }
             };
-            #[cfg(not(feature = "tls-rustls"))]
+            #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
             let found = find_valid_master(masters, service_name, node_connection_info);
-            #[cfg(feature = "tls-rustls")]
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
             let found = find_valid_master(masters, service_name, node_connection_info, &self.certs);
             match found {
                 Ok(address) => return Ok(address),
@@ -897,7 +919,7 @@ impl Sentinel {
             .expect("There should be at least one connection info"))
     }
 
-    #[cfg(not(feature = "tls-rustls"))]
+    #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
     fn find_valid_replica_addresses(
         &mut self,
         service_name: &str,
@@ -907,7 +929,7 @@ impl Sentinel {
         get_valid_replicas_addresses(replicas, node_connection_info)
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     fn find_valid_replica_addresses(
         &mut self,
         service_name: &str,
@@ -1022,7 +1044,7 @@ impl Sentinel {
         service_name: &str,
         node_connection_info: &SentinelNodeConnectionInfo,
     ) -> RedisResult<ConnectionInfo> {
-        #[cfg(feature = "tls-rustls")]
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         let certs = &self.certs;
         // Collected before the stream is built: with the closure inside the stream, rustc
         // cannot prove this future `Send`, which `bb8` requires. The futures are lazy, so
@@ -1039,10 +1061,10 @@ impl Sentinel {
                     cached_connection,
                 )
                 .await?;
-                #[cfg(not(feature = "tls-rustls"))]
+                #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
                 let found =
                     async_find_valid_master(masters, service_name, node_connection_info).await;
-                #[cfg(feature = "tls-rustls")]
+                #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 let found =
                     async_find_valid_master(masters, service_name, node_connection_info, certs)
                         .await;
@@ -1070,7 +1092,7 @@ impl Sentinel {
             .expect("There should be at least one connection info"))
     }
 
-    #[cfg(not(feature = "tls-rustls"))]
+    #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
     async fn async_find_valid_replica_addresses(
         &mut self,
         service_name: &str,
@@ -1080,7 +1102,7 @@ impl Sentinel {
         async_get_valid_replicas_addresses(replicas, node_connection_info).await
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     async fn async_find_valid_replica_addresses(
         &mut self,
         service_name: &str,
@@ -1232,7 +1254,7 @@ pub struct SentinelClient {
 }
 
 impl SentinelClient {
-    #[cfg(not(feature = "tls-rustls"))]
+    #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
     /// Creates a SentinelClient performing some basic checks on the URLs that might
     /// result in an error.
     ///
@@ -1246,7 +1268,7 @@ impl SentinelClient {
         Self::build_inner(params, service_name, node_connection_info, server_type)
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     /// Creates a SentinelClient performing some basic checks on the URLs that might
     /// result in an error.
     ///
@@ -1271,12 +1293,14 @@ impl SentinelClient {
         service_name: impl AsRef<str>,
         node_connection_info: Option<SentinelNodeConnectionInfo>,
         server_type: SentinelServerType,
-        #[cfg(feature = "tls-rustls")] certs: Option<TlsCertificates>,
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))] certs: Option<
+            TlsCertificates,
+        >,
     ) -> RedisResult<Self> {
         Ok(Self {
-            #[cfg(not(feature = "tls-rustls"))]
+            #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
             sentinel: Sentinel::build_inner(params)?,
-            #[cfg(feature = "tls-rustls")]
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
             sentinel: Sentinel::build_inner(params, certs)?,
             service_name: service_name.as_ref().into(),
             node_connection_info: node_connection_info.unwrap_or_default(),
@@ -1455,7 +1479,7 @@ struct BuilderConnectionParams {
     password: Option<ArcStr>,
     protocol: Option<ProtocolVersion>,
     tcp_settings: TcpSettings,
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     certificates: Option<TlsCertificates>,
 }
 
@@ -1468,7 +1492,7 @@ impl std::fmt::Debug for BuilderConnectionParams {
             password,
             protocol,
             tcp_settings,
-            #[cfg(feature = "tls-rustls")]
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
             certificates,
         } = self;
 
@@ -1480,7 +1504,7 @@ impl std::fmt::Debug for BuilderConnectionParams {
             .field("protocol", protocol)
             .field("tcp_settings", tcp_settings);
 
-        #[cfg(feature = "tls-rustls")]
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         str.field("certificates", &redacted_if_set(certificates));
 
         str.finish()
@@ -1540,7 +1564,7 @@ impl SentinelClientBuilder {
                 password: None,
                 protocol: None,
                 tcp_settings: TcpSettings::default(),
-                #[cfg(feature = "tls-rustls")]
+                #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 certificates: None,
             },
             client_to_sentinel_params: BuilderConnectionParams {
@@ -1550,7 +1574,7 @@ impl SentinelClientBuilder {
                 password: None,
                 protocol: None,
                 tcp_settings: TcpSettings::default(),
-                #[cfg(feature = "tls-rustls")]
+                #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 certificates: None,
             },
         })
@@ -1560,7 +1584,7 @@ impl SentinelClientBuilder {
     pub fn build(mut self) -> RedisResult<SentinelClient> {
         // Without a TLS mode the Redis nodes are reached over plain TCP, so the certificates
         // would be ignored.
-        #[cfg(feature = "tls-rustls")]
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         if self.client_to_redis_params.tls_mode.is_none()
             && self.client_to_redis_params.certificates.is_some()
         {
@@ -1569,7 +1593,7 @@ impl SentinelClientBuilder {
                 "Certificates cannot be set for the Redis nodes without a TLS mode.",
             )));
         }
-        #[cfg(feature = "tls-rustls")]
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         if let (Some(certs), Some(mode)) = (
             &self.client_to_redis_params.certificates,
             self.client_to_redis_params.tls_mode,
@@ -1610,7 +1634,7 @@ impl SentinelClientBuilder {
                             "Tls mode cannot be set for Tcp connection.",
                         )));
                     }
-                    #[cfg(feature = "tls-rustls")]
+                    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     if self.client_to_sentinel_params.certificates.is_some() {
                         return Err(RedisError::from((
                             ErrorKind::InvalidClientConfig,
@@ -1620,14 +1644,14 @@ impl SentinelClientBuilder {
                 }
                 ConnectionAddr::TcpTls {
                     insecure,
-                    #[cfg(feature = "tls-rustls")]
+                    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     tls_params,
                     ..
                 } => {
                     if let Some(tls_mode) = self.client_to_sentinel_params.tls_mode {
                         *insecure = tls_mode == TlsMode::Insecure;
                     }
-                    #[cfg(feature = "tls-rustls")]
+                    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     if let Some(certs) = &self.client_to_sentinel_params.certificates {
                         *tls_params = Some(retrieve_tls_certificates(certs)?);
                     }
@@ -1639,7 +1663,7 @@ impl SentinelClientBuilder {
                             "Tls mode cannot be set for unix sockets.",
                         )));
                     }
-                    #[cfg(feature = "tls-rustls")]
+                    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     if self.client_to_sentinel_params.certificates.is_some() {
                         return Err(RedisError::from((
                             ErrorKind::InvalidClientConfig,
@@ -1685,7 +1709,7 @@ impl SentinelClientBuilder {
             self.service_name,
             Some(client_to_redis_connection_info),
             self.server_type,
-            #[cfg(feature = "tls-rustls")]
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
             self.client_to_redis_params.certificates,
         )
     }
@@ -1720,7 +1744,7 @@ impl SentinelClientBuilder {
         self
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     /// Set certificates for the connection to redis
     ///
     /// With a `root_cert` and [`TlsMode::Insecure`], [`Self::build`] returns
@@ -1770,7 +1794,7 @@ impl SentinelClientBuilder {
         self
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     /// Set certificate for the connection to the sentinels
     ///
     /// With a `root_cert`, [`Self::build`] returns
@@ -1805,7 +1829,7 @@ mod tls_tests {
         assert_root_cert_with_insecure_error(error);
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     #[test]
     fn rejects_root_cert_for_insecure_redis_nodes() {
         assert_rejects_root_cert(
@@ -1815,7 +1839,7 @@ mod tls_tests {
         );
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     #[test]
     fn rejects_root_cert_for_insecure_sentinels() {
         assert_rejects_root_cert(
@@ -1836,7 +1860,7 @@ mod tls_tests {
         assert_rejects_root_cert(builder(addr).set_client_to_sentinel_tls_mode(TlsMode::Insecure));
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     #[test]
     fn accepts_root_cert_with_secure_tls_modes() {
         let client = builder(sentinel_addr(INSECURE_SENTINEL))
@@ -1858,7 +1882,7 @@ mod tls_tests {
         assert_eq!(redis.addr.tls_mode(), Some(TlsMode::Secure));
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     fn client_only_certificates() -> TlsCertificates {
         // Throwaway key; the certificate is the test CA, as only parsing is exercised.
         let cert = root_certificates().root_cert.unwrap();
@@ -1871,7 +1895,7 @@ e8+VLvStjfAFjDGMhHEuKC/5f/6hRANCAAQ5B55DH0vRCPtGF9OpsEIq8km715WA
         TlsCertificates::new().client_tls_config(crate::ClientTlsConfig::new(cert, key.to_vec()))
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     #[test]
     fn insecure_redis_nodes_carry_client_certificates() {
         let client = builder(sentinel_addr(SECURE_SENTINEL))
@@ -1893,10 +1917,18 @@ e8+VLvStjfAFjDGMhHEuKC/5f/6hRANCAAQ5B55DH0vRCPtGF9OpsEIq8km715WA
             panic!("expected a TLS address");
         };
         assert!(insecure);
-        assert!(tls_params.unwrap().client_tls_params.is_some());
+        let tls_params = tls_params.expect("expected the client certificates to be kept");
+        #[cfg(feature = "tls-rustls")]
+        assert!(tls_params.client_tls_params.is_some());
+        #[cfg(not(feature = "tls-rustls"))]
+        assert!(
+            tls_params
+                .native_tls_params
+                .is_some_and(|params| params.identity.is_some())
+        );
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     #[test]
     fn insecure_redis_nodes_without_certificates_have_no_tls_params() {
         let info = SentinelNodeConnectionInfo::default().set_tls_mode(TlsMode::Insecure);
