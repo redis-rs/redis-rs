@@ -913,7 +913,83 @@ fn test_sentinel_client_builder() {
     }
 }
 
-#[cfg(feature = "tls-rustls")]
+/// The servers' certificates are signed by a CA that isn't in the system trust store, so
+/// verified (`TlsMode::Secure`) connections succeed only if the builder passes the CA on.
+///
+/// Unlike the cluster and single-node `mtls_test` modules, this starts a TLS server itself
+/// instead of following `REDISRS_SERVER_TYPE`, and it only covers root certificates. This is
+/// because the sentinel test servers can't be started with mTLS yet. Once `RedisSentinelCluster`
+/// supports mTLS, replace this with an `mtls_test` pair like the cluster ones, which also
+/// covers client certificates.
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+#[test]
+fn test_sentinel_client_builder_tls_root_certificates() {
+    use redis::{TlsCertificates, TlsMode};
+
+    let master_name = "master1";
+    let context = TestSentinelContext::new_with_server_type_and_protocol(
+        2,
+        1,
+        1,
+        redis_test::server::ServerType::TcpTls,
+        use_protocol(),
+    );
+    let ca_cert_path = &context.cluster.servers[0]
+        .tls_paths
+        .as_ref()
+        .expect("TLS server without TLS paths")
+        .ca_crt;
+    let ca_cert = std::fs::read(ca_cert_path).unwrap();
+
+    let builder = |server_type| {
+        SentinelClientBuilder::new(
+            context
+                .sentinels_connection_info()
+                .iter()
+                .map(|sentinel| sentinel.addr().clone()),
+            String::from(master_name),
+            server_type,
+        )
+        .unwrap()
+        .set_client_to_sentinel_protocol(use_protocol())
+        .set_client_to_sentinel_tls_mode(TlsMode::Secure)
+        .set_client_to_redis_tls_mode(TlsMode::Secure)
+    };
+    let with_root_cert = |server_type| {
+        builder(server_type)
+            .set_client_to_sentinel_certificates(TlsCertificates::new().root_cert(ca_cert.clone()))
+            .set_client_to_redis_certificates(TlsCertificates::new().root_cert(ca_cert.clone()))
+    };
+
+    // Without the CA the sentinels' certificates can't be verified.
+    let mut client = builder(redis::sentinel::SentinelServerType::Master)
+        .build()
+        .unwrap();
+    assert!(client.get_connection().is_err());
+
+    // With the CA for the sentinels only, the Redis nodes' certificates can't be verified.
+    let mut client = builder(redis::sentinel::SentinelServerType::Master)
+        .set_client_to_sentinel_certificates(TlsCertificates::new().root_cert(ca_cert.clone()))
+        .build()
+        .unwrap();
+    assert!(client.get_connection().is_err());
+
+    let mut master_client = with_root_cert(redis::sentinel::SentinelServerType::Master)
+        .build()
+        .unwrap();
+    let mut master_con = master_client.get_connection().unwrap();
+    let role: Role = redis::cmd("ROLE").query(&mut master_con).unwrap();
+    assert_matches!(role, Role::Primary { .. });
+
+    let mut replica_client = with_root_cert(redis::sentinel::SentinelServerType::Replica)
+        .build()
+        .unwrap();
+    let mut replica_con = replica_client.get_connection().unwrap();
+    let role: Role = redis::cmd("ROLE").query(&mut replica_con).unwrap();
+    assert_matches!(role, Role::Replica { .. });
+}
+
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 #[test]
 fn test_sentinel_client_builder_rejects_redis_certificates_without_tls_mode() {
     let builder = SentinelClientBuilder::new(
