@@ -989,6 +989,7 @@ impl Cmd {
     }
 
     /// Sets the options that the reply parser gets.
+    #[cfg(feature = "search")]
     #[inline]
     pub(crate) fn set_parsing_options(&mut self, options: ParsingOptions) -> &mut Self {
         self.parsing_options = Some(options);
