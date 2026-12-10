@@ -2187,7 +2187,6 @@ dependencies = [
  "arcstr",
  "assert_approx_eq",
  "async-io",
- "async-lock",
  "async-native-tls",
  "async-trait",
  "azure_core",

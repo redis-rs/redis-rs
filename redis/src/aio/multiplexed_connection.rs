@@ -1,6 +1,6 @@
 use super::{
-    AsyncPushSender, ConnectionLike, Runtime, SharedHandleContainer, SubscribeLikeCommand,
-    TaskHandle, send_push, send_subscribe_like_command,
+    AsyncPushSender, ConnectionLike, Runtime, Semaphore, SharedHandleContainer,
+    SubscribeLikeCommand, TaskHandle, send_push, send_subscribe_like_command,
 };
 #[cfg(feature = "cache-aio")]
 use crate::caching::{CacheManager, CacheStatistics, PrepCacheItem};
@@ -672,7 +672,7 @@ impl Pipeline {
 #[derive(Clone, Debug)]
 struct ConcurrencyLimiter {
     limit: usize,
-    semaphore: Arc<async_lock::Semaphore>,
+    semaphore: Arc<Semaphore>,
 }
 
 /// Permits a single pipeline can hold: capped at the connection `limit`.
@@ -690,7 +690,7 @@ fn build_concurrency_limiter(limit: Option<usize>) -> RedisResult<Option<Concurr
         ))),
         Some(n) => Ok(Some(ConcurrencyLimiter {
             limit: n,
-            semaphore: Arc::new(async_lock::Semaphore::new(n)),
+            semaphore: Arc::new(Semaphore::new(n)),
         })),
         None => Ok(None),
     }
