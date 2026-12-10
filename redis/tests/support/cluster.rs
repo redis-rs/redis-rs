@@ -105,7 +105,7 @@ impl TestClusterContext {
         let mtls_enabled = cluster_config.get_mtls_enabled();
         #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         let require_secure_tls = cluster_config.get_require_secure_tls();
-        let cluster = RedisCluster::new(cluster_config);
+        let cluster = RedisCluster::new(cluster_config.protocol(protocol));
         let initial_nodes: Vec<ConnectionInfo> = cluster
             .iter_servers()
             .map(RedisServer::connection_info)
@@ -160,6 +160,27 @@ impl TestClusterContext {
     {
         let client = self.new_client_with_builder(initializer);
         Self { client, ..self }
+    }
+
+    /// Like [`Self::with_cluster_client_builder`], but without loading the cluster's certificates,
+    /// for contexts built with a configuration that doesn't verify them (the default one). Such a
+    /// client keeps working when the cluster is restarted with new certificates.
+    pub fn with_insecure_cluster_client_builder<F>(self, initializer: F) -> Self
+    where
+        F: FnOnce(redis::cluster::ClusterClientBuilder) -> redis::cluster::ClusterClientBuilder,
+    {
+        let builder = redis::cluster::ClusterClientBuilder::new(self.nodes.clone())
+            .use_protocol(self.protocol);
+        let client = initializer(builder).build().unwrap();
+        Self { client, ..self }
+    }
+
+    /// The cluster type of the cluster's nodes, e.g. to restart them over the same transport.
+    pub fn cluster_type(&self) -> redis_test::cluster::ClusterType {
+        match self.nodes[0].addr() {
+            redis::ConnectionAddr::TcpTls { .. } => redis_test::cluster::ClusterType::TcpTls,
+            _ => redis_test::cluster::ClusterType::Tcp,
+        }
     }
 
     pub fn connection(&self) -> redis::cluster::ClusterConnection {
