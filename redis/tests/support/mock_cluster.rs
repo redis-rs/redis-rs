@@ -265,7 +265,11 @@ impl aio::ConnectionLike for MockConnection {
         let result = self.execute_cmd(cmd);
         Box::pin(async move {
             if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::time::sleep(delay).await;
+                } else {
+                    futures_time::task::sleep(delay.into()).await;
+                }
             }
             result
         })
@@ -274,15 +278,20 @@ impl aio::ConnectionLike for MockConnection {
     fn req_packed_commands<'a>(
         &'a mut self,
         pipeline: &'a redis::Pipeline,
-        _offset: usize,
+        offset: usize,
         _count: usize,
     ) -> RedisFuture<'a, Vec<Value>> {
-        Box::pin(future::ready(
-            pipeline
-                .cmd_iter()
-                .map(|cmd| self.execute_cmd(&cmd.to_cmd()))
-                .collect(),
-        ))
+        let asking = redis::cmd("ASKING");
+        let prefix_reply = (offset > 0
+            && pipeline
+                .get_packed_pipeline()
+                .starts_with(&asking.get_packed_command()))
+        .then(|| self.execute_cmd(&asking).and_then(Value::extract_error));
+        let result = pipeline
+            .cmd_iter()
+            .map(|cmd| self.execute_cmd(&cmd.to_cmd()))
+            .collect();
+        Box::pin(future::ready(prefix_reply.transpose().and(result)))
     }
 
     fn get_db(&self) -> i64 {
