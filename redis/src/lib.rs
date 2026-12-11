@@ -718,6 +718,7 @@ pub use crate::types::{
 
     // conversion traits
     FromRedisValue,
+    ParsingOptions,
 
     // utility types
     InfoDict,

@@ -749,6 +749,16 @@ impl<T: FromRedisValue> FromRedisValue for RedisResult<T> {
             _ => from_redis_value(v).map(|result| Ok(result)),
         }
     }
+
+    fn from_redis_value_with_options(
+        v: Value,
+        options: &ParsingOptions,
+    ) -> Result<Self, ParsingError> {
+        match v {
+            Value::ServerError(err) => Ok(Err(err.into())),
+            _ => T::from_redis_value_with_options(v, options).map(Ok),
+        }
+    }
 }
 
 /// Library generic future type.
@@ -1950,6 +1960,45 @@ impl<T: FromRedisValue, const N: usize> FromRedisValue for [T; N] {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         Self::from_redis_value_ref(&v)
     }
+
+    fn from_redis_value_with_options(
+        v: Value,
+        options: &ParsingOptions,
+    ) -> Result<Self, ParsingError> {
+        match (&v, options) {
+            (Value::Array(items), ParsingOptions::Pipeline(_)) if items.len() == N => {
+                let items = Vec::<T>::from_redis_value_with_options(v, options)?;
+                items
+                    .try_into()
+                    .map_err(|_| "Response has wrong dimension".into())
+            }
+            _ => Self::from_redis_value(v),
+        }
+    }
+}
+
+/// Search options that change the layout of a RESP2 reply.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct SearchOptions {
+    /// Sends `NOCONTENT`.
+    pub no_content: bool,
+    /// Sends `WITHSCORES`.
+    pub with_scores: bool,
+    /// Sends `WITHPAYLOADS`.
+    pub with_payloads: bool,
+    /// Sends `WITHSORTKEYS`.
+    pub with_sortkeys: bool,
+}
+
+/// Command options that the reply parser needs.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum ParsingOptions {
+    /// Options of `FT.SEARCH`.
+    Search(SearchOptions),
+    /// The options of each command in a pipeline, in the order of the replies.
+    Pipeline(Vec<Option<Self>>),
 }
 
 /// This trait is used to convert a redis value into a more appropriate
@@ -1980,6 +2029,39 @@ pub trait FromRedisValue: Sized {
     /// destination type.  If that fails because it's not compatible an
     /// appropriate error is generated.
     fn from_redis_value(v: Value) -> Result<Self, ParsingError>;
+
+    /// Like `from_redis_value`, but the parser also gets the options of
+    /// the command that produced the value.
+    ///
+    /// The default body drops the options and calls `from_redis_value`.
+    /// Some types, such as the reply of `FT.SEARCH`, cannot parse a RESP2
+    /// reply without the options. A type that wraps another type must
+    /// implement this function and pass the options to the inner type:
+    ///
+    /// ```rust
+    /// use redis::{FromRedisValue, ParsingError, ParsingOptions, Value};
+    ///
+    /// struct Wrapper<T>(T);
+    ///
+    /// impl<T: FromRedisValue> FromRedisValue for Wrapper<T> {
+    ///     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
+    ///         T::from_redis_value(v).map(Wrapper)
+    ///     }
+    ///
+    ///     fn from_redis_value_with_options(
+    ///         v: Value,
+    ///         options: &ParsingOptions,
+    ///     ) -> Result<Self, ParsingError> {
+    ///         T::from_redis_value_with_options(v, options).map(Wrapper)
+    ///     }
+    /// }
+    /// ```
+    fn from_redis_value_with_options(
+        v: Value,
+        _opts: &ParsingOptions,
+    ) -> Result<Self, ParsingError> {
+        Self::from_redis_value(v)
+    }
 
     /// Similar to `from_redis_value_ref` but constructs a vector of objects
     /// from another vector of values.  This primarily exists internally
@@ -2345,6 +2427,13 @@ macro_rules! pointer_from_redis_value_impl {
             fn from_redis_value(v: Value) -> Result<Self, ParsingError>{
                 FromRedisValue::from_redis_value(v).map($func)
             }
+
+            fn from_redis_value_with_options(
+                v: Value,
+                options: &ParsingOptions,
+            ) -> Result<Self, ParsingError> {
+                FromRedisValue::from_redis_value_with_options(v, options).map($func)
+            }
         }
     }
 }
@@ -2364,6 +2453,31 @@ macro_rules! from_vec_from_redis_value {
 
     (<$T:ident> $Type:ty; $convert:expr) => {
         impl<$T: FromRedisValue> FromRedisValue for $Type {
+            fn from_redis_value_with_options(
+                v: Value,
+                options: &ParsingOptions,
+            ) -> Result<$Type, ParsingError> {
+                match (v, options) {
+                    (Value::Array(items), ParsingOptions::Pipeline(options))
+                        if items.len() == options.len() =>
+                    {
+                        // `from_redis_values` groups a flat list into tuples, but it
+                        // takes no options. Each item is converted alone here to keep
+                        // its options, so a flat reply does not group into
+                        // `Vec<(A, B)>`.
+                        items
+                            .into_iter()
+                            .zip(options)
+                            .map(|(item, options)| {
+                                from_redis_value_with_optional_options(item, options.as_ref())
+                            })
+                            .collect::<Result<Vec<$T>, _>>()
+                            .map($convert)
+                    }
+                    (v, _) => Self::from_redis_value(v),
+                }
+            }
+
             fn from_redis_value_ref(v: &Value) -> Result<$Type, ParsingError> {
                 match v {
                     // All binary data except u8 will try to parse into a single element vector.
@@ -2587,6 +2701,29 @@ macro_rules! from_redis_value_for_tuple {
     ($arity:expr, $(#[$meta:meta],)*$($name:ident,)+) => (
         $(#[$meta])*
         impl<$($name: FromRedisValue),*> FromRedisValue for ($($name,)*) {
+            #[allow(non_snake_case, unused_variables)]
+            fn from_redis_value_with_options(
+                v: Value,
+                options: &ParsingOptions,
+            ) -> Result<($($name,)*), ParsingError> {
+                match (v, options) {
+                    (Value::Array(mut items), ParsingOptions::Pipeline(options))
+                        if items.len() == $arity && options.len() == $arity =>
+                    {
+                        let mut i = 0;
+                        Ok(($({
+                            let $name = ();
+                            i += 1;
+                            from_redis_value_with_optional_options(
+                                ::std::mem::replace(&mut items[i - 1], Value::Nil),
+                                options[i - 1].as_ref(),
+                            )?
+                        },)*))
+                    }
+                    (v, _) => Self::from_redis_value(v),
+                }
+            }
+
             // we have local variables named T1 as dummies and those
             // variables are unused.
             #[allow(non_snake_case, unused_variables)]
@@ -2803,6 +2940,17 @@ impl<T: FromRedisValue> FromRedisValue for Option<T> {
         }
         Ok(Some(from_redis_value(v)?))
     }
+
+    fn from_redis_value_with_options(
+        v: Value,
+        options: &ParsingOptions,
+    ) -> Result<Self, ParsingError> {
+        let v = get_owned_inner_value(v);
+        if v == Value::Nil {
+            return Ok(None);
+        }
+        Ok(Some(T::from_redis_value_with_options(v, options)?))
+    }
 }
 
 #[cfg(feature = "bytes")]
@@ -2865,6 +3013,24 @@ pub fn from_redis_value_ref<T: FromRedisValue>(v: &Value) -> Result<T, ParsingEr
 /// to make the API slightly nicer.
 pub fn from_redis_value<T: FromRedisValue>(v: Value) -> Result<T, ParsingError> {
     FromRedisValue::from_redis_value(v)
+}
+
+/// A shortcut function to invoke `FromRedisValue::from_redis_value_with_options`
+pub fn from_redis_value_with_options<T: FromRedisValue>(
+    v: Value,
+    opts: &ParsingOptions,
+) -> Result<T, ParsingError> {
+    FromRedisValue::from_redis_value_with_options(v, opts)
+}
+
+pub(crate) fn from_redis_value_with_optional_options<T: FromRedisValue>(
+    v: Value,
+    opts: Option<&ParsingOptions>,
+) -> Result<T, ParsingError> {
+    match opts {
+        Some(opts) => T::from_redis_value_with_options(v, opts),
+        None => T::from_redis_value(v),
+    }
 }
 
 /// Calculates a digest/hash of the given value for use with Redis value comparison operations.

@@ -4,7 +4,7 @@ use crate::cmd::{Cmd, Iter, cmd};
 use crate::connection::{Connection, ConnectionLike, Msg, RedisConnectionInfo};
 use crate::pipeline::Pipeline;
 #[cfg(feature = "search")]
-use crate::search::{CreateOptions, SearchSchema};
+use crate::search::{CreateOptions, SearchOptions, SearchReply, SearchSchema};
 use crate::types::{
     ExistenceCheck, ExpireOption, Expiry, FieldExistenceCheck, FromRedisValue, IncrexResult,
     IntegerReplyOrNoOp, NumericBehavior, RedisResult, RedisWrite, SetExpiry, ToRedisArgs,
@@ -2888,6 +2888,21 @@ implement_commands! {
         schema: &SearchSchema
     ) -> (String) {
         ready_cmd!("FT.CREATE", index_name, options, "SCHEMA", schema).take()
+    }
+
+    /// Search an index.
+    ///
+    /// [Redis Docs](https://redis.io/commands/ft.search)
+    #[cfg(feature = "search")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
+    fn ft_search<K: ToSingleRedisArg, Q: ToSingleRedisArg>(
+        index_name: K,
+        query: Q,
+        options: &SearchOptions
+    ) -> (SearchReply) {
+        ready_cmd!("FT.SEARCH", index_name, query, options)
+            .set_parsing_options(crate::ParsingOptions::Search(options.clone()))
+            .take()
     }
 
     // script commands
