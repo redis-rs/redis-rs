@@ -5,6 +5,7 @@ on:
     branches: [main, 0.*.x, 1.*.x]
   pull_request:
     branches: [main, 0.*.x, 1.*.x]
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
@@ -267,7 +268,7 @@ jobs:
 
   examples:
     needs: [lint, build-and-test]
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
