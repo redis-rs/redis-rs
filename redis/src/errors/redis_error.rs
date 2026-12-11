@@ -466,6 +466,7 @@ impl RedisError {
                 } else {
                     self.as_io_error()
                         .map(|err| match err.kind() {
+                            io::ErrorKind::TimedOut => RetryMethod::WaitAndRetry,
                             io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported => {
                                 RetryMethod::NoRetry
                             }
@@ -608,6 +609,18 @@ impl TryFrom<RedisError> for ServerError {
 mod tests {
     use super::*;
     use crate::{Value, parse_redis_value};
+
+    #[test]
+    fn test_io_timeout_retry_method() {
+        let timeout = RedisError::from(io::Error::from(io::ErrorKind::TimedOut));
+        assert!(matches!(timeout.retry_method(), RetryMethod::WaitAndRetry));
+
+        let would_block = RedisError::from(io::Error::from(io::ErrorKind::WouldBlock));
+        assert!(matches!(
+            would_block.retry_method(),
+            RetryMethod::RetryImmediately
+        ));
+    }
 
     fn authentication_failure(reply: &[u8]) -> RedisError {
         let Value::ServerError(err) = parse_redis_value(reply).unwrap() else {

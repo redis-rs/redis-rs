@@ -495,6 +495,47 @@ mod tests {
         assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
     }
 
+    #[test]
+    fn should_back_off_after_node_timeout_if_retries_remain() {
+        let timeout_result = || {
+            (
+                OperationTarget::Node { address: ADDRESS },
+                0,
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+            )
+        };
+        let retry_params = RetryParams::default();
+        let (request, mut receiver) = request_and_receiver(0);
+
+        let (retry, action) = choose_response(timeout_result(), request, &retry_params);
+
+        let Some(Retry::AfterSleep {
+            request,
+            sleep_duration,
+        }) = retry
+        else {
+            panic!("Expected a delayed retry");
+        };
+        assert_eq!(request.retry, 1);
+        assert_eq!(sleep_duration, Duration::from_millis(1280));
+        assert_matches!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(action, PollFlushAction::None);
+
+        let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries);
+        let (retry, action) = choose_response(timeout_result(), request, &retry_params);
+
+        assert!(retry.is_none());
+        assert_eq!(action, PollFlushAction::None);
+        let error = receiver.try_recv().unwrap().unwrap_err();
+        assert_eq!(
+            error.as_io_error().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
     fn aborted_transaction(replies: &[String]) -> RedisError {
         RedisError::make_aborted_transaction(
             replies
