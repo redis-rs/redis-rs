@@ -45,7 +45,7 @@ type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
 enum ErrorOrErrors {
     Errors(Vec<(usize, ServerError)>),
-    // only set if we receive a transmission error
+    // A transmission or ASKING error takes precedence over command replies.
     FirstError(RedisError),
 }
 
@@ -67,6 +67,7 @@ struct PipelineResponseExpectation {
     // How the request's responses are handled, beyond skipping and buffering them.
     kind: RequestKind,
     seen_responses: usize,
+    asking_prefix: bool,
 }
 
 /// The kinds of requests that await a specific number of responses.
@@ -100,6 +101,7 @@ impl PipelineResponseExpectation {
                 RequestKind::Pipeline
             },
             seen_responses: 0,
+            asking_prefix: false,
         }
     }
 
@@ -111,6 +113,7 @@ impl PipelineResponseExpectation {
             expected,
             kind: RequestKind::SubscribeLike,
             seen_responses: 0,
+            asking_prefix: false,
         }
     }
 }
@@ -374,6 +377,15 @@ where
                 error_or_errors,
                 expectation,
             } => {
+                if std::mem::take(&mut expectation.asking_prefix) {
+                    if let Err(err) = result.and_then(Value::extract_error) {
+                        *error_or_errors = ErrorOrErrors::FirstError(err);
+                    }
+                    // The prefix is outside the transaction and its command indices.
+                    expectation.skipped_response_count -= 1;
+                    self_.in_flight.push_front(entry);
+                    return;
+                }
                 expectation.seen_responses += 1;
                 if expectation.skipped_response_count > 0 {
                     // server errors in skipped values are still counted for errors in transactions, since they're errors that will cause the transaction to fail,
@@ -401,6 +413,13 @@ where
                     // The server rejected the subscription command with a single error instead
                     // of with its confirmations, so there's nothing more to wait for.
                     if let Some(output) = entry.output.take() {
+                        let result = match std::mem::replace(
+                            error_or_errors,
+                            ErrorOrErrors::Errors(Vec::new()),
+                        ) {
+                            ErrorOrErrors::FirstError(err) => Err(err),
+                            ErrorOrErrors::Errors(_) => result,
+                        };
                         _ = output.send(result);
                     }
                     return;
@@ -1022,6 +1041,8 @@ impl MultiplexedConnection {
         #[cfg(feature = "cache-aio")]
         if let Some(cache_manager) = &self.cache_manager
             && subscription_confirmations.is_none()
+            // A cache miss can insert CLIENT CACHING between ASKING and the redirected command.
+            && !cmd.asking_prefix
         {
             let (cacheable_pipeline, pipeline, (skipped_response_count, expected_response_count)) =
                 cache_manager.get_cached_pipeline(cmd);
@@ -1044,10 +1065,11 @@ impl MultiplexedConnection {
 
             return cacheable_pipeline.resolve(cache_manager, result);
         }
-        let expectation = match subscription_confirmations {
+        let mut expectation = match subscription_confirmations {
             Some(expected) => PipelineResponseExpectation::subscribe_like(offset, expected),
             None => PipelineResponseExpectation::pipeline(offset, count, cmd.is_transaction()),
         };
+        expectation.asking_prefix = cmd.asking_prefix;
         let value = self
             .pipeline
             .send_recv(
@@ -1249,6 +1271,48 @@ mod tests {
             skip_set_lib_name: true,
             ..Default::default()
         }
+    }
+
+    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_asking_prefix_precedes_multi_and_its_error_keeps_replies_aligned() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client, server) = tokio::io::duplex(512);
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut reader = FramedRead::new(reader, ValueCodec::default());
+        let config = AsyncConnectionConfig::new();
+        let (mut conn, driver) =
+            MultiplexedConnection::new_with_config(&mock_conn_info(), client, config)
+                .await
+                .unwrap();
+        tokio::spawn(driver);
+
+        let server = async {
+            for expected in ["ASKING", "MULTI", "INCR", "EXEC", "PING"] {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args[0], expected);
+            }
+            writer
+                .write_all(b"-NOPERM ASKING denied\r\n+OK\r\n+QUEUED\r\n*1\r\n:42\r\n+PONG\r\n")
+                .await
+                .unwrap();
+        };
+        let mut transaction = crate::pipe();
+        transaction.asking_prefix = true;
+        transaction.atomic().cmd("INCR").arg("counter");
+        let mut other = conn.clone();
+        let ping = cmd("PING");
+        let (result, pong, ()) = tokio::join!(
+            conn.send_packed_commands(&transaction, transaction.len() + 2, 1),
+            other.send_packed_command(&ping),
+            server,
+        );
+        assert!(result.unwrap_err().to_string().contains("ASKING denied"));
+        assert_eq!(pong, Ok(Value::SimpleString("PONG".into())));
     }
 
     async fn create_mock_connection(

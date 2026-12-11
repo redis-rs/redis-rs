@@ -33,6 +33,7 @@ pub struct Pipeline {
     pub(crate) commands: Vec<CommandRecord>,
     pub(crate) transaction_mode: bool,
     pub(crate) ignore_errors: bool,
+    pub(crate) asking_prefix: bool,
     /// Set for a pipeline that holds a single subscription command, to describe how the server
     /// will confirm it. See [`ExpectedConfirmations`].
     #[cfg(feature = "aio")]
@@ -97,6 +98,7 @@ impl Pipeline {
             commands: Vec::new(),
             transaction_mode: false,
             ignore_errors: false,
+            asking_prefix: false,
             #[cfg(feature = "aio")]
             subscription_confirmations: None,
         }
@@ -342,6 +344,11 @@ fn command_args_iter<'a>(
 }
 
 fn write_pipeline(rv: &mut Vec<u8>, pipe: &Pipeline, atomic: bool) {
+    let prefix: &[u8] = if pipe.asking_prefix {
+        b"*1\r\n$6\r\nASKING\r\n"
+    } else {
+        b""
+    };
     let cmds_len: usize = (0..pipe.commands.len())
         .map(|idx| {
             let (args, data_start, cursor) = pipe.command_parts(idx);
@@ -357,12 +364,14 @@ fn write_pipeline(rv: &mut Vec<u8>, pipe: &Pipeline, atomic: bool) {
     };
 
     if atomic {
-        rv.reserve(PACKED_MULTI.len() + PACKED_EXEC.len() + cmds_len);
+        rv.reserve(prefix.len() + PACKED_MULTI.len() + PACKED_EXEC.len() + cmds_len);
+        rv.extend_from_slice(prefix);
         rv.extend_from_slice(PACKED_MULTI);
         write_commands(rv);
         rv.extend_from_slice(PACKED_EXEC);
     } else {
-        rv.reserve(cmds_len);
+        rv.reserve(prefix.len() + cmds_len);
+        rv.extend_from_slice(prefix);
         write_commands(rv);
     }
 }

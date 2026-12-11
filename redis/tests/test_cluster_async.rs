@@ -1714,6 +1714,93 @@ mod cluster_async {
         assert_eq!(value, Ok(Value::Okay));
     }
 
+    #[rstest]
+    #[case::command(false)]
+    #[case::pipeline(true)]
+    fn test_async_cluster_ask_redirect_sends_asking_with_request(#[case] pipeline: bool) {
+        let name = if pipeline {
+            "ask_with_pipeline"
+        } else {
+            "ask_with_command"
+        };
+        let asking = AtomicBool::new(false);
+        let moved = Arc::new(AtomicU32::new(0));
+        let moved_count = moved.clone();
+        let MockEnv {
+            runtime,
+            async_connection: mut first,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            move |command, port| {
+                respond_startup_two_nodes(name, command)?;
+                if port == 6379 {
+                    return Err(parse_redis_value(
+                        format!("-ASK 123 {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                assert_eq!(port, 6380);
+                if contains_slice(command, b"ASKING") {
+                    asking.store(true, Ordering::SeqCst);
+                    return Err(Ok(Value::Okay));
+                }
+                assert!(contains_slice(command, b"GET"));
+                if asking.swap(false, Ordering::SeqCst) {
+                    Err(Ok(Value::Int(123)))
+                } else {
+                    moved_count.fetch_add(1, Ordering::SeqCst);
+                    Err(parse_redis_value(
+                        format!("-MOVED 123 {name}:6379\r\n").as_bytes(),
+                    ))
+                }
+            },
+        );
+        add_mock_delay(name, |command, port| {
+            if port == 6380 && contains_slice(command, b"ASKING") {
+                Duration::from_millis(10)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        let mut second = first.clone();
+        let route = SingleNodeRoutingInfo::ByAddress {
+            host: name.into(),
+            port: 6379,
+        };
+        let mut command = cmd("GET");
+        command.arg("key");
+        let results = runtime.block_on(async {
+            #[cfg(feature = "tokio-comp")]
+            tokio::time::pause();
+            if pipeline {
+                let mut payload = pipe();
+                payload.add_command(command);
+                join!(
+                    first.route_pipeline(payload.clone(), 0, 1, route.clone()),
+                    second.route_pipeline(payload, 0, 1, route),
+                )
+            } else {
+                let (left, right) = join!(
+                    first.route_command(command.clone(), RoutingInfo::SingleNode(route.clone())),
+                    second.route_command(command, RoutingInfo::SingleNode(route)),
+                );
+                (
+                    left.map(|value| vec![value]),
+                    right.map(|value| vec![value]),
+                )
+            }
+        });
+
+        assert_eq!(moved.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            results,
+            (Ok(vec![Value::Int(123)]), Ok(vec![Value::Int(123)]))
+        );
+    }
+
     #[test]
     fn test_async_cluster_ask_error_when_new_node_is_added() {
         let name = "ask_with_extra_nodes";
