@@ -1522,15 +1522,13 @@ where
                 }
                 Err(err) => {
                     error!("async cluster client recovery: slot refresh failed: `{err}`");
-                    if err.kind() == ErrorKind::ClusterConnectionNotFound {
-                        // With no connections left to refresh from, retrying the refresh fails
-                        // at once, forever. Rediscover the topology through the initial nodes.
-                        self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
-                            Box::pin(self.reconnect_to_initial_nodes()),
-                        ));
-                    } else {
-                        *future = Box::pin(self.inner.clone().refresh_slots());
-                    }
+                    // No node in the connection map returned the topology, even after the
+                    // refresh checked or reconnected each of them. Retrying would ask the same
+                    // nodes again, forever if they are gone for good, so rediscover the topology
+                    // through the initial nodes.
+                    self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
+                        Box::pin(self.reconnect_to_initial_nodes()),
+                    ));
                     Err(err)
                 }
             },
