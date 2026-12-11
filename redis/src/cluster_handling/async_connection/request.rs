@@ -9,9 +9,12 @@ use std::{
 
 use crate::errors::{RetryMethod, ServerError};
 use crate::{
-    Cmd, RedisResult, cluster_async::OperationTarget, cluster_handling::NodeAddress,
-    cluster_handling::client::RetryParams, cluster_handling::redirect_address,
-    cluster_routing::Redirect,
+    Cmd, RedisResult,
+    cluster_async::OperationTarget,
+    cluster_handling::NodeAddress,
+    cluster_handling::client::RetryParams,
+    cluster_handling::redirect_address,
+    cluster_routing::{Redirect, Slot},
 };
 
 use futures_util::{future::BoxFuture, ready};
@@ -200,11 +203,36 @@ pub(crate) fn choose_response<C>(
         Err(err) => err,
     };
 
-    let has_retries_remaining = request.retry < retry_params.number_of_retries;
+    // A transaction aborted while queuing ran nothing. Use its actionable error
+    // for recovery, and keep the original EXECABORT for the caller.
+    let actionable_in_transaction = err.actionable_error_in_aborted_transaction();
+    let retry_method =
+        actionable_in_transaction.map_or_else(|| err.retry_method(), ServerError::retry_method);
+    let redirect_node =
+        actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
+    let redirect_target = redirect_node.and_then(|(node, slot)| {
+        let OperationTarget::Node { address } = &target else {
+            return None;
+        };
+        if retry_params.redirects_only {
+            Slot::new(slot)?;
+        }
+        redirect_address(node, address)
+    });
+    let can_retry = request.retry < retry_params.number_of_retries
+        && (!retry_params.redirects_only
+            || (redirect_target.is_some()
+                && matches!(
+                    &request.cmd,
+                    CmdArg::Cmd {
+                        routing: InternalRoutingInfo::SingleNode(_),
+                        ..
+                    }
+                )));
 
     macro_rules! retry_or_send {
         ($retry_func: expr) => {
-            if has_retries_remaining {
+            if can_retry {
                 Some($retry_func(request))
             } else {
                 let _ = request.sender.send(Err(err));
@@ -214,16 +242,6 @@ pub(crate) fn choose_response<C>(
     }
 
     request.retry = request.retry.saturating_add(1);
-
-    let sleep_duration = retry_params.wait_time_for_retry(request.retry);
-
-    // A transaction aborted on queuing ran nothing, so it's handled like a single command that got
-    // the error its commands were rejected with. The original error is still the one returned to the user.
-    let actionable_in_transaction = err.actionable_error_in_aborted_transaction();
-    let retry_method =
-        actionable_in_transaction.map_or_else(|| err.retry_method(), ServerError::retry_method);
-    let redirect_node =
-        actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
 
     match (target, retry_method) {
         (_, RetryMethod::ReconnectFromInitialConnections) => {
@@ -251,35 +269,30 @@ pub(crate) fn choose_response<C>(
             let retry = retry_or_send!(|mut request: PendingRequest<C>| {
                 request.cmd.reset_routing();
                 Retry::AfterSleep {
+                    sleep_duration: retry_params.wait_time_for_retry(request.retry),
                     request,
-                    sleep_duration,
                 }
             });
             (retry, PollFlushAction::RebuildSlots { from_epoch: epoch })
         }
 
-        (OperationTarget::Node { address }, RetryMethod::AskRedirect) => {
+        (
+            OperationTarget::Node { .. },
+            method @ (RetryMethod::AskRedirect | RetryMethod::MovedRedirect),
+        ) => {
+            let (redirect, action) = if matches!(method, RetryMethod::MovedRedirect) {
+                (
+                    redirect_target.map(Redirect::Moved),
+                    PollFlushAction::RebuildSlots { from_epoch: epoch },
+                )
+            } else {
+                (redirect_target.map(Redirect::Ask), PollFlushAction::None)
+            };
             let retry = retry_or_send!(|mut request: PendingRequest<C>| {
-                request.cmd.set_redirect(
-                    redirect_node.and_then(|(node, _slot)| {
-                        redirect_address(node, &address).map(Redirect::Ask)
-                    }),
-                );
+                request.cmd.set_redirect(redirect);
                 Retry::Immediately { request }
             });
-            (retry, PollFlushAction::None)
-        }
-
-        (OperationTarget::Node { address }, RetryMethod::MovedRedirect) => {
-            let retry = retry_or_send!(|mut request: PendingRequest<C>| {
-                request
-                    .cmd
-                    .set_redirect(redirect_node.and_then(|(node, _slot)| {
-                        redirect_address(node, &address).map(Redirect::Moved)
-                    }));
-                Retry::Immediately { request }
-            });
-            (retry, PollFlushAction::RebuildSlots { from_epoch: epoch })
+            (retry, action)
         }
 
         (_, RetryMethod::RefreshSlotsAndRetry) => {
@@ -295,7 +308,7 @@ pub(crate) fn choose_response<C>(
         (_, RetryMethod::WaitAndRetry) => (
             retry_or_send!(|request: PendingRequest<C>| {
                 Retry::AfterSleep {
-                    sleep_duration,
+                    sleep_duration: retry_params.wait_time_for_retry(request.retry),
                     request,
                 }
             }),
@@ -412,13 +425,16 @@ mod tests {
             .unwrap_err()
     }
 
-    #[test]
-    fn should_redirect_and_retry_on_ask_error_if_retries_remain() {
+    #[rstest::rstest]
+    fn should_redirect_and_retry_on_ask_error_if_retries_remain(
+        #[values(false, true)] redirects_only: bool,
+    ) {
         let (request, mut receiver) = request_and_receiver(0);
         let err_string = format!("-ASK 123 {ADDRESS}\r\n");
         let err = || single_result(&err_string);
         let result = (OperationTarget::Node { address: ADDRESS }, 0, err());
-        let retry_params = RetryParams::default();
+        let mut retry_params = RetryParams::default();
+        retry_params.redirects_only = redirects_only;
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
@@ -439,13 +455,16 @@ mod tests {
         assert_eq!(next, PollFlushAction::None);
     }
 
-    #[test]
-    fn should_retry_and_refresh_slots_on_move_error_if_retries_remain() {
+    #[rstest::rstest]
+    fn should_retry_and_refresh_slots_on_move_error_if_retries_remain(
+        #[values(false, true)] redirects_only: bool,
+    ) {
         let err_string = format!("-MOVED 123 {ADDRESS}\r\n");
         let err = || single_result(&err_string);
         let (request, mut receiver) = request_and_receiver(0);
         let result = (OperationTarget::Node { address: ADDRESS }, 7, err());
-        let retry_params = RetryParams::default();
+        let mut retry_params = RetryParams::default();
+        retry_params.redirects_only = redirects_only;
         let (retry, next) = choose_response(result, request, &retry_params);
 
         if let Some(super::Retry::Immediately { request, .. }) = retry {
@@ -523,6 +542,122 @@ mod tests {
         let errs = err.into_server_errors().unwrap();
         let expected = aborted_transaction(replies).into_server_errors().unwrap();
         assert_eq!(errs, expected);
+    }
+
+    #[rstest::rstest]
+    fn redirects_only_does_not_replay_a_pipeline_after_moved(#[values(false, true)] atomic: bool) {
+        let reply = format!("-MOVED 123 {ADDRESS}\r\n");
+        let mut retry_params = RetryParams::default();
+        retry_params.redirects_only = true;
+        let (mut request, mut receiver) = request_and_receiver(0);
+        let mut pipeline = crate::pipe();
+        pipeline.cmd("INCR").arg("counter");
+        let response = if atomic {
+            pipeline.atomic();
+            Err(aborted_transaction(std::slice::from_ref(&reply)))
+        } else {
+            Ok(Response::Multiple(vec![
+                parse_redis_value(reply.as_bytes()).unwrap(),
+            ]))
+        };
+        request.cmd = CmdArg::Pipeline {
+            pipeline: Arc::new(pipeline),
+            offset: if atomic { 2 } else { 0 },
+            count: 1,
+            route: InternalSingleNodeRouting::Random,
+        };
+        let (retry, action) = choose_response(
+            (OperationTarget::Node { address: ADDRESS }, 3, response),
+            request,
+            &retry_params,
+        );
+
+        assert!(retry.is_none());
+        assert_eq!(action, PollFlushAction::RebuildSlots { from_epoch: 3 });
+        if atomic {
+            assert_is_aborted_transaction(receiver.try_recv(), &[reply]);
+        } else {
+            assert_eq!(receiver.try_recv(), Ok(Err(to_err(&reply))));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::missing_address("-ASK 123\r\n", 1, PollFlushAction::None)]
+    #[case::invalid_slot("-MOVED 16384 foo:1234\r\n", 1, PollFlushAction::RebuildSlots { from_epoch: 3 })]
+    #[case::zero_budget("-MOVED 123 foo:1234\r\n", 0, PollFlushAction::RebuildSlots { from_epoch: 3 })]
+    fn redirects_only_rejects_unusable_redirects_or_zero_budget(
+        #[case] reply: &str,
+        #[case] budget: u32,
+        #[case] action: PollFlushAction,
+    ) {
+        let mut retry_params = RetryParams::default();
+        retry_params.redirects_only = true;
+        retry_params.number_of_retries = budget;
+        let (request, mut receiver) = request_and_receiver(0);
+        let result = (
+            OperationTarget::Node { address: ADDRESS },
+            3,
+            single_result(reply),
+        );
+
+        let (retry, next) = choose_response(result, request, &retry_params);
+
+        assert!(retry.is_none());
+        assert_eq!(next, action);
+        assert_eq!(receiver.try_recv(), Ok(Err(to_err(reply))));
+    }
+
+    #[test]
+    fn redirects_only_preserves_recovery_without_replay() {
+        use std::io;
+
+        let mut retry_params = RetryParams::default();
+        retry_params.redirects_only = true;
+        let node = || OperationTarget::Node { address: ADDRESS };
+        let disconnect = || io::Error::from(io::ErrorKind::BrokenPipe).into();
+        for (target, error, action) in [
+            (
+                node(),
+                io::Error::from(io::ErrorKind::TimedOut).into(),
+                PollFlushAction::None,
+            ),
+            (
+                node(),
+                disconnect(),
+                PollFlushAction::Reconnect(HashSet::from([ADDRESS])),
+            ),
+            (
+                OperationTarget::NotFound,
+                disconnect(),
+                PollFlushAction::RebuildSlots { from_epoch: 3 },
+            ),
+            (
+                OperationTarget::FanOut,
+                (crate::ErrorKind::ClusterConnectionNotFound, "").into(),
+                PollFlushAction::ReconnectFromInitialConnections,
+            ),
+            (
+                node(),
+                to_err("-READONLY old primary\r\n"),
+                PollFlushAction::RebuildSlots { from_epoch: 3 },
+            ),
+            (
+                node(),
+                to_err("-TRYAGAIN mock error\r\n"),
+                PollFlushAction::None,
+            ),
+        ] {
+            let (request, mut receiver) = request_and_receiver(0);
+            let result = (target, 3, Err(error.clone()));
+
+            let (retry, next) = choose_response(result, request, &retry_params);
+
+            assert!(retry.is_none(), "{error}");
+            assert_eq!(next, action);
+            let received = receiver.try_recv().unwrap().unwrap_err();
+            assert_eq!(received.kind(), error.kind());
+            assert_eq!(received.to_string(), error.to_string());
+        }
     }
 
     #[test]
