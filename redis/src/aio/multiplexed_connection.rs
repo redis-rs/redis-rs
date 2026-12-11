@@ -45,7 +45,7 @@ type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
 enum ErrorOrErrors {
     Errors(Vec<(usize, ServerError)>),
-    // A transmission or ASKING error takes precedence over command replies.
+    // A transmission error takes precedence over command replies.
     FirstError(RedisError),
 }
 
@@ -378,10 +378,7 @@ where
                 expectation,
             } => {
                 if std::mem::take(&mut expectation.asking_prefix) {
-                    if let Err(err) = result.and_then(Value::extract_error) {
-                        *error_or_errors = ErrorOrErrors::FirstError(err);
-                    }
-                    // The prefix is outside the transaction and its command indices.
+                    // The payload can run even if ASKING fails, so its reply determines the result.
                     expectation.skipped_response_count -= 1;
                     self_.in_flight.push_front(entry);
                     return;
@@ -413,13 +410,6 @@ where
                     // The server rejected the subscription command with a single error instead
                     // of with its confirmations, so there's nothing more to wait for.
                     if let Some(output) = entry.output.take() {
-                        let result = match std::mem::replace(
-                            error_or_errors,
-                            ErrorOrErrors::Errors(Vec::new()),
-                        ) {
-                            ErrorOrErrors::FirstError(err) => Err(err),
-                            ErrorOrErrors::Errors(_) => result,
-                        };
                         _ = output.send(result);
                     }
                     return;
@@ -1274,8 +1264,13 @@ mod tests {
     }
 
     #[cfg(feature = "cluster-async")]
+    #[rstest::rstest]
+    #[case::accepted(b"+OK\r\n")]
+    #[case::denied(b"-NOPERM ASKING denied\r\n")]
     #[tokio::test]
-    async fn test_asking_prefix_precedes_multi_and_its_error_keeps_replies_aligned() {
+    async fn test_asking_prefix_precedes_multi_and_preserves_exec_reply(
+        #[case] asking_reply: &[u8],
+    ) {
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
         use tokio_util::codec::FramedRead;
@@ -1296,8 +1291,9 @@ mod tests {
                     crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
                 assert_eq!(args[0], expected);
             }
+            writer.write_all(asking_reply).await.unwrap();
             writer
-                .write_all(b"-NOPERM ASKING denied\r\n+OK\r\n+QUEUED\r\n*1\r\n:42\r\n+PONG\r\n")
+                .write_all(b"+OK\r\n+QUEUED\r\n*1\r\n:42\r\n+PONG\r\n")
                 .await
                 .unwrap();
         };
@@ -1311,7 +1307,7 @@ mod tests {
             other.send_packed_command(&ping),
             server,
         );
-        assert!(result.unwrap_err().to_string().contains("ASKING denied"));
+        assert_eq!(result, Ok(vec![Value::Array(vec![Value::Int(42)])]));
         assert_eq!(pong, Ok(Value::SimpleString("PONG".into())));
     }
 
