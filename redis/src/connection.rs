@@ -47,7 +47,7 @@ use crate::tls::ClientTlsParams;
     all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
     all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
 ))]
-use crate::tls::NativeTlsParams;
+use crate::tls::{NativeTlsParams, validate_tls_conn_params};
 
 // Non-exhaustive to prevent construction outside this crate
 #[derive(Clone, Debug)]
@@ -77,7 +77,7 @@ pub struct TlsConnParams {
 pub(crate) fn create_native_tls_connector_builder(
     insecure: bool,
     tls_params: Option<TlsConnParams>,
-) -> native_tls::TlsConnectorBuilder {
+) -> RedisResult<native_tls::TlsConnectorBuilder> {
     let mut builder = native_tls::TlsConnector::builder();
 
     if insecure {
@@ -85,23 +85,28 @@ pub(crate) fn create_native_tls_connector_builder(
             .danger_accept_invalid_certs(true)
             .danger_accept_invalid_hostnames(true)
             .use_sni(false);
-        return builder;
     }
 
     let Some(tls_params) = tls_params else {
-        return builder;
+        return Ok(builder);
     };
 
-    builder.danger_accept_invalid_hostnames(tls_params.danger_accept_invalid_hostnames);
+    validate_tls_conn_params(&tls_params, insecure)?;
+
+    if !insecure {
+        builder.danger_accept_invalid_hostnames(tls_params.danger_accept_invalid_hostnames);
+    }
 
     let Some(NativeTlsParams {
         identity,
         root_certs,
     }) = tls_params.native_tls_params
     else {
-        return builder;
+        return Ok(builder);
     };
 
+    // Insecure TLS only skips verifying the server, so the client certificate is still
+    // presented, as with rustls.
     if let Some(identity) = identity {
         builder.identity(identity);
     }
@@ -115,7 +120,7 @@ pub(crate) fn create_native_tls_connector_builder(
         }
     }
 
-    builder
+    Ok(builder)
 }
 
 static DEFAULT_PORT: u16 = 6379;
@@ -280,7 +285,11 @@ impl ConnectionAddr {
         }
     }
 
-    #[cfg(feature = "cluster")]
+    #[cfg(any(
+        feature = "cluster",
+        feature = "tls-rustls",
+        feature = "tls-native-tls"
+    ))]
     pub(crate) fn tls_mode(&self) -> Option<TlsMode> {
         match self {
             Self::TcpTls { insecure, .. } => {
@@ -992,7 +1001,7 @@ impl ActualConnection {
                 ref tls_params,
             } => {
                 let tls_connector =
-                    create_native_tls_connector_builder(insecure, tls_params.clone()).build()?;
+                    create_native_tls_connector_builder(insecure, tls_params.clone())?.build()?;
                 let addr = (host.as_str(), port);
                 let tls = match timeout {
                     None => {
@@ -2994,5 +3003,50 @@ mod tls_handshake_tests {
         };
         assert_eq!(result.kind(), ErrorKind::Io);
         assert!(result.to_string().contains("SSL Handshake error"));
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(feature = "tls-native-tls", not(feature = "tls-rustls")),
+        all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
+        all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
+    )
+))]
+mod native_tls_connector_tests {
+    use super::*;
+    use crate::TlsCertificates;
+    use crate::tls::retrieve_tls_certificates;
+    use crate::tls::tests::{
+        assert_root_cert_with_insecure_error, client_only_certificates, root_certificates,
+    };
+
+    fn tls_params(certificates: TlsCertificates) -> Option<TlsConnParams> {
+        Some(retrieve_tls_certificates(&certificates).unwrap())
+    }
+
+    #[test]
+    fn rejects_root_cert_with_insecure_tls() {
+        let params = tls_params(root_certificates());
+        let Err(error) = create_native_tls_connector_builder(true, params) else {
+            panic!("expected a root certificate with insecure TLS to be rejected");
+        };
+        assert_root_cert_with_insecure_error(error);
+    }
+
+    #[test]
+    fn accepts_client_certificate_with_insecure_tls() {
+        create_native_tls_connector_builder(true, tls_params(client_only_certificates())).unwrap();
+    }
+
+    #[test]
+    fn accepts_insecure_tls_without_tls_params() {
+        create_native_tls_connector_builder(true, None).unwrap();
+    }
+
+    #[test]
+    fn accepts_root_cert_with_secure_tls() {
+        create_native_tls_connector_builder(false, tls_params(root_certificates())).unwrap();
     }
 }
