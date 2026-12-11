@@ -2149,6 +2149,86 @@ mod cluster_async {
         assert_eq!(recovered, Ok(Some(123)));
     }
 
+    // The only node the client knows redirects a request and goes away, and the cluster comes back
+    // at an address that only the initial node can name. The slot refresh that the redirect starts
+    // can't reach any node, so the client must rediscover the topology through the initial nodes
+    // instead of retrying that refresh forever.
+    #[test]
+    fn test_async_cluster_failed_slot_refresh_reconnects_to_initial_nodes() {
+        let name = "test_async_cluster_failed_slot_refresh_reconnects_to_initial_nodes";
+
+        // 0: 6380 holds every slot, 1: 6380 is gone and 6381 isn't up, 2: 6381 holds every slot.
+        let phase = Arc::new(atomic::AtomicU8::new(0));
+        let phase_clone = phase.clone();
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(2)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            move |cmd: &[u8], port| {
+                let phase = phase_clone.load(Ordering::SeqCst);
+                let is_up = match port {
+                    // The initial node names the cluster's nodes, and is never one of them.
+                    6379 => true,
+                    6380 => phase == 0,
+                    6381 => phase == 2,
+                    _ => panic!("unexpected port {port}"),
+                };
+                if !is_up {
+                    return Err(Err(broken_pipe_error()));
+                }
+                respond_startup_with_replica_using_config(
+                    name,
+                    cmd,
+                    Some(vec![MockSlotRange {
+                        primary_port: if phase == 2 { 6381 } else { 6380 },
+                        replica_ports: vec![],
+                        slot_range: (0..16383),
+                    }]),
+                )?;
+                match port {
+                    6380 => {
+                        // The last reply of 6380.
+                        phase_clone.store(1, Ordering::SeqCst);
+                        Err(parse_redis_value(
+                            format!("-MOVED 123 {name}:6381\r\n").as_bytes(),
+                        ))
+                    }
+                    6381 => Err(Ok(redis_value!("123"))),
+                    _ => panic!("the initial node got a command that isn't part of connecting"),
+                }
+            },
+        );
+
+        let recovered = runtime.block_on(async move {
+            let get = |mut connection: ClusterConnection<MockConnection>| async move {
+                cmd("GET")
+                    .arg("test")
+                    .query_async::<Option<i32>>(&mut connection)
+                    .await
+            };
+            get(connection.clone()).await.unwrap_err();
+
+            phase.store(2, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(value) = get(connection.clone()).await {
+                        return value;
+                    }
+                }
+            })
+            .await
+        });
+        assert_eq!(recovered, Ok(Some(123)));
+    }
+
     fn test_async_cluster_fan_out(
         name: &'static str,
         command: &'static str,
