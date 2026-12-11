@@ -97,7 +97,7 @@
 //! }
 //! ```
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt,
     future::Future,
     io,
@@ -1002,12 +1002,13 @@ where
         {
             let mut guard = self.conn_lock.lock().unwrap();
             // `reconnect_loop` may have installed and resubscribed a connection meanwhile.
-            if let Some(ConnState::Connected(existing)) = guard.0.get(addr) {
+            let entry = guard.0.entry(addr.clone());
+            if let Entry::Occupied(occupied) = &entry
+                && let ConnState::Connected(existing) = occupied.get()
+            {
                 return Ok(existing.clone());
             }
-            guard
-                .0
-                .insert(addr.clone(), ConnState::Connected(conn.clone()));
+            entry.insert_entry(ConnState::Connected(conn.clone()));
         }
         self.resubscribe_node(addr);
         Ok(conn)
@@ -1239,21 +1240,23 @@ where
         attempts += 1;
         let prev = {
             let mut guard = core.conn_lock.lock().unwrap();
-            if matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
-                break;
+            let (connections, slots) = &mut *guard;
+            let give_up = || {
+                core.cluster_params
+                    .max_connection_attempts
+                    .is_some_and(|max| max.get() < attempts)
+                    || !slots.addresses_for_all_nodes().contains(&addr)
+            };
+            match connections.entry(addr.clone()) {
+                Entry::Occupied(entry) if matches!(entry.get(), ConnState::Connected(_)) => break,
+                Entry::Occupied(entry) if give_up() => {
+                    entry.remove();
+                    break;
+                }
+                Entry::Vacant(_) if give_up() => break,
+                Entry::Occupied(entry) => entry.get().connected_or_reconnecting(),
+                Entry::Vacant(_) => None,
             }
-            let out_of_attempts = core
-                .cluster_params
-                .max_connection_attempts
-                .is_some_and(|max| max.get() < attempts);
-            if out_of_attempts || !guard.1.addresses_for_all_nodes().contains(&addr) {
-                guard.0.remove(&addr);
-                break;
-            }
-            guard
-                .0
-                .get(&addr)
-                .and_then(ConnState::connected_or_reconnecting)
         };
 
         match get_or_create_conn(
@@ -1268,14 +1271,19 @@ where
             Ok(conn) => {
                 let newly_installed = {
                     let mut guard = core.conn_lock.lock().unwrap();
-                    // A refresh may have dropped the node while it was connecting.
-                    let in_topology = guard.1.addresses_for_all_nodes().contains(&addr);
-
-                    if !in_topology || matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
-                        false
-                    } else {
-                        guard.0.insert(addr.clone(), ConnState::Connected(conn));
-                        true
+                    let (connections, slots) = &mut *guard;
+                    match connections.entry(addr.clone()) {
+                        Entry::Occupied(entry)
+                            if matches!(entry.get(), ConnState::Connected(_)) =>
+                        {
+                            false
+                        }
+                        // A refresh may have dropped the node while it was connecting.
+                        _ if !slots.addresses_for_all_nodes().contains(&addr) => false,
+                        entry => {
+                            entry.insert_entry(ConnState::Connected(conn));
+                            true
+                        }
                     }
                 };
 
