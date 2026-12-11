@@ -2077,6 +2077,82 @@ mod cluster_async {
         assert_eq!(misrouted.load(Ordering::SeqCst), 0);
     }
 
+    // A slot refresh that moves every slot to an unreachable node leaves the client without
+    // connections. A MOVED reply that arrives after that starts a slot refresh with nothing to
+    // query, so the client must rediscover the topology through the initial nodes instead of
+    // retrying that refresh forever.
+    #[test]
+    fn test_async_cluster_slot_refresh_without_connections_reconnects_to_initial_nodes() {
+        let name =
+            "test_async_cluster_slot_refresh_without_connections_reconnects_to_initial_nodes";
+
+        // 0: healthy, 1: every slot moved to the unreachable 6380, 2: healed.
+        let phase = Arc::new(atomic::AtomicU8::new(0));
+        let phase_clone = phase.clone();
+        // The second GET replies late, after the first one's refresh removed every connection.
+        let gets = atomic::AtomicUsize::new(0);
+        add_mock_delay(name, move |cmd, _| {
+            if contains_slice(cmd, b"GET") && gets.fetch_add(1, Ordering::SeqCst) == 1 {
+                Duration::from_millis(100)
+            } else {
+                Duration::ZERO
+            }
+        });
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(2)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            move |cmd: &[u8], port| {
+                if port == 6380 {
+                    return Err(Err(broken_pipe_error()));
+                }
+                let phase = phase_clone.load(Ordering::SeqCst);
+                if phase == 1 && contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    return Err(Ok(redis_value!([[0, 16383, [name, 6380]]])));
+                }
+                respond_startup(name, cmd)?;
+                if phase < 2 {
+                    phase_clone.store(1, Ordering::SeqCst);
+                    return Err(parse_redis_value(
+                        format!("-MOVED 123 {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(redis_value!("123")))
+            },
+        );
+
+        let recovered = runtime.block_on(async move {
+            let get = |mut connection: ClusterConnection<MockConnection>| async move {
+                cmd("GET")
+                    .arg("test")
+                    .query_async::<Option<i32>>(&mut connection)
+                    .await
+            };
+            let (first, second) =
+                future::join(get(connection.clone()), get(connection.clone())).await;
+            assert!(first.is_err() && second.is_err());
+
+            phase.store(2, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(value) = get(connection.clone()).await {
+                        return value;
+                    }
+                }
+            })
+            .await
+        });
+        assert_eq!(recovered, Ok(Some(123)));
+    }
+
     fn test_async_cluster_fan_out(
         name: &'static str,
         command: &'static str,
