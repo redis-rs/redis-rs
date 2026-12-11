@@ -1809,7 +1809,9 @@ impl SentinelClientBuilder {
 #[cfg(all(test, any(feature = "tls-rustls", feature = "tls-native-tls")))]
 mod tls_tests {
     use super::*;
-    use crate::tls::tests::{assert_root_cert_with_insecure_error, root_certificates};
+    use crate::tls::tests::{
+        assert_root_cert_with_insecure_error, client_only_certificates, root_certificates,
+    };
 
     const SECURE_SENTINEL: &str = "rediss://127.0.0.1:26379/";
     const INSECURE_SENTINEL: &str = "rediss://127.0.0.1:26379/#insecure";
@@ -1880,19 +1882,6 @@ mod tls_tests {
             .create_connection_info("127.0.0.1".into(), 6379, &client.sentinel.certs)
             .unwrap();
         assert_eq!(redis.addr.tls_mode(), Some(TlsMode::Secure));
-    }
-
-    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-    fn client_only_certificates() -> TlsCertificates {
-        // Throwaway key; the certificate is the test CA, as only parsing is exercised.
-        let cert = root_certificates().root_cert.unwrap();
-        let key = b"-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbtVYWH5jhQ0nf5tK
-e8+VLvStjfAFjDGMhHEuKC/5f/6hRANCAAQ5B55DH0vRCPtGF9OpsEIq8km715WA
-0lsmfj7S/l7qg0hqXF9Z4rGz2K5uFrdQ2LHAa/FnXNSCFZizYCotxhHf
------END PRIVATE KEY-----
-";
-        TlsCertificates::new().client_tls_config(crate::ClientTlsConfig::new(cert, key.to_vec()))
     }
 
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
