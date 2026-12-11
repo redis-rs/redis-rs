@@ -21,7 +21,7 @@ use redis::{RedisFuture, aio, cluster_async};
 use futures::future;
 
 #[cfg(feature = "cluster-async")]
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::watch};
 
 type Handler = Arc<dyn Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync>;
 
@@ -40,6 +40,24 @@ pub fn add_mock_delay(id: &str, delay: impl Fn(&[u8], u16) -> Duration + Send + 
         .write()
         .unwrap()
         .insert(id.to_string(), Arc::new(delay));
+}
+
+#[cfg(feature = "cluster-async")]
+type ReplyHold = Arc<dyn Fn(&[u8], u16) -> Option<watch::Receiver<bool>> + Send + Sync>;
+
+#[cfg(feature = "cluster-async")]
+static REPLY_HOLDS: LazyLock<RwLock<HashMap<String, ReplyHold>>> = LazyLock::new(Default::default);
+
+/// Holds each reply that `hold` returns a receiver for until the receiver sees `true`.
+#[cfg(feature = "cluster-async")]
+pub fn add_mock_hold(
+    id: &str,
+    hold: impl Fn(&[u8], u16) -> Option<watch::Receiver<bool>> + Send + Sync + 'static,
+) {
+    REPLY_HOLDS
+        .write()
+        .unwrap()
+        .insert(id.to_string(), Arc::new(hold));
 }
 
 #[derive(Clone)]
@@ -262,10 +280,18 @@ impl aio::ConnectionLike for MockConnection {
             .unwrap()
             .get(&self.id)
             .map(|delay| delay(&cmd.get_packed_command(), self.port));
+        let hold = REPLY_HOLDS
+            .read()
+            .unwrap()
+            .get(&self.id)
+            .and_then(|hold| hold(&cmd.get_packed_command(), self.port));
         let result = self.execute_cmd(cmd);
         Box::pin(async move {
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
+            }
+            if let Some(mut hold) = hold {
+                hold.wait_for(|&released| released).await.unwrap();
             }
             result
         })
@@ -356,6 +382,8 @@ impl Drop for RemoveHandler {
             HANDLERS.write().unwrap().remove(id);
             #[cfg(feature = "cluster-async")]
             REPLY_DELAYS.write().unwrap().remove(id);
+            #[cfg(feature = "cluster-async")]
+            REPLY_HOLDS.write().unwrap().remove(id);
         }
     }
 }

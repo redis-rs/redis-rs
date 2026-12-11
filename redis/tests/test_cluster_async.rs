@@ -46,7 +46,10 @@ mod cluster_async {
 
     use rstest::rstest;
     use test_macros::async_test;
-    use tokio::{join, sync::mpsc::UnboundedReceiver};
+    use tokio::{
+        join,
+        sync::{Notify, mpsc::UnboundedReceiver, watch},
+    };
 
     use crate::support::*;
 
@@ -4766,12 +4769,14 @@ mod cluster_async {
             Err(Ok(Value::Int(port.into())))
         });
         // The reconnect to 6380 is still checking its connection when the refresh drops 6380.
-        add_mock_delay(name, |cmd, port| {
-            if port == 6380 && is_connection_check(cmd) {
-                Duration::from_millis(300)
-            } else {
-                Duration::ZERO
-            }
+        let (release, held) = watch::channel(false);
+        let check_held = Arc::new(Notify::new());
+        let check_held_mock = check_held.clone();
+        add_mock_hold(name, move |cmd, port| {
+            (port == 6380 && is_connection_check(cmd)).then(|| {
+                check_held_mock.notify_one();
+                held.clone()
+            })
         });
 
         let ports = runtime.block_on(async {
@@ -4780,13 +4785,21 @@ mod cluster_async {
                 .query_async::<Value>(&mut connection)
                 .await
                 .unwrap();
+            check_held.notified().await;
             left_topology.store(true, Ordering::SeqCst);
             cmd("GET")
                 .arg("{bar}")
                 .query_async::<Value>(&mut connection)
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // New requests are dispatched only once the refresh has completed.
+            cmd("GET")
+                .arg("{bar}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            // The connection polls the reconnect, which now finishes, before it routes these.
+            release.send(true).unwrap();
 
             // Each of these picks a node at random, so a restored 6380 shows up in about half.
             let mut ports = Vec::new();
@@ -4850,16 +4863,16 @@ mod cluster_async {
             },
         );
         // The ASK below connects to 6380 while the reconnect's new connection is being checked.
+        let (release, held) = watch::channel(false);
+        let check_held = Arc::new(Notify::new());
+        let check_held_mock = check_held.clone();
         let checks = AtomicU32::new(0);
-        add_mock_delay(name, move |cmd, port| {
-            if port == 6380
-                && is_connection_check(cmd)
-                && checks.fetch_add(1, Ordering::SeqCst) == 1
-            {
-                Duration::from_millis(300)
-            } else {
-                Duration::ZERO
-            }
+        add_mock_hold(name, move |cmd, port| {
+            (port == 6380 && is_connection_check(cmd) && checks.fetch_add(1, Ordering::SeqCst) == 1)
+                .then(|| {
+                    check_held_mock.notify_one();
+                    held.clone()
+                })
         });
 
         let (asked, after) = runtime.block_on(async {
@@ -4868,12 +4881,14 @@ mod cluster_async {
                 .query_async::<Value>(&mut connection)
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            check_held.notified().await;
             let asked = cmd("GET")
                 .arg("{bar}")
                 .query_async::<Value>(&mut connection)
                 .await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            release.send(true).unwrap();
+            // The failed attempt is followed by a 50 ms backoff, and only then does the loop give up.
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let after = cmd("GET")
                 .arg("{foo}")
                 .query_async::<Value>(&mut connection)
