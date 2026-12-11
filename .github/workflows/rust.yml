@@ -489,3 +489,18 @@ jobs:
         uses: ./.github/actions/lint-and-check
         with:
           rust-toolchain: stable
+
+  # The one check for rulesets to require, so the required list doesn't need updating whenever a
+  # job or matrix entry changes. Skipped jobs count as passing: `examples` and `windows-build` only
+  # run on PRs and in the merge queue. `benchmark` is left out, since it compares against the base
+  # branch rather than checking this change.
+  ci-success:
+    if: ${{ always() }}
+    needs: [lint, build-and-test, examples, flag-frenzy, windows-build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail if any job failed or was cancelled
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          echo '${{ toJSON(needs) }}'
+          exit 1
