@@ -184,12 +184,12 @@ impl Default for RetryParams {
 
 /// Exclusive upper bound (ms) for [`RetryParams::wait_time_for_retry`] jitter; see [`ClusterClientBuilder::retry_wait_formula`].
 ///
-/// The result is always strictly greater than `min_wait` so the half-open jitter range is never empty
-/// (e.g. when `max_retry_wait == min_retry_wait`, or when the clamp would otherwise equal `min_wait`).
+/// The bound stays above `min_wait` unless it saturates at `u64::MAX`.
 fn cluster_retry_wait_upper_ms(base_wait: u64, min_wait: u64, max_wait: u64) -> u64 {
-    let capped = base_wait.max(min_wait + 1).min(max_wait);
+    let min_upper = min_wait.saturating_add(1);
+    let capped = base_wait.max(min_upper).min(max_wait);
     if capped <= min_wait {
-        min_wait.saturating_add(1)
+        min_upper
     } else {
         capped
     }
@@ -197,10 +197,14 @@ fn cluster_retry_wait_upper_ms(base_wait: u64, min_wait: u64, max_wait: u64) -> 
 
 impl RetryParams {
     pub(crate) fn wait_time_for_retry(&self, retry: u32) -> Duration {
-        let base_wait = self.exponent_base.pow(retry) * self.factor;
+        let base_wait = self
+            .exponent_base
+            .saturating_pow(retry)
+            .saturating_mul(self.factor);
         let clamped_wait =
             cluster_retry_wait_upper_ms(base_wait, self.min_wait_time, self.max_wait_time);
-        let jittered_wait = rand::rng().random_range(self.min_wait_time..clamped_wait);
+        let jitter_upper = clamped_wait.saturating_sub(1).max(self.min_wait_time);
+        let jittered_wait = rand::rng().random_range(self.min_wait_time..=jitter_upper);
         Duration::from_millis(jittered_wait)
     }
 }
@@ -1399,5 +1403,31 @@ mod tests {
             factor: 10,
         };
         let _ = p.wait_time_for_retry(0);
+    }
+
+    #[rstest::rstest]
+    fn cluster_retry_wait_time_caps_large_attempts(#[values(61, 64)] attempt: u32) {
+        let p = super::RetryParams {
+            min_wait_time: 10,
+            max_wait_time: 11,
+            ..Default::default()
+        };
+        assert_eq!(
+            p.wait_time_for_retry(attempt),
+            std::time::Duration::from_millis(10)
+        );
+    }
+
+    #[test]
+    fn cluster_retry_wait_time_accepts_maximum_minimum() {
+        let p = super::RetryParams {
+            min_wait_time: u64::MAX,
+            max_wait_time: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            p.wait_time_for_retry(1),
+            std::time::Duration::from_millis(u64::MAX)
+        );
     }
 }
