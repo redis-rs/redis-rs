@@ -46,7 +46,10 @@ mod cluster_async {
 
     use rstest::rstest;
     use test_macros::async_test;
-    use tokio::{join, sync::mpsc::UnboundedReceiver};
+    use tokio::{
+        join,
+        sync::{Notify, mpsc::UnboundedReceiver, watch},
+    };
 
     use crate::support::*;
 
@@ -4811,5 +4814,164 @@ mod cluster_async {
         assert_eq!(refresh, Ok(Value::Okay));
         assert_eq!(after, Ok(Value::Okay));
         assert_eq!(slot_refreshes.load(Ordering::SeqCst) - startup_refreshes, 1);
+    }
+
+    #[test]
+    fn test_async_cluster_reconnect_does_not_restore_a_node_that_left_the_topology() {
+        let name = "test_async_cluster_reconnect_does_not_restore_a_node_that_left_the_topology";
+        let left_topology = Arc::new(AtomicBool::new(false));
+        let left_topology_handler = left_topology.clone();
+        let broke = AtomicBool::new(false);
+        let moved = AtomicBool::new(false);
+        let MockEnv {
+            async_connection: mut connection,
+            handler: _handler,
+            runtime,
+            ..
+        } = MockEnv::new(name, move |cmd: &[u8], port| {
+            if left_topology_handler.load(Ordering::SeqCst) {
+                respond_startup(name, cmd)?;
+            }
+            respond_startup_two_nodes(name, cmd)?;
+            if port == 6380 && contains_slice(cmd, b"{foo}") && !broke.swap(true, Ordering::SeqCst)
+            {
+                return Err(Err(broken_pipe_error()));
+            }
+            if contains_slice(cmd, b"{bar}") && !moved.swap(true, Ordering::SeqCst) {
+                return Err(parse_redis_value(
+                    format!("-MOVED 5061 {name}:6379\r\n").as_bytes(),
+                ));
+            }
+            Err(Ok(Value::Int(port.into())))
+        });
+        // The reconnect to 6380 is still checking its connection when the refresh drops 6380.
+        let (release, held) = watch::channel(false);
+        let check_held = Arc::new(Notify::new());
+        let check_held_mock = check_held.clone();
+        add_mock_hold(name, move |cmd, port| {
+            (port == 6380 && is_connection_check(cmd)).then(|| {
+                check_held_mock.notify_one();
+                held.clone()
+            })
+        });
+
+        let ports = runtime.block_on(async {
+            cmd("GET")
+                .arg("{foo}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            check_held.notified().await;
+            left_topology.store(true, Ordering::SeqCst);
+            cmd("GET")
+                .arg("{bar}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            // New requests are dispatched only once the refresh has completed.
+            cmd("GET")
+                .arg("{bar}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            // The connection polls the reconnect, which now finishes, before it routes these.
+            release.send(true).unwrap();
+
+            // Each of these picks a node at random, so a restored 6380 shows up in about half.
+            let mut ports = Vec::new();
+            for _ in 0..20 {
+                ports.push(
+                    connection
+                        .route_command(
+                            cmd("ECHO").arg("random").clone(),
+                            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
+            ports
+        });
+        assert_eq!(ports, vec![Value::Int(6379); 20]);
+    }
+
+    #[test]
+    fn test_async_cluster_reconnect_out_of_attempts_keeps_a_connection_a_redirect_installed() {
+        let name =
+            "test_async_cluster_reconnect_out_of_attempts_keeps_a_connection_a_redirect_installed";
+        let broke = AtomicBool::new(false);
+        let failed_checks = AtomicU32::new(0);
+        let asked = AtomicBool::new(false);
+        let MockEnv {
+            async_connection: mut connection,
+            handler: _handler,
+            runtime,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .max_connection_attempts(NonZeroUsize::new(1).unwrap()),
+            name,
+            move |cmd: &[u8], port| {
+                // The reconnect's only attempt fails: both the old and the new connection's checks.
+                if port == 6380
+                    && is_connection_check(cmd)
+                    && broke.load(Ordering::SeqCst)
+                    && failed_checks.fetch_add(1, Ordering::SeqCst) < 2
+                {
+                    return Err(Err(broken_pipe_error()));
+                }
+                respond_startup_two_nodes(name, cmd)?;
+                if port == 6380
+                    && contains_slice(cmd, b"{foo}")
+                    && !broke.swap(true, Ordering::SeqCst)
+                {
+                    return Err(Err(broken_pipe_error()));
+                }
+                if port == 6379
+                    && contains_slice(cmd, b"{bar}")
+                    && !asked.swap(true, Ordering::SeqCst)
+                {
+                    return Err(parse_redis_value(
+                        format!("-ASK 5061 {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::Int(port.into())))
+            },
+        );
+        // The ASK below connects to 6380 while the reconnect's new connection is being checked.
+        let (release, held) = watch::channel(false);
+        let check_held = Arc::new(Notify::new());
+        let check_held_mock = check_held.clone();
+        let checks = AtomicU32::new(0);
+        add_mock_hold(name, move |cmd, port| {
+            (port == 6380 && is_connection_check(cmd) && checks.fetch_add(1, Ordering::SeqCst) == 1)
+                .then(|| {
+                    check_held_mock.notify_one();
+                    held.clone()
+                })
+        });
+
+        let (asked, after) = runtime.block_on(async {
+            cmd("GET")
+                .arg("{foo}")
+                .query_async::<Value>(&mut connection)
+                .await
+                .unwrap();
+            check_held.notified().await;
+            let asked = cmd("GET")
+                .arg("{bar}")
+                .query_async::<Value>(&mut connection)
+                .await;
+            release.send(true).unwrap();
+            // The failed attempt is followed by a 50 ms backoff, and only then does the loop give up.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let after = cmd("GET")
+                .arg("{foo}")
+                .query_async::<Value>(&mut connection)
+                .await;
+            (asked, after)
+        });
+        assert_eq!(asked, Ok(Value::Int(6380)));
+        assert_eq!(after, Ok(Value::Int(6380)));
     }
 }
