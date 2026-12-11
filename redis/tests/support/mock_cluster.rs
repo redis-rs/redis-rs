@@ -282,16 +282,20 @@ impl aio::ConnectionLike for MockConnection {
         _count: usize,
     ) -> RedisFuture<'a, Vec<Value>> {
         let asking = redis::cmd("ASKING");
-        let prefix_reply = (offset > 0
+        if offset > 0
             && pipeline
                 .get_packed_pipeline()
-                .starts_with(&asking.get_packed_command()))
-        .then(|| self.execute_cmd(&asking).and_then(Value::extract_error));
-        let result = pipeline
-            .cmd_iter()
-            .map(|cmd| self.execute_cmd(&cmd.to_cmd()))
-            .collect();
-        Box::pin(future::ready(prefix_reply.transpose().and(result)))
+                .starts_with(&asking.get_packed_command())
+            && let Err(err) = self.execute_cmd(&asking)
+        {
+            return Box::pin(future::ready(Err(err)));
+        }
+        Box::pin(future::ready(
+            pipeline
+                .cmd_iter()
+                .map(|cmd| self.execute_cmd(&cmd.to_cmd()))
+                .collect(),
+        ))
     }
 
     fn get_db(&self) -> i64 {

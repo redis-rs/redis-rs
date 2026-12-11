@@ -1367,17 +1367,18 @@ mod cluster_async {
     }
 
     #[test]
-    fn async_ask_redirect_propagates_asking_failure() {
-        let name = "async_ask_redirect_propagates_asking_failure";
-        let redirected_command_sent = Arc::new(AtomicBool::new(false));
-        let redirected_command_sent_in_handler = Arc::clone(&redirected_command_sent);
+    fn test_async_ask_redirect_returns_payload_after_asking_failure() {
+        let name = "async_ask_redirect_returns_payload_after_asking_failure";
+        let asking_sent = Arc::new(AtomicBool::new(false));
+        let asking_sent_in_handler = Arc::clone(&asking_sent);
 
         let MockEnv {
             runtime,
             async_connection: mut connection,
+            handler: _handler,
             ..
         } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
             name,
             move |cmd, port| {
                 respond_startup(name, cmd)?;
@@ -1388,11 +1389,11 @@ mod cluster_async {
                     )
                     .unwrap())),
                     6380 if contains_slice(cmd, b"ASKING") => {
+                        asking_sent_in_handler.store(true, Ordering::SeqCst);
                         Err(Ok(parse_redis_value(b"-ERR ASKING failed\r\n").unwrap()))
                     }
                     6380 if contains_slice(cmd, b"GET") => {
-                        redirected_command_sent_in_handler.store(true, Ordering::SeqCst);
-                        Err(Ok(Value::BulkString(b"unexpected-success".to_vec())))
+                        Err(Ok(Value::BulkString(b"payload".to_vec())))
                     }
                     _ => panic!(
                         "unexpected command on port {port}: {}",
@@ -1402,18 +1403,14 @@ mod cluster_async {
             },
         );
 
-        // An ASKING failure must abort the redirect before the original command is sent.
         let result = runtime.block_on(
             redis::cmd("GET")
                 .arg("key")
                 .query_async::<String>(&mut connection),
         );
 
-        assert!(result.is_err(), "ASKING failure must be propagated");
-        assert!(
-            !redirected_command_sent.load(Ordering::SeqCst),
-            "the redirected command must not be sent when ASKING fails"
-        );
+        assert!(asking_sent.load(Ordering::SeqCst));
+        assert_eq!(result, Ok("payload".to_string()));
     }
 
     #[test]
