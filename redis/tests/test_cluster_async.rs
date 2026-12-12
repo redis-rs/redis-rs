@@ -958,24 +958,27 @@ mod cluster_async {
         assert_eq!(value, Ok(Some(123)));
     }
 
-    #[test]
-    fn test_async_cluster_readonly_error_refreshes_slots_and_retries() {
-        // Simulates a failover: a write lands on a node that has been demoted to a replica,
-        // which returns READONLY. The client should refresh its (stale) slot map and retry
-        // against the slot's new owner, rather than surfacing the error.
-        let name = "readonly_refreshes_slots";
-
+    #[rstest]
+    #[case::default("readonly_refreshes_slots", false)]
+    #[case::redirects_only("redirects_only_refreshes_slots", true)]
+    fn test_async_cluster_readonly_error_refreshes_slots(
+        #[case] name: &'static str,
+        #[case] redirects_only: bool,
+    ) {
+        // A write to a demoted primary triggers a slot refresh under either retry policy.
         let requests = atomic::AtomicUsize::new(0);
         let started = atomic::AtomicBool::new(false);
         let refreshed = Arc::new(atomic::AtomicBool::new(false));
         let refreshed_clone = refreshed.clone();
+        let builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retry_redirects_only(redirects_only);
 
         let MockEnv {
             runtime,
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = MockEnv::new(name, move |cmd: &[u8], port| {
+        } = MockEnv::with_client_builder(builder, name, move |cmd: &[u8], port| {
             if !started.load(atomic::Ordering::SeqCst) {
                 respond_startup(name, cmd)?;
             }
@@ -1004,7 +1007,7 @@ mod cluster_async {
                         // After refreshing, the slot's owner is the newly promoted primary.
                         assert_eq!(port, 6380);
                         assert!(
-                            contains_slice(cmd, b"SET"),
+                            contains_slice(cmd, if redirects_only { b"GET" } else { b"SET" }),
                             "{:?}",
                             std::str::from_utf8(cmd)
                         );
@@ -1014,12 +1017,22 @@ mod cluster_async {
             }
         });
 
-        let value = runtime.block_on(
-            cmd("SET")
+        let value = runtime.block_on(async {
+            let write = cmd("SET")
                 .arg("test")
                 .arg("value")
-                .query_async::<Value>(&mut connection),
-        );
+                .query_async::<Value>(&mut connection)
+                .await;
+            if redirects_only {
+                assert_matches!(write, Err(err) if err.kind() == ServerErrorKind::ReadOnly.into());
+                cmd("GET")
+                    .arg("test")
+                    .query_async::<Value>(&mut connection)
+                    .await
+            } else {
+                write
+            }
+        });
 
         assert_eq!(value, Ok(Value::Okay));
         assert!(
@@ -1311,10 +1324,101 @@ mod cluster_async {
         assert_eq!(value, Ok(Some(123)));
     }
 
-    #[test]
-    fn test_async_cluster_redirect_without_host() {
+    #[rstest]
+    #[case::timeout("redirect_only_timeout", std::io::ErrorKind::TimedOut, true, false)]
+    #[case::disconnect(
+        "redirect_only_disconnect",
+        std::io::ErrorKind::BrokenPipe,
+        true,
+        false
+    )]
+    #[case::fanout("redirect_only_fanout", std::io::ErrorKind::TimedOut, true, true)]
+    #[case::default("default_timeout_replays", std::io::ErrorKind::TimedOut, false, false)]
+    fn test_async_cluster_redirect_only_ambiguous_error(
+        #[case] name: &'static str,
+        #[case] failure: std::io::ErrorKind,
+        #[case] redirects_only: bool,
+        #[case] fanout: bool,
+    ) {
+        let executions = Arc::new(AtomicU32::new(0));
+        let repairs = Arc::new(AtomicU32::new(0));
+        let mut builder = ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1);
+        if redirects_only {
+            builder = builder.retry_redirects_only(true);
+        }
+        let MockEnv {
+            async_connection: mut connection,
+            handler: _handler,
+            runtime,
+            ..
+        } = MockEnv::with_client_builder(builder, name, {
+            let executions = executions.clone();
+            let repairs = repairs.clone();
+            move |command, _| {
+                if is_connection_check(command) && executions.load(Ordering::SeqCst) != 0 {
+                    repairs.fetch_add(1, Ordering::SeqCst);
+                }
+                respond_startup(name, command)?;
+                if contains_slice(command, b"INCR") {
+                    let count = executions.fetch_add(1, Ordering::SeqCst);
+                    return if count == 0 {
+                        Err(Err(std::io::Error::from(failure).into()))
+                    } else {
+                        Err(Ok(Value::Int(i64::from(count + 1))))
+                    };
+                }
+                assert!(contains_slice(command, b"GET"));
+                Err(Ok(Value::Int(i64::from(executions.load(Ordering::SeqCst)))))
+            }
+        });
+
+        runtime.block_on(async {
+            let mut mutation = cmd("INCR");
+            mutation.arg("counter");
+            let result = if fanout {
+                connection
+                    .route_command(
+                        mutation,
+                        RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
+                    )
+                    .await
+            } else {
+                mutation.query_async::<Value>(&mut connection).await
+            };
+            if redirects_only {
+                let error = result.unwrap_err();
+                if failure == std::io::ErrorKind::TimedOut {
+                    assert!(error.is_timeout(), "{error}");
+                } else {
+                    assert!(error.is_connection_dropped(), "{error}");
+                }
+                assert_eq!(executions.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    cmd("GET")
+                        .arg("counter")
+                        .query_async::<i64>(&mut connection)
+                        .await,
+                    Ok(1)
+                );
+            } else {
+                assert_eq!(result, Ok(Value::Int(2)));
+                assert_eq!(executions.load(Ordering::SeqCst), 2);
+            }
+        });
+        assert_eq!(
+            repairs.load(Ordering::SeqCst),
+            u32::from(failure == std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[rstest]
+    #[case::default("test_async_cluster_redirect_without_host", false)]
+    #[case::redirects_only("redirects_only_without_host", true)]
+    fn test_async_cluster_redirect_without_host(
+        #[case] name: &'static str,
+        #[case] redirects_only: bool,
+    ) {
         for redirect in ["ASK", "MOVED"] {
-            let name = "test_async_cluster_redirect_without_host";
             let requests_to_origin = Arc::new(AtomicI32::new(0));
             let asking = Arc::new(AtomicI32::new(0));
             let MockEnv {
@@ -1323,7 +1427,8 @@ mod cluster_async {
                 runtime,
                 ..
             } = MockEnv::with_client_builder(
-                ClusterClient::builder(vec![&*format!("redis://{name}")]),
+                ClusterClient::builder(vec![&*format!("redis://{name}")])
+                    .retry_redirects_only(redirects_only),
                 name,
                 {
                     let requests_to_origin = requests_to_origin.clone();
