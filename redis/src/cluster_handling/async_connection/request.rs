@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
-use crate::errors::{RetryMethod, ServerError};
+use crate::errors::{RetryMethod, ServerError, ServerErrorKind};
 use crate::{
-    Cmd, RedisResult, cluster_async::OperationTarget, cluster_handling::NodeAddress,
+    Cmd, ErrorKind, RedisResult, cluster_async::OperationTarget, cluster_handling::NodeAddress,
     cluster_handling::client::RetryParams, cluster_handling::redirect_address,
     cluster_routing::Redirect,
 };
@@ -149,6 +149,7 @@ impl ResultExpectation {
 
 pub(super) struct PendingRequest<C> {
     pub(super) retry: u32,
+    pub(super) ask_fallback_target: Option<NodeAddress>,
     pub(super) sender: ResultExpectation,
     pub(super) cmd: CmdArg<C>,
 }
@@ -200,7 +201,23 @@ pub(crate) fn choose_response<C>(
         Err(err) => err,
     };
 
-    let has_retries_remaining = request.retry < retry_params.number_of_retries;
+    // A transaction aborted on queuing ran nothing, so it's handled like a single command that got
+    // the error its commands were rejected with. The original error is still the one returned to the user.
+    let actionable_in_transaction = err.actionable_error_in_aborted_transaction();
+    let retry_method =
+        actionable_in_transaction.map_or_else(|| err.retry_method(), ServerError::retry_method);
+    let redirect_node =
+        actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
+
+    // A redirect from the fallback back to the importer uses the retry already in progress.
+    let returns_to_ask_target = match (&target, request.ask_fallback_target.take(), redirect_node) {
+        (OperationTarget::Node { address }, Some(ask_target), Some((node, _))) => {
+            address != &ask_target && redirect_address(node, address) == Some(ask_target)
+        }
+        _ => false,
+    };
+    let has_retries_remaining =
+        returns_to_ask_target || request.retry < retry_params.number_of_retries;
 
     macro_rules! retry_or_send {
         ($retry_func: expr) => {
@@ -213,17 +230,11 @@ pub(crate) fn choose_response<C>(
         };
     }
 
-    request.retry = request.retry.saturating_add(1);
+    if !returns_to_ask_target {
+        request.retry = request.retry.saturating_add(1);
+    }
 
     let sleep_duration = retry_params.wait_time_for_retry(request.retry);
-
-    // A transaction aborted on queuing ran nothing, so it's handled like a single command that got
-    // the error its commands were rejected with. The original error is still the one returned to the user.
-    let actionable_in_transaction = err.actionable_error_in_aborted_transaction();
-    let retry_method =
-        actionable_in_transaction.map_or_else(|| err.retry_method(), ServerError::retry_method);
-    let redirect_node =
-        actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
 
     match (target, retry_method) {
         (_, RetryMethod::ReconnectFromInitialConnections) => {
@@ -293,7 +304,23 @@ pub(crate) fn choose_response<C>(
         }
 
         (_, RetryMethod::WaitAndRetry) => (
-            retry_or_send!(|request: PendingRequest<C>| {
+            retry_or_send!(|mut request: PendingRequest<C>| {
+                if let (
+                    ErrorKind::Server(ServerErrorKind::ClusterDown),
+                    CmdArg::Cmd {
+                        routing:
+                            InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Redirect {
+                                redirect: Redirect::Ask(address),
+                                ..
+                            }),
+                        ..
+                    },
+                ) = (err.kind(), &request.cmd)
+                {
+                    // The slot owner may serve the key again if migration stopped.
+                    request.ask_fallback_target = Some(address.clone());
+                    request.cmd.reset_routing();
+                }
                 Retry::AfterSleep {
                     sleep_duration,
                     request,
@@ -389,6 +416,7 @@ mod tests {
         (
             PendingRequest::<usize> {
                 retry,
+                ask_fallback_target: None,
                 sender: ResultExpectation::External(sender),
                 cmd: super::CmdArg::Cmd {
                     cmd: Arc::new(crate::cmd("foo")),
