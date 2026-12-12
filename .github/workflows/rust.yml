@@ -456,10 +456,14 @@ jobs:
       # We check out again, because we switched branches in the last step.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+  # flag-frenzy is the longest job. On PRs and pushes it waits for the tests, so a change that fails
+  # them doesn't spend an hour of runner time on it. In the merge queue, where the change already
+  # passed on its PR, it starts once lint passes, which shortens the queue's wait.
   flag-frenzy:
     needs: [lint, build-and-test]
+    if: ${{ github.event_name != 'merge_group' }}
     runs-on: ubuntu-24.04
-    steps:
+    steps: &flag-frenzy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -475,6 +479,12 @@ jobs:
       - run: |
           cargo install --git https://github.com/nihohit/flag-frenzy.git
           make flag-frenzy
+
+  flag-frenzy-merge-queue:
+    needs: lint
+    if: ${{ github.event_name == 'merge_group' }}
+    runs-on: ubuntu-24.04
+    steps: *flag-frenzy-steps
 
   windows-build:
     needs: [lint, build-and-test, examples]
@@ -498,11 +508,11 @@ jobs:
 
   # The one check for rulesets to require, so the required list doesn't need updating whenever a
   # job or matrix entry changes. Skipped jobs count as passing: `examples` and `windows-build` only
-  # run on PRs and in the merge queue. `benchmark` is left out, since it compares against the base
-  # branch rather than checking this change.
+  # run on PRs and in the merge queue, and only one of the two flag-frenzy jobs runs. `benchmark` is
+  # left out, since it compares against the base branch rather than checking this change.
   ci-success:
     if: ${{ always() }}
-    needs: [lint, build-and-test, examples, flag-frenzy, windows-build]
+    needs: [lint, build-and-test, examples, flag-frenzy, flag-frenzy-merge-queue, windows-build]
     runs-on: ubuntu-24.04
     steps:
       - name: Fail if any job failed or was cancelled
