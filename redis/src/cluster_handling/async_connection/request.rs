@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
-use crate::errors::{RetryMethod, ServerError};
+use crate::errors::{RetryMethod, ServerError, ServerErrorKind};
 use crate::{
-    Cmd, RedisResult, cluster_async::OperationTarget, cluster_handling::NodeAddress,
+    Cmd, ErrorKind, RedisResult, cluster_async::OperationTarget, cluster_handling::NodeAddress,
     cluster_handling::client::RetryParams, cluster_handling::redirect_address,
     cluster_routing::Redirect,
 };
@@ -149,6 +149,7 @@ impl ResultExpectation {
 
 pub(super) struct PendingRequest<C> {
     pub(super) retry: u32,
+    pub(super) ask_fallback_target: Option<NodeAddress>,
     pub(super) sender: ResultExpectation,
     pub(super) cmd: CmdArg<C>,
 }
@@ -200,7 +201,23 @@ pub(crate) fn choose_response<C>(
         Err(err) => err,
     };
 
-    let has_retries_remaining = request.retry < retry_params.number_of_retries;
+    // A transaction aborted on queuing ran nothing, so it's handled like a single command that got
+    // the error its commands were rejected with. The original error is still the one returned to the user.
+    let actionable_in_transaction = err.actionable_error_in_aborted_transaction();
+    let retry_method =
+        actionable_in_transaction.map_or_else(|| err.retry_method(), ServerError::retry_method);
+    let redirect_node =
+        actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
+
+    // A redirect from the fallback back to the importer uses the retry already in progress.
+    let returns_to_ask_target = match (&target, request.ask_fallback_target.take(), redirect_node) {
+        (OperationTarget::Node { address }, Some(ask_target), Some((node, _))) => {
+            address != &ask_target && redirect_address(node, address) == Some(ask_target)
+        }
+        _ => false,
+    };
+    let has_retries_remaining =
+        returns_to_ask_target || request.retry < retry_params.number_of_retries;
 
     macro_rules! retry_or_send {
         ($retry_func: expr) => {
@@ -213,17 +230,11 @@ pub(crate) fn choose_response<C>(
         };
     }
 
-    request.retry = request.retry.saturating_add(1);
+    if !returns_to_ask_target {
+        request.retry = request.retry.saturating_add(1);
+    }
 
     let sleep_duration = retry_params.wait_time_for_retry(request.retry);
-
-    // A transaction aborted on queuing ran nothing, so it's handled like a single command that got
-    // the error its commands were rejected with. The original error is still the one returned to the user.
-    let actionable_in_transaction = err.actionable_error_in_aborted_transaction();
-    let retry_method =
-        actionable_in_transaction.map_or_else(|| err.retry_method(), ServerError::retry_method);
-    let redirect_node =
-        actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
 
     match (target, retry_method) {
         (_, RetryMethod::ReconnectFromInitialConnections) => {
@@ -293,7 +304,48 @@ pub(crate) fn choose_response<C>(
         }
 
         (_, RetryMethod::WaitAndRetry) => (
-            retry_or_send!(|request: PendingRequest<C>| {
+            retry_or_send!(|mut request: PendingRequest<C>| {
+                if let (
+                    ErrorKind::Server(ServerErrorKind::ClusterDown),
+                    CmdArg::Cmd {
+                        routing: InternalRoutingInfo::SingleNode(route),
+                        ..
+                    },
+                ) = (err.kind(), &mut request.cmd)
+                    && let InternalSingleNodeRouting::Redirect {
+                        redirect: Redirect::Ask(address),
+                        ..
+                    } = route
+                {
+                    request.ask_fallback_target = Some(address.clone());
+                    // A preceding MOVED can identify the slot owner after migration stops.
+                    while let InternalSingleNodeRouting::Redirect {
+                        redirect: Redirect::Ask(_),
+                        previous_routing,
+                    } = route
+                    {
+                        *route = std::mem::take(previous_routing.as_mut());
+                    }
+                    let mut original_route = &*route;
+                    while let InternalSingleNodeRouting::Redirect {
+                        previous_routing, ..
+                    } = original_route
+                    {
+                        original_route = previous_routing;
+                    }
+                    // Retry by slot when the original route can use the current topology.
+                    if matches!(original_route, InternalSingleNodeRouting::SpecificNode(_))
+                        || !matches!(
+                            route,
+                            InternalSingleNodeRouting::Redirect {
+                                redirect: Redirect::Moved(_),
+                                ..
+                            }
+                        )
+                    {
+                        request.cmd.reset_routing();
+                    }
+                }
                 Retry::AfterSleep {
                     sleep_duration,
                     request,
@@ -389,6 +441,7 @@ mod tests {
         (
             PendingRequest::<usize> {
                 retry,
+                ask_fallback_target: None,
                 sender: ResultExpectation::External(sender),
                 cmd: super::CmdArg::Cmd {
                     cmd: Arc::new(crate::cmd("foo")),
@@ -437,6 +490,41 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
         assert_eq!(next, PollFlushAction::None);
+    }
+
+    #[test]
+    fn ask_fallback_routes_by_slot_again() {
+        use crate::cluster_routing::{Route, SlotAddr};
+
+        let route = Route::new(6918, SlotAddr::Master);
+        let (mut request, _receiver) = request_and_receiver(2);
+        request.cmd = CmdArg::Cmd {
+            cmd: Arc::new(crate::cmd("GET").arg("test").take()),
+            routing: InternalSingleNodeRouting::SpecificNode(route).into(),
+        };
+        request.cmd.set_redirect(Some(Redirect::Moved(ADDRESS)));
+        let importer = NodeAddress::from_parts(arcstr::literal!("importer"), 1234);
+        request
+            .cmd
+            .set_redirect(Some(Redirect::Ask(importer.clone())));
+
+        let result = (
+            OperationTarget::Node { address: importer },
+            0,
+            Err(to_err("-CLUSTERDOWN Hash slot not served\r\n")),
+        );
+        let (retry, _) = choose_response(result, request, &RetryParams::default());
+        let Some(Retry::AfterSleep { request, .. }) = retry else {
+            panic!("Expected a delayed retry");
+        };
+        let CmdArg::Cmd {
+            routing: InternalRoutingInfo::SingleNode(retry_route),
+            ..
+        } = request.cmd
+        else {
+            panic!("Expected a single-node command");
+        };
+        assert_matches!(retry_route, InternalSingleNodeRouting::SpecificNode(slot) if slot == route);
     }
 
     #[test]
