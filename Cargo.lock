@@ -2230,6 +2230,7 @@ dependencies = [
  "smol",
  "smol-timeout",
  "socket2 0.6.4",
+ "syn 2.0.119",
  "tempfile",
  "test-macros",
  "tokio",

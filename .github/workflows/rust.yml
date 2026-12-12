@@ -414,6 +414,12 @@ jobs:
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
         with:
           package: redis
+          # entra-id is left out because redis 1.8.4, the baseline, fails to
+          # build with it: azure_core_macros 0.5 doesn't enable syn's
+          # extra-traits. Restore the default feature group once 1.8.5 is out.
+          # Only features that the 1.8.4 baseline also has are listed.
+          feature-group: only-explicit-features
+          features: acl,ahash,aio,bb8,bigdecimal,bloom,bytes,cache-aio,cluster,cluster-async,connection-manager,default,geospatial,hashbrown,json,num-bigint,r2d2,rust_decimal,script,sentinel,smol-comp,smol-native-tls-comp,smol-rustls-comp,streams,tls-native-tls,tls-rustls,tls-rustls-insecure,tls-rustls-webpki-roots,token-based-authentication,tokio-comp,tokio-native-tls-comp,tokio-rustls-comp,uuid,vector-sets
 
   benchmark:
     needs: lint
