@@ -378,7 +378,13 @@ where
                 expectation,
             } => {
                 if std::mem::take(&mut expectation.asking_prefix) {
-                    // The payload can run even if ASKING fails, so its reply determines the result.
+                    if result.is_err() {
+                        if let Some(output) = entry.output.take() {
+                            _ = output.send(result);
+                        }
+                        return;
+                    }
+                    // The payload can run even if Redis rejects ASKING, so its reply determines the result.
                     expectation.skipped_response_count -= 1;
                     self_.in_flight.push_front(entry);
                     return;
@@ -1309,6 +1315,38 @@ mod tests {
         );
         assert_eq!(result, Ok(vec![Value::Array(vec![Value::Int(42)])]));
         assert_eq!(pong, Ok(Value::SimpleString("PONG".into())));
+    }
+
+    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_asking_prefix_preserves_parse_error() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client, server) = tokio::io::duplex(512);
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut reader = FramedRead::new(reader, ValueCodec::default());
+        let config = AsyncConnectionConfig::new();
+        let (mut conn, driver) =
+            MultiplexedConnection::new_with_config(&mock_conn_info(), client, config)
+                .await
+                .unwrap();
+        tokio::spawn(driver);
+
+        let server = async {
+            for expected in ["ASKING", "GET"] {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args[0], expected);
+            }
+            writer.write_all(b"@invalid\r\n").await.unwrap();
+        };
+        let mut pipeline = crate::pipe();
+        pipeline.asking_prefix = true;
+        pipeline.cmd("GET").arg("key");
+        let (result, ()) = tokio::join!(conn.send_packed_commands(&pipeline, 1, 1), server);
+        assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Parse);
     }
 
     async fn create_mock_connection(
