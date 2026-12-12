@@ -1311,6 +1311,89 @@ mod cluster_async {
         assert_eq!(value, Ok(Some(123)));
     }
 
+    #[rstest]
+    #[case::aborted("ask_fallback_aborted", None, true)]
+    #[case::ongoing("ask_fallback_ongoing", Some(("ASK", 6380)), false)]
+    #[case::completed("ask_fallback_completed", Some(("MOVED", 6380)), false)]
+    #[case::exhausted("ask_fallback_exhausted", Some(("ASK", 6380)), true)]
+    #[case::different_target("ask_fallback_different_target", Some(("ASK", 6381)), false)]
+    fn test_async_cluster_falls_back_after_ask_target_goes_down(
+        #[case] name: &'static str,
+        #[case] source_redirect_after_failure: Option<(&'static str, u16)>,
+        #[case] target_stays_down: bool,
+    ) {
+        let source_requests = Arc::new(AtomicU32::new(0));
+        let target_requests = Arc::new(AtomicU32::new(0));
+        let MockEnv {
+            async_connection: mut connection,
+            handler: _handler,
+            runtime,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder([format!("redis://{name}")])
+                .retries(2)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            {
+                let source_requests = source_requests.clone();
+                let target_requests = target_requests.clone();
+                move |cmd, port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    Err(match port {
+                        6379 => {
+                            let redirect = if source_requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                                Some(("ASK", 6380))
+                            } else {
+                                source_redirect_after_failure
+                            };
+                            match redirect {
+                                Some((kind, target_port)) => parse_redis_value(
+                                    format!("-{kind} 6918 {name}:{target_port}\r\n").as_bytes(),
+                                ),
+                                None => Ok(redis_value!("source")),
+                            }
+                        }
+                        6380 if contains_slice(cmd, b"ASKING") => Ok(Value::Okay),
+                        6380 => {
+                            let attempt = target_requests.fetch_add(1, Ordering::SeqCst);
+                            if attempt == 0 || target_stays_down {
+                                parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n")
+                            } else {
+                                Ok(redis_value!("target"))
+                            }
+                        }
+                        _ => panic!("unexpected port {port}"),
+                    })
+                }
+            },
+        );
+
+        let result: RedisResult<String> =
+            runtime.block_on(cmd("GET").arg("test").query_async(&mut connection));
+        if source_redirect_after_failure.is_none() {
+            assert_eq!(result, Ok("source".into()));
+            assert_eq!(target_requests.load(Ordering::SeqCst), 1);
+        } else if source_redirect_after_failure == Some(("ASK", 6381)) {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Server(ServerErrorKind::Ask));
+            let address = format!("{name}:6381");
+            assert_eq!(error.redirect_node(), Some((address.as_str(), 6918)));
+            assert_eq!(target_requests.load(Ordering::SeqCst), 1);
+        } else {
+            if target_stays_down {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::Server(ServerErrorKind::ClusterDown)
+                );
+            } else {
+                assert_eq!(result, Ok("target".into()));
+            }
+            assert_eq!(target_requests.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(source_requests.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn test_async_cluster_redirect_without_host() {
         for redirect in ["ASK", "MOVED"] {
