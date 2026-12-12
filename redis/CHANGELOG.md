@@ -1,3 +1,20 @@
+### 2.0.0-rc.6 (2026-12-12)
+
+#### Changes & Bug fixes
+
+* fix(cluster-async): ignore RebuildSlots from requests sent before the last refresh ([#2667](https://github.com/redis-rs/redis-rs/pull/2667) by @praveenc7)
+* fix(sentinel): support TLS certificates with native-tls ([#2669](https://github.com/redis-rs/redis-rs/pull/2669) by @nihohit)
+* Remove dependency on async-lock when using tokio ([#2650](https://github.com/redis-rs/redis-rs/pull/2650) by @hhirtz)
+* fix(cluster-async): reconnect to initial nodes when a slot refresh has no connections ([#2671](https://github.com/redis-rs/redis-rs/pull/2671) by @alexcole)
+* fix(entra-id): enable syn extra-traits for azure_core_macros ([#2675](https://github.com/redis-rs/redis-rs/pull/2675) by @nihohit)
+
+#### CI & operational improvements
+
+* ci: reduce Actions cache usage to stop cache evictions ([#2662](https://github.com/redis-rs/redis-rs/pull/2662) by @nihohit)
+* ci: remove PR cache cleanup workflow ([#2665](https://github.com/redis-rs/redis-rs/pull/2665) by @nihohit)
+* ci: run CI on merge queue ([#2673](https://github.com/redis-rs/redis-rs/pull/2673) by @nihohit)
+* ci: add a ci-success job for rulesets to require ([#2675](https://github.com/redis-rs/redis-rs/pull/2675) by @nihohit)
+
 ### 2.0.0-rc.5 (2026-12-06)
 
 #### Changes & Bug fixes
