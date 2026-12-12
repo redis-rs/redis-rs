@@ -414,6 +414,12 @@ jobs:
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
         with:
           package: redis
+          # entra-id is left out because redis 1.8.4, the baseline, fails to
+          # build with it: azure_core_macros 0.5 doesn't enable syn's
+          # extra-traits. Restore the default feature group once 1.8.5 is out.
+          # Only features that the 1.8.4 baseline also has are listed.
+          feature-group: only-explicit-features
+          features: acl,ahash,aio,bb8,bigdecimal,bloom,bytes,cache-aio,cluster,cluster-async,connection-manager,default,geospatial,hashbrown,json,num-bigint,r2d2,rust_decimal,script,sentinel,smol-comp,smol-native-tls-comp,smol-rustls-comp,streams,tls-native-tls,tls-rustls,tls-rustls-insecure,tls-rustls-webpki-roots,token-based-authentication,tokio-comp,tokio-native-tls-comp,tokio-rustls-comp,uuid,vector-sets
 
   benchmark:
     needs: lint
@@ -489,3 +495,18 @@ jobs:
         uses: ./.github/actions/lint-and-check
         with:
           rust-toolchain: stable
+
+  # The one check for rulesets to require, so the required list doesn't need updating whenever a
+  # job or matrix entry changes. Skipped jobs count as passing: `examples` and `windows-build` only
+  # run on PRs and in the merge queue. `benchmark` is left out, since it compares against the base
+  # branch rather than checking this change.
+  ci-success:
+    if: ${{ always() }}
+    needs: [lint, build-and-test, examples, flag-frenzy, windows-build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail if any job failed or was cancelled
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          echo '${{ toJSON(needs) }}'
+          exit 1

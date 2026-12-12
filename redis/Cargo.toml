@@ -1,6 +1,6 @@
 [package]
 name = "redis"
-version = "2.0.0-rc.5"
+version = "2.0.0-rc.6"
 keywords = ["redis", "valkey", "cluster", "sentinel", "pubsub"]
 description = "Redis driver for Rust."
 repository = "https://github.com/redis-rs/redis-rs"
@@ -115,6 +115,11 @@ azure_identity = { version = "1.0.0", optional = true, features = [
 azure_core = { version = "1.1.0", optional = true }
 base64 = { version = "0.23.1", optional = true }
 
+# azure_core_macros uses syn's `Debug` impls without enabling `extra-traits`,
+# so it fails to compile unless another crate enables that feature.
+[build-dependencies]
+syn = { version = "2", features = ["extra-traits"], optional = true }
+
 [target.'cfg(all(target_os = "wasi", target_env = "p2"))'.dependencies]
 tokio = { workspace = true, features = ["sync"], optional = true }
 
@@ -164,6 +169,7 @@ entra-id = [
   "dep:azure_identity",
   "dep:azure_core",
   "dep:base64",
+  "dep:syn",
   "token-based-authentication",
   "tokio-comp",
 ]

@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "2.0.0-rc.5"
+version = "2.0.0-rc.6"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2230,6 +2230,7 @@ dependencies = [
  "smol",
  "smol-timeout",
  "socket2 0.6.4",
+ "syn 2.0.119",
  "tempfile",
  "test-macros",
  "tokio",
