@@ -450,13 +450,55 @@ jobs:
       # We check out again, because we switched branches in the last step.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-  # flag-frenzy is the longest job. On PRs and pushes it waits for the tests, so a change that fails
-  # them doesn't spend an hour of runner time on it. In the merge queue, where the change already
-  # passed on its PR, it starts once lint passes, which shortens the queue's wait.
+  # Builds flag-frenzy once and hands it to the flag-frenzy chunks, instead of each chunk compiling
+  # it. The binary is cached by revision, so it's only compiled when the revision changes. It's
+  # handed over through a run artifact rather than the cache, since the repo's cache sits at its size
+  # limit and the entry can be evicted between jobs.
+  install-flag-frenzy:
+    runs-on: ubuntu-24.04
+    env:
+      # The first revision with --feature-chunk. Pinned so that later changes can't break this CI.
+      FLAG_FRENZY_REV: 5d396f95e2faa2cf7fabf1ebb855a8b50526b49b
+    steps:
+      - name: Load flag-frenzy from cache
+        id: cache-flag-frenzy
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/flag-frenzy/bin/flag-frenzy
+          key: ${{ runner.os }}-flag-frenzy-${{ env.FLAG_FRENZY_REV }}
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        if: steps.cache-flag-frenzy.outputs.cache-hit != 'true'
+        with:
+          toolchain: stable
+
+      - name: Build flag-frenzy
+        if: steps.cache-flag-frenzy.outputs.cache-hit != 'true'
+        run: cargo install --locked --root ~/flag-frenzy --git https://github.com/nihohit/flag-frenzy.git --rev "$FLAG_FRENZY_REV"
+
+      - name: Upload flag-frenzy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flag-frenzy
+          path: ~/flag-frenzy/bin/flag-frenzy
+          if-no-files-found: error
+          retention-days: 1
+
+  # flag-frenzy is the longest job, so its feature combinations are split between parallel chunks.
+  # On PRs and pushes it waits for the tests, so a change that fails them doesn't spend the runner
+  # time on it. In the merge queue, where the change already passed on its PR, it starts once lint
+  # passes, which shortens the queue's wait.
   flag-frenzy:
-    needs: [lint, build-and-test]
+    needs: [lint, build-and-test, install-flag-frenzy]
     if: ${{ github.event_name != 'merge_group' }}
     runs-on: ubuntu-24.04
+    strategy: &flag-frenzy-strategy
+      fail-fast: false
+      matrix:
+        # Must list 0 to FLAG_FRENZY_CHUNKS - 1.
+        chunk: [0, 1, 2]
+    env: &flag-frenzy-env
+      FLAG_FRENZY_CHUNKS: 3
     steps: &flag-frenzy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -470,14 +512,27 @@ jobs:
           # target/ is large and rarely reused.
           cache-targets: false
 
+      - name: Download flag-frenzy
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flag-frenzy
+          path: ~/flag-frenzy/bin
+
+      # Artifacts don't preserve file permissions.
+      - name: Put flag-frenzy on the PATH
+        run: |
+          chmod +x ~/flag-frenzy/bin/flag-frenzy
+          echo "$HOME/flag-frenzy/bin" >> "$GITHUB_PATH"
+
       - run: |
-          cargo install --git https://github.com/nihohit/flag-frenzy.git
-          make flag-frenzy
+          make flag-frenzy FLAG_FRENZY_ARGS="--feature-chunk ${{ matrix.chunk }} --total-feature-chunks $FLAG_FRENZY_CHUNKS"
 
   flag-frenzy-merge-queue:
-    needs: lint
+    needs: [lint, install-flag-frenzy]
     if: ${{ github.event_name == 'merge_group' }}
     runs-on: ubuntu-24.04
+    strategy: *flag-frenzy-strategy
+    env: *flag-frenzy-env
     steps: *flag-frenzy-steps
 
   windows-build:
@@ -506,7 +561,7 @@ jobs:
   # left out, since it compares against the base branch rather than checking this change.
   ci-success:
     if: ${{ always() }}
-    needs: [lint, build-and-test, examples, flag-frenzy, flag-frenzy-merge-queue, windows-build]
+    needs: [lint, build-and-test, examples, install-flag-frenzy, flag-frenzy, flag-frenzy-merge-queue, windows-build]
     runs-on: ubuntu-24.04
     steps:
       - name: Fail if any job failed or was cancelled
