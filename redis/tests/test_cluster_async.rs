@@ -1395,6 +1395,61 @@ mod cluster_async {
     }
 
     #[test]
+    fn test_async_cluster_ask_fallback_keeps_moved_owner() {
+        let name = "ask_fallback_keeps_moved_owner";
+        let owner_requests = AtomicU32::new(0);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder([format!("redis://{name}")])
+                .retries(3)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            move |command, port| {
+                respond_startup_with_replica_using_config(
+                    name,
+                    command,
+                    Some(vec![
+                        MockSlotRange {
+                            primary_port: 6380,
+                            replica_ports: vec![],
+                            slot_range: 0..8191,
+                        },
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![],
+                            slot_range: 8192..16383,
+                        },
+                    ]),
+                )?;
+                Err(match port {
+                    6379 => parse_redis_value(format!("-MOVED 6918 {name}:6380\r\n").as_bytes()),
+                    6380 if owner_requests.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        parse_redis_value(format!("-ASK 6918 {name}:6381\r\n").as_bytes())
+                    }
+                    6380 => Ok(redis_value!("owner")),
+                    6381 if contains_slice(command, b"ASKING") => Ok(Value::Okay),
+                    6381 => parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n"),
+                    _ => panic!("unexpected port {port}"),
+                })
+            },
+        );
+
+        let result = runtime.block_on(connection.route_command(
+            cmd("GET").arg("test").take(),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                host: name.into(),
+                port: 6379,
+            }),
+        ));
+        assert_eq!(result, Ok(redis_value!("owner")));
+    }
+
+    #[test]
     fn test_async_cluster_redirect_without_host() {
         for redirect in ["ASK", "MOVED"] {
             let name = "test_async_cluster_redirect_without_host";

@@ -308,18 +308,33 @@ pub(crate) fn choose_response<C>(
                 if let (
                     ErrorKind::Server(ServerErrorKind::ClusterDown),
                     CmdArg::Cmd {
-                        routing:
-                            InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Redirect {
-                                redirect: Redirect::Ask(address),
-                                ..
-                            }),
+                        routing: InternalRoutingInfo::SingleNode(route),
                         ..
                     },
-                ) = (err.kind(), &request.cmd)
+                ) = (err.kind(), &mut request.cmd)
+                    && let InternalSingleNodeRouting::Redirect {
+                        redirect: Redirect::Ask(address),
+                        ..
+                    } = route
                 {
-                    // The slot owner may serve the key again if migration stopped.
                     request.ask_fallback_target = Some(address.clone());
-                    request.cmd.reset_routing();
+                    // A preceding MOVED can identify the slot owner after migration stops.
+                    while let InternalSingleNodeRouting::Redirect {
+                        redirect: Redirect::Ask(_),
+                        previous_routing,
+                    } = route
+                    {
+                        *route = std::mem::take(previous_routing.as_mut());
+                    }
+                    if !matches!(
+                        route,
+                        InternalSingleNodeRouting::Redirect {
+                            redirect: Redirect::Moved(_),
+                            ..
+                        }
+                    ) {
+                        request.cmd.reset_routing();
+                    }
                 }
                 Retry::AfterSleep {
                     sleep_duration,
