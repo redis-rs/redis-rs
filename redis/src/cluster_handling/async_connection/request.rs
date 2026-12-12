@@ -326,13 +326,23 @@ pub(crate) fn choose_response<C>(
                     {
                         *route = std::mem::take(previous_routing.as_mut());
                     }
-                    if !matches!(
-                        route,
-                        InternalSingleNodeRouting::Redirect {
-                            redirect: Redirect::Moved(_),
-                            ..
-                        }
-                    ) {
+                    let mut original_route = &*route;
+                    while let InternalSingleNodeRouting::Redirect {
+                        previous_routing, ..
+                    } = original_route
+                    {
+                        original_route = previous_routing;
+                    }
+                    // Retry by slot when the original route can use the current topology.
+                    if matches!(original_route, InternalSingleNodeRouting::SpecificNode(_))
+                        || !matches!(
+                            route,
+                            InternalSingleNodeRouting::Redirect {
+                                redirect: Redirect::Moved(_),
+                                ..
+                            }
+                        )
+                    {
                         request.cmd.reset_routing();
                     }
                 }
@@ -480,6 +490,41 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
         assert_eq!(next, PollFlushAction::None);
+    }
+
+    #[test]
+    fn ask_fallback_routes_by_slot_again() {
+        use crate::cluster_routing::{Route, SlotAddr};
+
+        let route = Route::new(6918, SlotAddr::Master);
+        let (mut request, _receiver) = request_and_receiver(2);
+        request.cmd = CmdArg::Cmd {
+            cmd: Arc::new(crate::cmd("GET").arg("test").take()),
+            routing: InternalSingleNodeRouting::SpecificNode(route).into(),
+        };
+        request.cmd.set_redirect(Some(Redirect::Moved(ADDRESS)));
+        let importer = NodeAddress::from_parts(arcstr::literal!("importer"), 1234);
+        request
+            .cmd
+            .set_redirect(Some(Redirect::Ask(importer.clone())));
+
+        let result = (
+            OperationTarget::Node { address: importer },
+            0,
+            Err(to_err("-CLUSTERDOWN Hash slot not served\r\n")),
+        );
+        let (retry, _) = choose_response(result, request, &RetryParams::default());
+        let Some(Retry::AfterSleep { request, .. }) = retry else {
+            panic!("Expected a delayed retry");
+        };
+        let CmdArg::Cmd {
+            routing: InternalRoutingInfo::SingleNode(retry_route),
+            ..
+        } = request.cmd
+        else {
+            panic!("Expected a single-node command");
+        };
+        assert_matches!(retry_route, InternalSingleNodeRouting::SpecificNode(slot) if slot == route);
     }
 
     #[test]
