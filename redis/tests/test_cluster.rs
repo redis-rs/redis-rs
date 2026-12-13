@@ -1680,7 +1680,9 @@ mod cluster {
             .node_address_map(address_map);
 
         if let Some(tls_file_paths) = &cluster.cluster.tls_paths {
-            builder = builder.certs(load_certs_from_file(tls_file_paths));
+            builder = builder
+                .tls(redis::TlsMode::Secure)
+                .certs(load_certs_from_file(tls_file_paths));
         }
 
         let client = builder.build().unwrap();

@@ -190,7 +190,7 @@ impl RedisRuntime for Smol {
         let tls_connector = TlsConnector::from(create_native_tls_connector_builder(
             insecure,
             tls_params.clone(),
-        ));
+        )?);
         Ok(tls_connector
             .connect(hostname, tcp_stream)
             .await
