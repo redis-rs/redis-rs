@@ -1627,9 +1627,18 @@ where
                 }
                 Err(err) => {
                     error!("async cluster client recovery: slot refresh failed: `{err}`");
-                    if err.kind() == ErrorKind::ClusterConnectionNotFound {
+                    let any_connected = self
+                        .inner
+                        .conn_lock
+                        .lock()
+                        .unwrap()
+                        .0
+                        .values()
+                        .any(|state| matches!(state, ConnState::Connected(_)));
+                    if err.kind() == ErrorKind::ClusterConnectionNotFound || !any_connected {
                         // With no connections left to refresh from, retrying the refresh fails
-                        // at once, forever. Rediscover the topology through the initial nodes.
+                        // forever: the only entries left are nodes that `reconnect_loop` can't
+                        // reach. Rediscover the topology through the initial nodes.
                         self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
                             Box::pin(self.reconnect_to_initial_nodes()),
                         ));
