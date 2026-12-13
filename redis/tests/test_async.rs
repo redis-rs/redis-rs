@@ -4,7 +4,6 @@ mod support;
 mod basic_async {
     use std::{collections::HashMap, time::Duration};
 
-    use super::*;
     use crate::support::*;
     use futures::{StreamExt, prelude::*};
     use futures_time::{future::FutureExt, task::sleep};
@@ -17,9 +16,7 @@ mod basic_async {
     #[cfg(any(feature = "json", feature = "connection-manager"))]
     use redis_test::TestContextBuilder;
     use redis_test::redis_value;
-    #[cfg(feature = "json")]
-    use redis_test::server::Module;
-    use redis_test::server::{redis_settings, use_protocol};
+    use redis_test::server::redis_settings;
     use std::assert_matches;
     use std::sync::{
         Arc,
@@ -156,8 +153,7 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_set_write_backpressure_boundary_does_not_break_connection() {
-        let ctx = TestContext::default();
+    async fn test_set_write_backpressure_boundary_does_not_break_connection(ctx: TestContext) {
         let config =
             redis::AsyncConnectionConfig::new().set_write_backpressure_boundary(16 * 1024 * 1024);
         let mut conn = ctx
@@ -171,8 +167,7 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_can_authenticate_with_username_and_password() {
-        let ctx = TestContext::default();
+    async fn test_can_authenticate_with_username_and_password(ctx: TestContext) {
         let mut con = ctx.async_connection().await.unwrap();
 
         let username = "foo";
@@ -191,7 +186,8 @@ mod basic_async {
 
         let redis = redis_settings()
             .set_username(username)
-            .set_password(password);
+            .set_password(password)
+            .set_protocol(ctx.protocol);
         let connection_info = ctx.server.connection_info().set_redis_settings(redis);
         let mut conn = redis::Client::open(connection_info)
             .unwrap()
@@ -387,8 +383,7 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_dont_panic_on_closed_multiplexed_connection() {
-        let ctx = TestContext::default();
+    async fn test_dont_panic_on_closed_multiplexed_connection(ctx: TestContext) {
         let client = ctx.client.clone();
         let connect = client.get_multiplexed_async_connection();
         drop(ctx);
@@ -495,10 +490,9 @@ mod basic_async {
         assert_eq!(x, 42);
     }
 
-    #[async_test]
     #[cfg(feature = "json")]
-    async fn test_module_json_and_pipeline_transaction_with_ignore_errors() {
-        let ctx = TestContextBuilder::new().module(Module::Json).build();
+    #[async_test(module = "json")]
+    async fn test_module_json_and_pipeline_transaction_with_ignore_errors(ctx: TestContext) {
         let mut con = ctx.async_connection().await.unwrap();
         con.set::<_, _, ()>("x", 42).await.unwrap();
         con.json_set::<_, _, _, ()>("y", "$", &serde_json::json!({"path": "value"}))
@@ -776,9 +770,7 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_response_timeout_multiplexed_connection() {
-        let ctx = TestContext::default();
-
+    async fn test_response_timeout_multiplexed_connection(ctx: TestContext) {
         let mut connection = ctx.async_connection().await.unwrap();
         connection.set_response_timeout(Duration::from_millis(1));
         let mut cmd = redis::Cmd::new();
@@ -846,9 +838,7 @@ mod basic_async {
     // Allowing `let ()` as `query_async` requires the type it converts the result to.
     #[allow(clippy::let_unit_value, clippy::iter_nth_zero)]
     #[async_test]
-    async fn test_io_error_on_kill_issue_320() {
-        let ctx = TestContext::default();
-
+    async fn test_io_error_on_kill_issue_320(ctx: TestContext) {
         let mut conn_to_kill = ctx.async_connection().await.unwrap();
         kill_client_async(&mut conn_to_kill, &ctx.client)
             .await
@@ -865,10 +855,11 @@ mod basic_async {
         assert_eq!(err.kind(), ErrorKind::Io);
     }
 
-    #[async_test]
-    async fn test_invalid_password_issue_343() {
-        let ctx = TestContext::default();
-
+    // Only the legacy `AUTH <password>` command (sent over RESP2) rejects a password when the
+    // server has none configured. Over RESP3, `HELLO 3 AUTH default <password>` succeeds, since
+    // the `default` user is `nopass`.
+    #[async_test(protocol = "resp2")]
+    async fn test_invalid_password_issue_343(ctx: TestContext) {
         let redis = RedisConnectionInfo::default().set_password("asdcasc");
         let connection_info = ctx
             .server
@@ -965,9 +956,7 @@ mod basic_async {
         const TAG: &str = "issue-2423";
 
         #[async_test]
-        async fn test_pub_sub_subscription() {
-            let ctx = TestContext::default();
-
+        async fn test_pub_sub_subscription(ctx: TestContext) {
             let mut pubsub_conn = ctx.async_pubsub().await.unwrap();
             let _: () = pubsub_conn.subscribe("phonewave").await.unwrap();
             let mut pubsub_stream = pubsub_conn.on_message();
@@ -987,9 +976,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_pub_sub_subscription_to_multiple_channels() {
-            let ctx = TestContext::default();
-
+        async fn test_pub_sub_subscription_to_multiple_channels(ctx: TestContext) {
             let mut pubsub_conn = ctx.async_pubsub().await.unwrap();
             let _: () = pubsub_conn
                 .subscribe(&["phonewave", "foo", "bar"])
@@ -1068,10 +1055,8 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_pub_sub_unsubscription() {
+        async fn test_pub_sub_unsubscription(ctx: TestContext) {
             const SUBSCRIPTION_KEY: &str = "phonewave-pub-sub-unsubscription";
-
-            let ctx = TestContext::default();
 
             let mut pubsub_conn = ctx.async_pubsub().await.unwrap();
             pubsub_conn.subscribe(SUBSCRIPTION_KEY).await.unwrap();
@@ -1089,9 +1074,9 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_can_receive_messages_while_sending_requests_from_split_pub_sub() {
-            let ctx = TestContext::default();
-
+        async fn test_can_receive_messages_while_sending_requests_from_split_pub_sub(
+            ctx: TestContext,
+        ) {
             let (mut sink, mut stream) = ctx.async_pubsub().await.unwrap().split();
             let mut publish_conn = ctx.async_connection().await.unwrap();
 
@@ -1109,9 +1094,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_can_send_ping_on_split_pubsub() {
-            let ctx = TestContext::default();
-
+        async fn test_can_send_ping_on_split_pubsub(ctx: TestContext) {
             let (mut sink, mut stream) = ctx.async_pubsub().await.unwrap().split();
             let mut publish_conn = ctx.async_connection().await.unwrap();
 
@@ -1152,9 +1135,9 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_can_receive_messages_from_split_pub_sub_after_sink_was_dropped() {
-            let ctx = TestContext::default();
-
+        async fn test_can_receive_messages_from_split_pub_sub_after_sink_was_dropped(
+            ctx: TestContext,
+        ) {
             let (mut sink, mut stream) = ctx.async_pubsub().await.unwrap().split();
             let mut publish_conn = ctx.async_connection().await.unwrap();
 
@@ -1173,9 +1156,9 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_can_receive_messages_from_split_pub_sub_after_into_on_message() {
-            let ctx = TestContext::default();
-
+        async fn test_can_receive_messages_from_split_pub_sub_after_into_on_message(
+            ctx: TestContext,
+        ) {
             let mut pubsub = ctx.async_pubsub().await.unwrap();
             let mut publish_conn = ctx.async_connection().await.unwrap();
 
@@ -1196,9 +1179,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_cannot_subscribe_on_split_pub_sub_after_stream_was_dropped() {
-            let ctx = TestContext::default();
-
+        async fn test_cannot_subscribe_on_split_pub_sub_after_stream_was_dropped(ctx: TestContext) {
             let (mut sink, stream) = ctx.async_pubsub().await.unwrap().split();
             drop(stream);
 
@@ -1206,10 +1187,8 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_automatic_unsubscription() {
+        async fn test_automatic_unsubscription(ctx: TestContext) {
             const SUBSCRIPTION_KEY: &str = "phonewave-automatic-unsubscription";
-
-            let ctx = TestContext::default();
 
             let mut pubsub_conn = ctx.async_pubsub().await.unwrap();
             pubsub_conn.subscribe(SUBSCRIPTION_KEY).await.unwrap();
@@ -1236,10 +1215,8 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_automatic_unsubscription_on_split() {
+        async fn test_automatic_unsubscription_on_split(ctx: TestContext) {
             const SUBSCRIPTION_KEY: &str = "phonewave-automatic-unsubscription-on-split";
-
-            let ctx = TestContext::default();
 
             let (mut sink, stream) = ctx.async_pubsub().await.unwrap().split();
             sink.subscribe(SUBSCRIPTION_KEY).await.unwrap();
@@ -1299,13 +1276,8 @@ mod basic_async {
             assert_eq!(list, vec!["value".to_owned()]);
         }
 
-        #[async_test]
-        async fn test_multiplexed_pub_sub_subscribe_on_multiple_channels() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
-                return;
-            }
-
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_pub_sub_subscribe_on_multiple_channels(ctx: TestContext) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::AsyncConnectionConfig::new().set_push_sender(tx);
             let mut conn = ctx
@@ -1350,9 +1322,8 @@ mod basic_async {
             assert_matches!(results.pop().unwrap().extract_error(), Err(_));
         }
 
-        #[async_test]
-        async fn test_pub_sub_multiple() {
-            let ctx = TestContext::default();
+        #[async_test(protocol = "resp3")]
+        async fn test_pub_sub_multiple(ctx: TestContext) {
             let redis = RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP3);
             let connection_info = ctx.server.connection_info().set_redis_settings(redis);
             let client = redis::Client::open(connection_info).unwrap();
@@ -1414,12 +1385,8 @@ mod basic_async {
             assert_matches!(rx.try_recv(), Err(_));
         }
 
-        #[async_test]
-        async fn test_pub_sub_requires_resp3() {
-            if use_protocol().supports_resp3() {
-                return;
-            }
-            let ctx = TestContext::default();
+        #[async_test(protocol = "resp2")]
+        async fn test_pub_sub_requires_resp3(ctx: TestContext) {
             let mut conn = ctx.async_connection().await.unwrap();
 
             let res = conn.subscribe("foo").await;
@@ -1430,9 +1397,8 @@ mod basic_async {
             );
         }
 
-        #[async_test]
-        async fn test_push_sender_send_on_disconnect() {
-            let ctx = TestContext::default();
+        #[async_test(protocol = "resp3")]
+        async fn test_push_sender_send_on_disconnect(ctx: TestContext) {
             let redis = RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP3);
             let connection_info = ctx.server.connection_info().set_redis_settings(redis);
             let client = redis::Client::open(connection_info).unwrap();
@@ -1452,19 +1418,18 @@ mod basic_async {
         }
 
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_manager_should_resubscribe_to_pubsub_channels_after_disconnect() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
-                return;
-            }
+        #[async_test(protocol = "resp3")]
+        async fn test_manager_should_resubscribe_to_pubsub_channels_after_disconnect(
+            ctx: TestContext,
+        ) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
             let max_delay_between_attempts = Duration::from_millis(2);
             let config = redis::aio::ConnectionManagerConfig::new()
                 .set_push_sender(tx)
                 .set_automatic_resubscription()
-                .set_max_delay(max_delay_between_attempts);
+                .set_max_delay(max_delay_between_attempts)
+                .set_number_of_retries(10_000);
 
             let mut pubsub_conn = ctx
                 .client
@@ -1570,8 +1535,10 @@ mod basic_async {
             assert_eq!(message.get_payload::<String>().unwrap(), "banana");
         }
 
-        async fn assert_subscribe_awaits_all_confirmations(kind: SubscriptionKind) {
-            let ctx = TestContext::default();
+        async fn assert_subscribe_awaits_all_confirmations(
+            kind: SubscriptionKind,
+            ctx: &TestContext,
+        ) {
             let (mut sink, mut stream) = ctx.async_pubsub().await.unwrap().split();
             let mut ping_sink = sink.clone();
             let mut publish_conn = ctx.async_connection().await.unwrap();
@@ -1590,17 +1557,19 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_pubsub_subscribe_awaits_all_confirmations_issue_2423() {
-            assert_subscribe_awaits_all_confirmations(SubscriptionKind::Channel).await;
+        async fn test_pubsub_subscribe_awaits_all_confirmations_issue_2423(ctx: TestContext) {
+            assert_subscribe_awaits_all_confirmations(SubscriptionKind::Channel, &ctx).await;
         }
 
         #[async_test]
-        async fn test_pubsub_psubscribe_awaits_all_confirmations_issue_2423() {
-            assert_subscribe_awaits_all_confirmations(SubscriptionKind::Pattern).await;
+        async fn test_pubsub_psubscribe_awaits_all_confirmations_issue_2423(ctx: TestContext) {
+            assert_subscribe_awaits_all_confirmations(SubscriptionKind::Pattern, &ctx).await;
         }
 
-        async fn assert_unsubscribe_awaits_all_confirmations(kind: SubscriptionKind) {
-            let ctx = TestContext::default();
+        async fn assert_unsubscribe_awaits_all_confirmations(
+            kind: SubscriptionKind,
+            ctx: &TestContext,
+        ) {
             let (mut sink, mut stream) = ctx.async_pubsub().await.unwrap().split();
             let mut ping_sink = sink.clone();
             let mut publish_conn = ctx.async_connection().await.unwrap();
@@ -1621,20 +1590,22 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_pubsub_unsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_unsubscribe_awaits_all_confirmations(SubscriptionKind::Channel).await;
+        async fn test_pubsub_unsubscribe_awaits_all_confirmations_issue_2423(ctx: TestContext) {
+            assert_unsubscribe_awaits_all_confirmations(SubscriptionKind::Channel, &ctx).await;
         }
 
         #[async_test]
-        async fn test_pubsub_punsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_unsubscribe_awaits_all_confirmations(SubscriptionKind::Pattern).await;
+        async fn test_pubsub_punsubscribe_awaits_all_confirmations_issue_2423(ctx: TestContext) {
+            assert_unsubscribe_awaits_all_confirmations(SubscriptionKind::Pattern, &ctx).await;
         }
 
         // Subscribing to one channel and then unsubscribing from it and from channels that were
         // never subscribed must leave the connection usable - the server sends a confirmation
         // for every argument, including the ones that weren't subscribed.
-        async fn assert_partial_unsubscribe_leaves_connection_usable(kind: SubscriptionKind) {
-            let ctx = TestContext::default();
+        async fn assert_partial_unsubscribe_leaves_connection_usable(
+            kind: SubscriptionKind,
+            ctx: &TestContext,
+        ) {
             let (mut sink, mut stream) = ctx.async_pubsub().await.unwrap().split();
             let mut ping_sink = sink.clone();
             let mut publish_conn = ctx.async_connection().await.unwrap();
@@ -1667,13 +1638,19 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_pubsub_partial_unsubscribe_leaves_connection_usable_issue_2423() {
-            assert_partial_unsubscribe_leaves_connection_usable(SubscriptionKind::Channel).await;
+        async fn test_pubsub_partial_unsubscribe_leaves_connection_usable_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_partial_unsubscribe_leaves_connection_usable(SubscriptionKind::Channel, &ctx)
+                .await;
         }
 
         #[async_test]
-        async fn test_pubsub_partial_punsubscribe_leaves_connection_usable_issue_2423() {
-            assert_partial_unsubscribe_leaves_connection_usable(SubscriptionKind::Pattern).await;
+        async fn test_pubsub_partial_punsubscribe_leaves_connection_usable_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_partial_unsubscribe_leaves_connection_usable(SubscriptionKind::Pattern, &ctx)
+                .await;
         }
 
         // A zero-argument UNSUBSCRIBE/PUNSUBSCRIBE is answered with one confirmation per active
@@ -1681,8 +1658,10 @@ mod basic_async {
         // number of confirmations is resolved from the tracked subscriptions when the first
         // confirmation arrives.
 
-        async fn assert_empty_unsubscribe_does_not_corrupt_connection(kind: SubscriptionKind) {
-            let ctx = TestContext::default();
+        async fn assert_empty_unsubscribe_does_not_corrupt_connection(
+            kind: SubscriptionKind,
+            ctx: &TestContext,
+        ) {
             let (mut sink, mut stream) = ctx.async_pubsub().await.unwrap().split();
             let mut ping_sink = sink.clone();
             let mut publish_conn = ctx.async_connection().await.unwrap();
@@ -1707,20 +1686,25 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_pubsub_empty_unsubscribe_does_not_corrupt_connection_issue_2423() {
-            assert_empty_unsubscribe_does_not_corrupt_connection(SubscriptionKind::Channel).await;
+        async fn test_pubsub_empty_unsubscribe_does_not_corrupt_connection_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_empty_unsubscribe_does_not_corrupt_connection(SubscriptionKind::Channel, &ctx)
+                .await;
         }
 
         #[async_test]
-        async fn test_pubsub_empty_punsubscribe_does_not_corrupt_connection_issue_2423() {
-            assert_empty_unsubscribe_does_not_corrupt_connection(SubscriptionKind::Pattern).await;
+        async fn test_pubsub_empty_punsubscribe_does_not_corrupt_connection_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_empty_unsubscribe_does_not_corrupt_connection(SubscriptionKind::Pattern, &ctx)
+                .await;
         }
 
         // A subscription command that is rejected by the server is answered with a single error
         // rather than with confirmations, and the error must not be swallowed.
         #[async_test]
-        async fn test_pubsub_rejected_subscribe_fails_without_waiting_issue_2423() {
-            let ctx = TestContext::default();
+        async fn test_pubsub_rejected_subscribe_fails_without_waiting_issue_2423(ctx: TestContext) {
             let mut pubsub_conn = ctx.async_pubsub().await.unwrap();
 
             let error = pubsub_conn
@@ -1738,12 +1722,11 @@ mod basic_async {
 
         // Runs a scenario on a fresh multiplexed connection that passes its pushes to the
         // returned channel. Subscriptions on a multiplexed connection require RESP3.
-        async fn assert_scenario_on_multiplexed(kind: SubscriptionKind, scenario: Scenario) {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
-                return;
-            }
-
+        async fn assert_scenario_on_multiplexed(
+            kind: SubscriptionKind,
+            scenario: Scenario,
+            ctx: &TestContext,
+        ) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::AsyncConnectionConfig::new().set_push_sender(tx);
             let conn = ctx
@@ -1755,60 +1738,89 @@ mod basic_async {
             assert_scenario_on(TAG, kind, scenario, conn, &mut rx).await;
         }
 
-        #[async_test]
-        async fn test_multiplexed_subscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Channel, Scenario::Subscribe).await;
-        }
-
-        #[async_test]
-        async fn test_multiplexed_psubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Pattern, Scenario::Subscribe).await;
-        }
-
-        #[async_test]
-        async fn test_multiplexed_unsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Channel, Scenario::Unsubscribe).await;
-        }
-
-        #[async_test]
-        async fn test_multiplexed_punsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Pattern, Scenario::Unsubscribe).await;
-        }
-
-        #[async_test]
-        async fn test_multiplexed_partial_unsubscribe_leaves_connection_usable_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Channel, Scenario::PartialUnsubscribe)
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_subscribe_awaits_all_confirmations_issue_2423(ctx: TestContext) {
+            assert_scenario_on_multiplexed(SubscriptionKind::Channel, Scenario::Subscribe, &ctx)
                 .await;
         }
 
-        #[async_test]
-        async fn test_multiplexed_partial_punsubscribe_leaves_connection_usable_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Pattern, Scenario::PartialUnsubscribe)
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_psubscribe_awaits_all_confirmations_issue_2423(ctx: TestContext) {
+            assert_scenario_on_multiplexed(SubscriptionKind::Pattern, Scenario::Subscribe, &ctx)
                 .await;
         }
 
-        #[async_test]
-        async fn test_multiplexed_empty_unsubscribe_does_not_corrupt_connection_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Channel, Scenario::EmptyUnsubscribe)
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_unsubscribe_awaits_all_confirmations_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_multiplexed(SubscriptionKind::Channel, Scenario::Unsubscribe, &ctx)
                 .await;
         }
 
-        #[async_test]
-        async fn test_multiplexed_empty_punsubscribe_does_not_corrupt_connection_issue_2423() {
-            assert_scenario_on_multiplexed(SubscriptionKind::Pattern, Scenario::EmptyUnsubscribe)
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_punsubscribe_awaits_all_confirmations_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_multiplexed(SubscriptionKind::Pattern, Scenario::Unsubscribe, &ctx)
                 .await;
+        }
+
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_partial_unsubscribe_leaves_connection_usable_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_multiplexed(
+                SubscriptionKind::Channel,
+                Scenario::PartialUnsubscribe,
+                &ctx,
+            )
+            .await;
+        }
+
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_partial_punsubscribe_leaves_connection_usable_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_multiplexed(
+                SubscriptionKind::Pattern,
+                Scenario::PartialUnsubscribe,
+                &ctx,
+            )
+            .await;
+        }
+
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_empty_unsubscribe_does_not_corrupt_connection_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_multiplexed(
+                SubscriptionKind::Channel,
+                Scenario::EmptyUnsubscribe,
+                &ctx,
+            )
+            .await;
+        }
+
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_empty_punsubscribe_does_not_corrupt_connection_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_multiplexed(
+                SubscriptionKind::Pattern,
+                Scenario::EmptyUnsubscribe,
+                &ctx,
+            )
+            .await;
         }
 
         // A subscription command that is rejected by the server is answered with a single error
         // rather than with confirmations, so the request must not wait for confirmations that
         // will never arrive.
-        #[async_test]
-        async fn test_multiplexed_rejected_subscribe_fails_without_waiting_issue_2423() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
-                return;
-            }
-
+        #[async_test(protocol = "resp3")]
+        async fn test_multiplexed_rejected_subscribe_fails_without_waiting_issue_2423(
+            ctx: TestContext,
+        ) {
             let mut conn = ctx.client.get_multiplexed_async_connection().await.unwrap();
 
             let error = conn.subscribe(Vec::<String>::new()).await.unwrap_err();
@@ -1826,12 +1838,11 @@ mod basic_async {
         // Runs a scenario on a fresh connection manager that passes its pushes to the returned
         // channel. Subscriptions on a connection manager require RESP3.
         #[cfg(feature = "connection-manager")]
-        async fn assert_scenario_on_connection_manager(kind: SubscriptionKind, scenario: Scenario) {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
-                return;
-            }
-
+        async fn assert_scenario_on_connection_manager(
+            kind: SubscriptionKind,
+            scenario: Scenario,
+            ctx: &TestContext,
+        ) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::aio::ConnectionManagerConfig::new().set_push_sender(tx);
             let conn = ctx
@@ -1845,79 +1856,112 @@ mod basic_async {
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_subscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_connection_manager(SubscriptionKind::Channel, Scenario::Subscribe)
-                .await;
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_subscribe_awaits_all_confirmations_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_connection_manager(
+                SubscriptionKind::Channel,
+                Scenario::Subscribe,
+                &ctx,
+            )
+            .await;
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_psubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_connection_manager(SubscriptionKind::Pattern, Scenario::Subscribe)
-                .await;
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_psubscribe_awaits_all_confirmations_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_connection_manager(
+                SubscriptionKind::Pattern,
+                Scenario::Subscribe,
+                &ctx,
+            )
+            .await;
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_unsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_connection_manager(SubscriptionKind::Channel, Scenario::Unsubscribe)
-                .await;
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_unsubscribe_awaits_all_confirmations_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_connection_manager(
+                SubscriptionKind::Channel,
+                Scenario::Unsubscribe,
+                &ctx,
+            )
+            .await;
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_punsubscribe_awaits_all_confirmations_issue_2423() {
-            assert_scenario_on_connection_manager(SubscriptionKind::Pattern, Scenario::Unsubscribe)
-                .await;
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_punsubscribe_awaits_all_confirmations_issue_2423(
+            ctx: TestContext,
+        ) {
+            assert_scenario_on_connection_manager(
+                SubscriptionKind::Pattern,
+                Scenario::Unsubscribe,
+                &ctx,
+            )
+            .await;
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_partial_unsubscribe_leaves_connection_usable_issue_2423() {
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_partial_unsubscribe_leaves_connection_usable_issue_2423(
+            ctx: TestContext,
+        ) {
             assert_scenario_on_connection_manager(
                 SubscriptionKind::Channel,
                 Scenario::PartialUnsubscribe,
+                &ctx,
             )
             .await;
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_partial_punsubscribe_leaves_connection_usable_issue_2423()
-        {
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_partial_punsubscribe_leaves_connection_usable_issue_2423(
+            ctx: TestContext,
+        ) {
             assert_scenario_on_connection_manager(
                 SubscriptionKind::Pattern,
                 Scenario::PartialUnsubscribe,
+                &ctx,
             )
             .await;
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_empty_unsubscribe_does_not_corrupt_connection_issue_2423()
-        {
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_empty_unsubscribe_does_not_corrupt_connection_issue_2423(
+            ctx: TestContext,
+        ) {
             assert_scenario_on_connection_manager(
                 SubscriptionKind::Channel,
                 Scenario::EmptyUnsubscribe,
+                &ctx,
             )
             .await;
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423
         #[cfg(feature = "connection-manager")]
-        #[async_test]
-        async fn test_connection_manager_empty_punsubscribe_does_not_corrupt_connection_issue_2423()
-        {
+        #[async_test(protocol = "resp3")]
+        async fn test_connection_manager_empty_punsubscribe_does_not_corrupt_connection_issue_2423(
+            ctx: TestContext,
+        ) {
             assert_scenario_on_connection_manager(
                 SubscriptionKind::Pattern,
                 Scenario::EmptyUnsubscribe,
+                &ctx,
             )
             .await;
         }
@@ -1954,13 +1998,12 @@ mod basic_async {
 
     #[async_test]
     #[cfg(feature = "connection-manager")]
-    async fn test_connection_manager_reconnect_after_delay() {
+    async fn test_connection_manager_reconnect_after_delay(ctx: TestContext) {
         let max_delay_between_attempts = Duration::from_millis(2);
         let mut config = redis::aio::ConnectionManagerConfig::new()
             .set_exponent_base(10000.0)
             .set_max_delay(max_delay_between_attempts);
 
-        let ctx = TestContext::default();
         let protocol = ctx.protocol;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2001,17 +2044,13 @@ mod basic_async {
     }
 
     #[cfg(feature = "connection-manager")]
-    #[async_test]
-    async fn test_manager_should_reconnect_without_actions_if_resp3_is_set() {
-        let ctx = TestContext::default();
-        if !ctx.protocol.supports_resp3() {
-            return;
-        }
-
+    #[async_test(protocol = "resp3")]
+    async fn test_manager_should_reconnect_without_actions_if_resp3_is_set(ctx: TestContext) {
         let max_delay_between_attempts = Duration::from_millis(2);
         let config = redis::aio::ConnectionManagerConfig::new()
             .set_exponent_base(10000.0)
-            .set_max_delay(max_delay_between_attempts);
+            .set_max_delay(max_delay_between_attempts)
+            .set_number_of_retries(10_000);
 
         let mut conn = ctx
             .client
@@ -2029,9 +2068,8 @@ mod basic_async {
     }
 
     #[cfg(feature = "connection-manager")]
-    #[async_test]
-    async fn test_manager_should_completely_disconnect_when_drop() {
-        let ctx = TestContext::default();
+    #[async_test(protocol = "resp3")]
+    async fn test_manager_should_completely_disconnect_when_drop(ctx: TestContext) {
         let redis = RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP3);
         let connection_info = ctx.server.connection_info().set_redis_settings(redis);
         let client = redis::Client::open(connection_info).unwrap();
@@ -2070,13 +2108,10 @@ mod basic_async {
     }
 
     #[cfg(feature = "connection-manager")]
-    #[async_test]
-    async fn test_manager_should_reconnect_without_actions_if_push_sender_is_set_even_after_sender_returns_error()
-     {
-        let ctx = TestContext::default();
-        if !ctx.protocol.supports_resp3() {
-            return;
-        }
+    #[async_test(protocol = "resp3")]
+    async fn test_manager_should_reconnect_without_actions_if_push_sender_is_set_even_after_sender_returns_error(
+        ctx: TestContext,
+    ) {
         println!("running");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -2084,7 +2119,8 @@ mod basic_async {
         let config = redis::aio::ConnectionManagerConfig::new()
             .set_exponent_base(10000.0)
             .set_push_sender(tx)
-            .set_max_delay(max_delay_between_attempts);
+            .set_max_delay(max_delay_between_attempts)
+            .set_number_of_retries(10_000);
 
         let mut conn = ctx
             .client
@@ -2114,9 +2150,9 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_multiplexed_connection_kills_connection_on_drop_even_when_blocking() {
-        let ctx = TestContext::default();
-
+    async fn test_multiplexed_connection_kills_connection_on_drop_even_when_blocking(
+        ctx: TestContext,
+    ) {
         let mut conn = ctx.async_connection().await.unwrap();
         let mut connection_to_dispose_of = ctx.async_connection().await.unwrap();
         connection_to_dispose_of.set_response_timeout(Duration::from_millis(1));
@@ -2151,9 +2187,7 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_monitor() {
-        let ctx = TestContext::default();
-
+    async fn test_monitor(ctx: TestContext) {
         let mut conn = ctx.async_connection().await.unwrap();
         let monitor_conn = ctx.client.get_async_monitor().await.unwrap();
         let mut stream = monitor_conn.into_on_message();
@@ -2177,7 +2211,10 @@ mod basic_async {
         #[cfg_attr(feature = "tokio-comp", case::tokio(RuntimeType::Tokio))]
         #[cfg_attr(feature = "smol-comp", case::smol(RuntimeType::Smol))]
         fn test_should_connect_mtls(#[case] runtime: RuntimeType) {
-            let ctx = TestContextBuilder::new().mtls(true).build();
+            let ctx = TestContextBuilder::new()
+                .server_type(redis_test::server::ServerType::TcpTls)
+                .mtls(true)
+                .build();
 
             let connect = ctx.client.get_multiplexed_async_connection();
             block_on_all(
@@ -2201,7 +2238,10 @@ mod basic_async {
         #[cfg_attr(feature = "tokio-comp", case::tokio(RuntimeType::Tokio))]
         #[cfg_attr(feature = "smol-comp", case::smol(RuntimeType::Smol))]
         fn test_should_not_connect_if_tls_active(#[case] runtime: RuntimeType) {
-            let ctx = TestContextBuilder::new().mtls(true).build();
+            let ctx = TestContextBuilder::new()
+                .server_type(redis_test::server::ServerType::TcpTls)
+                .mtls(true)
+                .build();
 
             let client =
                 build_single_client(ctx.server.connection_info(), &ctx.server.tls_paths, false)
@@ -2223,7 +2263,7 @@ mod basic_async {
                 runtime,
             );
 
-            // depends on server type set (REDISRS_SERVER_TYPE)
+            // server type depends on the tls variant selected by the test macro
             match ctx.server.connection_info().addr() {
                 redis::ConnectionAddr::TcpTls { .. } => {
                     if result.is_ok() {
@@ -2243,10 +2283,9 @@ mod basic_async {
         }
     }
 
-    #[async_test]
+    #[async_test(protocol = "resp3")]
     #[cfg(feature = "connection-manager")]
-    async fn test_resp3_pushes_connection_manager() {
-        let ctx = TestContext::default();
+    async fn test_resp3_pushes_connection_manager(ctx: TestContext) {
         let redis = RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP3);
         let connection_info = ctx.server.connection_info().set_redis_settings(redis);
         let client = redis::Client::open(connection_info).unwrap();
@@ -2271,9 +2310,8 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_select_db() {
-        let ctx = TestContext::default();
-        let redis = redis_settings().set_db(5);
+    async fn test_select_db(ctx: TestContext) {
+        let redis = redis_settings().set_db(5).set_protocol(ctx.protocol);
         let connection_info = ctx.server.connection_info().set_redis_settings(redis);
         let client = redis::Client::open(connection_info).unwrap();
 
@@ -2287,13 +2325,10 @@ mod basic_async {
         assert!(info.contains("db=5"));
     }
 
-    #[async_test]
-    async fn test_multiplexed_connection_send_single_disconnect_on_connection_failure() {
-        let mut ctx = TestContext::default();
-        if !ctx.protocol.supports_resp3() {
-            return;
-        }
-
+    #[async_test(protocol = "resp3")]
+    async fn test_multiplexed_connection_send_single_disconnect_on_connection_failure(
+        mut ctx: TestContext,
+    ) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let config = redis::AsyncConnectionConfig::new().set_push_sender(tx);
         let _res = ctx
@@ -2311,8 +2346,7 @@ mod basic_async {
     }
 
     #[async_test]
-    async fn test_fail_on_empty_command() {
-        let ctx = TestContext::default();
+    async fn test_fail_on_empty_command(ctx: TestContext) {
         let mut connection = ctx.async_connection().await.unwrap();
 
         let error: RedisError = redis::Pipeline::new()
@@ -2367,8 +2401,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_transaction_should_retry_on_watch() {
-            let ctx = TestContext::default();
+        async fn test_transaction_should_retry_on_watch(ctx: TestContext) {
             let con1 = ctx.async_connection().await.unwrap();
             let mut con2 = ctx.async_connection().await.unwrap();
 
@@ -2413,8 +2446,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_transaction_should_retry_on_none_from_closure() {
-            let ctx = TestContext::default();
+        async fn test_transaction_should_retry_on_none_from_closure(ctx: TestContext) {
             let con = ctx.async_connection().await.unwrap();
 
             let attempts = Arc::new(AtomicUsize::new(0));
@@ -2440,8 +2472,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_transaction_abort_if_internal_function_returns_error() {
-            let ctx = TestContext::default();
+        async fn test_transaction_abort_if_internal_function_returns_error(ctx: TestContext) {
             let con = ctx.async_connection().await.unwrap();
             let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -2482,9 +2513,7 @@ mod basic_async {
         use super::*;
 
         #[async_test]
-        async fn test_lazy_connection_manager_can_be_created_synchronously() {
-            let ctx = TestContext::default();
-
+        async fn test_lazy_connection_manager_can_be_created_synchronously(ctx: TestContext) {
             let config = redis::aio::ConnectionManagerConfig::new()
                 .set_pipeline_buffer_size(100)
                 .set_number_of_retries(3);
@@ -2498,9 +2527,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_lazy_connection_manager_reconnects_after_disconnect() {
-            let ctx = TestContext::default();
-
+        async fn test_lazy_connection_manager_reconnects_after_disconnect(ctx: TestContext) {
             let max_delay_between_attempts = Duration::from_millis(2);
             let config = redis::aio::ConnectionManagerConfig::new()
                 .set_max_delay(max_delay_between_attempts);
@@ -2531,9 +2558,7 @@ mod basic_async {
         }
 
         #[async_test]
-        async fn test_lazy_connection_manager_can_be_cloned_before_sending() {
-            let ctx = TestContext::default();
-
+        async fn test_lazy_connection_manager_can_be_cloned_before_sending(ctx: TestContext) {
             let config = redis::aio::ConnectionManagerConfig::new();
             let manager = ctx.client.get_connection_manager_lazy(config).unwrap();
             let mut manager1 = manager.clone();
@@ -2549,13 +2574,8 @@ mod basic_async {
             assert_eq!(result2, "value1");
         }
 
-        #[async_test]
-        async fn test_lazy_connection_manager_with_resp3_push() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
-                return;
-            }
-
+        #[async_test(protocol = "resp3")]
+        async fn test_lazy_connection_manager_with_resp3_push(ctx: TestContext) {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::aio::ConnectionManagerConfig::new().set_push_sender(tx);
 
