@@ -38,14 +38,14 @@ implements the `FromRedisValue` trait.
 ```rust
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> Option<isize> {
+fn fetch_an_integer() -> redis::RedisResult<Option<isize>> {
     // connect to redis
     let client = redis::Client::open("redis://127.0.0.1/")?;
     let mut con = client.get_connection()?;
-    // `set` returns a `()`, so we don't need to specify the return type manually unlike in the previous example.
+    // `set` returns a `()`, so we don't need to specify the return type manually unlike in the next example.
     con.set("my_key", 42)?;
     // `get_int` returns Option<isize>, as the key may not be found.
-    con.get_int("my_key").unwrap()
+    con.get_int("my_key")
 }
 ```
 
@@ -214,7 +214,7 @@ you can specify multiple.
 use redis::cluster::ClusterClient;
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> String {
+fn fetch_an_integer() -> Option<String> {
     let nodes = vec!["redis://127.0.0.1/"];
     let client = ClusterClient::new(nodes).unwrap();
     let mut connection = client.get_connection().unwrap();
@@ -232,7 +232,7 @@ with your preferred async runtime, e.g.:
 use redis::cluster::ClusterClient;
 use redis::AsyncTypedCommands;
 
-async fn fetch_an_integer() -> String {
+async fn fetch_an_integer() -> Option<String> {
     let nodes = vec!["redis://127.0.0.1/"];
     let client = ClusterClient::new(nodes).unwrap();
     let mut connection = client.get_async_connection().await.unwrap();
@@ -247,22 +247,22 @@ Support for the RedisJSON Module can be enabled by specifying "json" as a featur
 
 `redis = { version = "2", features = ["json"] }`
 
-Then you can simply import the `JsonCommands` trait which will add the `json` commands to all Redis Connections (not to be confused with just `Commands` which only adds the default commands)
+Then the `json` commands are part of the `Commands` and `TypedCommands` traits (and their async variants), like the default commands
 
 ```rust
 use redis::Client;
-use redis::JsonCommands;
+use redis::Commands;
 use redis::RedisResult;
-use redis::ToRedisArgs;
+use redis::ToSingleRedisArg;
 
 // Result returns Ok(true) if the value was set
 // Result returns Err(e) if there was an error with the server itself OR serde_json was unable to serialize the boolean
-fn set_json_bool<P: ToRedisArgs>(key: P, path: P, b: bool) -> RedisResult<bool> {
+fn set_json_bool<P: ToSingleRedisArg>(key: P, path: P, b: bool) -> RedisResult<bool> {
     let client = Client::open("redis://127.0.0.1").unwrap();
-    let connection = client.get_connection().unwrap();
+    let mut connection = client.get_connection().unwrap();
 
     // runs `JSON.SET {key} {path} {b}`
-    connection.json_set(key, path, b)?
+    connection.json_set(key, path, &b)
 }
 
 ```
