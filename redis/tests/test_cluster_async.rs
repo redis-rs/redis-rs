@@ -4771,6 +4771,7 @@ mod cluster_async {
         let name = "test_async_cluster_refresh_hands_new_and_failed_nodes_to_reconnect_loop";
         let started = Arc::new(AtomicBool::new(false));
         let dialed = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let dialed_notify = Arc::new(Notify::new());
         let refreshed = AtomicBool::new(false);
         let MockEnv {
             runtime,
@@ -4785,11 +4786,13 @@ mod cluster_async {
             {
                 let started = started.clone();
                 let dialed = dialed.clone();
+                let dialed_notify = dialed_notify.clone();
                 move |cmd: &[u8], port| {
                     let started = started.load(Ordering::SeqCst);
                     // With read routing, new connections send READONLY, and checks send PING.
                     if started && contains_slice(cmd, b"READONLY") {
                         dialed.lock().unwrap().insert(port);
+                        dialed_notify.notify_one();
                     }
                     // After the failover, 6379 fails its slot query and every check, and 6381
                     // joins as a replica.
@@ -4834,7 +4837,7 @@ mod cluster_async {
                 // Nothing is sent to 6379 or 6381 from here on, so only `reconnect_loop` can
                 // dial them.
                 while dialed.lock().unwrap().len() < 2 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    dialed_notify.notified().await;
                 }
                 write
             })
@@ -4887,7 +4890,8 @@ mod cluster_async {
             },
         );
         started.store(true, Ordering::SeqCst);
-        // `reconnect_loop` repairs 6380 while the refresh is still checking 6379.
+        // `reconnect_loop` repairs 6380 while the refresh is still checking 6379. Delays, not a hold:
+        // no command marks the moment `reconnect_loop` installs the repaired connection.
         add_mock_delay(name, |cmd, port| match (is_connection_check(cmd), port) {
             (true, 6380) => Duration::from_millis(50),
             (true, _) => Duration::from_millis(500),
