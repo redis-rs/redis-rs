@@ -49,6 +49,8 @@ pub struct ClusterPipeline {
     args: Vec<Arg<usize>>,
     commands: Vec<CommandRecord>,
     ignore_errors: bool,
+    /// Lets a pipeline without hooks skip the pass over its replies.
+    has_reply_hooks: bool,
 }
 
 /// A cluster pipeline is almost identical to a normal [Pipeline](crate::pipeline::Pipeline), with two exceptions:
@@ -86,6 +88,7 @@ impl ClusterPipeline {
             args: Vec::new(),
             commands: Vec::new(),
             ignore_errors: false,
+            has_reply_hooks: false,
         }
     }
 
