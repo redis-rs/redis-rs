@@ -1112,11 +1112,18 @@ where
         connections: &mut ConnectionMap<C>,
         nodes: HashSet<NodeAddress>,
     ) {
+        // `connections` lacks a node's current connection when the refresh started from the
+        // initial connections, or when the connection was made after the refresh started. Then the
+        // current map's connection is checked instead, and reused if it still answers.
+        let mut current_connections = self.conn_lock.lock().unwrap().0.clone();
         let nodes_len = nodes.len();
         let addresses_and_connections_iter = nodes
             .into_iter()
             .map(|addr| {
-                let connection = connections.remove(&addr).and_then(ConnState::into_conn);
+                let connection = connections
+                    .remove(&addr)
+                    .or_else(|| current_connections.remove(&addr))
+                    .and_then(ConnState::into_conn);
                 async move {
                     let res = get_or_create_conn(
                         &addr,

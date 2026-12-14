@@ -2229,6 +2229,93 @@ mod cluster_async {
         assert_eq!(recovered, Ok(Some(123)));
     }
 
+    // The only node redirects a request and then can't serve CLUSTER SLOTS, so the slot refresh the
+    // redirect starts fails and the client asks the initial node for the topology. The node still
+    // serves requests, so the client keeps its connection to it instead of opening another.
+    #[test]
+    fn test_async_cluster_reconnect_to_initial_nodes_keeps_working_connections() {
+        let name = "test_async_cluster_reconnect_to_initial_nodes_keeps_working_connections";
+
+        // 0: healthy, 1: 6380 fails CLUSTER SLOTS, 2: the initial node served the topology.
+        let phase = atomic::AtomicU8::new(0);
+        // With read routing, a new connection sends READONLY, while a check of one sends PING.
+        let connections_to_6380 = Arc::new(atomic::AtomicUsize::new(0));
+        let connections_to_6380_clone = connections_to_6380.clone();
+        let checked_6380 = Arc::new(tokio::sync::Notify::new());
+        let checked_6380_clone = checked_6380.clone();
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .read_routing_strategy(RandomReplicaStrategy::new())
+                .retries(2)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            move |cmd: &[u8], port| {
+                let current_phase = phase.load(Ordering::SeqCst);
+                let is_slots = contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS");
+                match port {
+                    6380 if is_connection_check(cmd) => {
+                        if contains_slice(cmd, b"READONLY") {
+                            connections_to_6380_clone.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if current_phase == 2 {
+                            checked_6380_clone.notify_one();
+                        }
+                    }
+                    6380 if is_slots && current_phase == 1 => {
+                        return Err(parse_redis_value(b"-ERR CLUSTER SLOTS unavailable\r\n"));
+                    }
+                    6379 if is_slots && current_phase == 1 => phase.store(2, Ordering::SeqCst),
+                    _ => {}
+                }
+                respond_startup_with_replica_using_config(
+                    name,
+                    cmd,
+                    Some(vec![MockSlotRange {
+                        primary_port: 6380,
+                        replica_ports: vec![],
+                        slot_range: (0..16383),
+                    }]),
+                )?;
+                assert_eq!(
+                    port, 6380,
+                    "the initial node got a command that isn't part of connecting"
+                );
+                if current_phase == 0 {
+                    phase.store(1, Ordering::SeqCst);
+                    Err(parse_redis_value(
+                        format!("-MOVED 123 {name}:6380\r\n").as_bytes(),
+                    ))
+                } else {
+                    Err(Ok(redis_value!("123")))
+                }
+            },
+        );
+        let connections_before = connections_to_6380.load(Ordering::SeqCst);
+
+        runtime.block_on(async move {
+            let value = cmd("GET")
+                .arg("test")
+                .query_async::<Option<i32>>(&mut connection)
+                .await;
+            assert_eq!(value, Ok(Some(123)));
+            // Notified when the reconnect to the initial node checks or connects 6380.
+            tokio::time::timeout(Duration::from_secs(5), checked_6380.notified())
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            connections_to_6380.load(Ordering::SeqCst),
+            connections_before
+        );
+    }
+
     fn test_async_cluster_fan_out(
         name: &'static str,
         command: &'static str,
