@@ -97,7 +97,7 @@
 //! }
 //! ```
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt,
     future::Future,
     io,
@@ -999,11 +999,18 @@ where
             subscription_tracker,
         )
         .await?;
-        self.conn_lock
-            .lock()
-            .unwrap()
-            .0
-            .insert(addr.clone(), ConnState::Connected(conn.clone()));
+        {
+            let mut guard = self.conn_lock.lock().unwrap();
+            // `reconnect_loop` may have installed and resubscribed a connection meanwhile.
+            let entry = guard.0.entry(addr.clone());
+            if let Entry::Occupied(occupied) = &entry
+                && let ConnState::Connected(existing) = occupied.get()
+            {
+                return Ok(existing.clone());
+            }
+            entry.insert_entry(ConnState::Connected(conn.clone()));
+        }
+        self.resubscribe_node(addr);
         Ok(conn)
     }
 
@@ -1231,29 +1238,25 @@ where
     let mut attempts = 0;
     loop {
         attempts += 1;
-        if core
-            .cluster_params
-            .max_connection_attempts
-            .is_some_and(|max| max.get() < attempts)
-        {
-            core.conn_lock.lock().unwrap().0.remove(&addr);
-            break;
-        }
         let prev = {
-            let guard = core.conn_lock.lock().unwrap();
-            let in_topology = guard.1.addresses_for_all_nodes().contains(&addr);
-            let entry = guard.0.get(&addr);
-            if matches!(entry, Some(ConnState::Connected(_))) {
-                break;
+            let mut guard = core.conn_lock.lock().unwrap();
+            let (connections, slots) = &mut *guard;
+            let give_up = || {
+                core.cluster_params
+                    .max_connection_attempts
+                    .is_some_and(|max| max.get() < attempts)
+                    || !slots.addresses_for_all_nodes().contains(&addr)
+            };
+            match connections.entry(addr.clone()) {
+                Entry::Occupied(entry) if matches!(entry.get(), ConnState::Connected(_)) => break,
+                Entry::Occupied(entry) if give_up() => {
+                    entry.remove();
+                    break;
+                }
+                Entry::Vacant(_) if give_up() => break,
+                Entry::Occupied(entry) => entry.get().connected_or_reconnecting(),
+                Entry::Vacant(_) => None,
             }
-            let prev_conn = entry.and_then(ConnState::connected_or_reconnecting);
-            drop(guard);
-
-            if !in_topology {
-                core.conn_lock.lock().unwrap().0.remove(&addr);
-                break;
-            }
-            prev_conn
         };
 
         match get_or_create_conn(
@@ -1268,12 +1271,19 @@ where
             Ok(conn) => {
                 let newly_installed = {
                     let mut guard = core.conn_lock.lock().unwrap();
-
-                    if matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
-                        false
-                    } else {
-                        guard.0.insert(addr.clone(), ConnState::Connected(conn));
-                        true
+                    let (connections, slots) = &mut *guard;
+                    match connections.entry(addr.clone()) {
+                        Entry::Occupied(entry)
+                            if matches!(entry.get(), ConnState::Connected(_)) =>
+                        {
+                            false
+                        }
+                        // A refresh may have dropped the node while it was connecting.
+                        _ if !slots.addresses_for_all_nodes().contains(&addr) => false,
+                        entry => {
+                            entry.insert_entry(ConnState::Connected(conn));
+                            true
+                        }
                     }
                 };
 
@@ -2249,5 +2259,81 @@ mod tests {
             result.now_or_never().unwrap().unwrap_err().code(),
             Some("OOM")
         );
+    }
+
+    /// Connects at once and answers every command with `PONG`.
+    #[derive(Clone)]
+    struct PongConnection;
+
+    impl Connect for PongConnection {
+        fn connect_with_config<'a, T>(
+            _info: T,
+            _config: AsyncConnectionConfig,
+        ) -> RedisFuture<'a, Self>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            Box::pin(future::ok(Self))
+        }
+    }
+
+    impl ConnectionLike for PongConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            Box::pin(future::ok(Value::SimpleString("PONG".into())))
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a crate::Pipeline,
+            _offset: usize,
+            _count: usize,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            Box::pin(future::ok(Vec::new()))
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn connect_check_and_add_resubscribes_the_node_only_when_it_installs_the_connection() {
+        let node = addr("node:6379");
+        let mut tracker = SubscriptionTracker::default();
+        subscribe(&mut tracker, SubscriptionAction::Subscribe, &["foo"]);
+        let (pending_requests_tx, mut pending_requests_rx) = mpsc::unbounded_channel();
+        let core = Core(Arc::new(InnerCore {
+            conn_lock: Mutex::new((
+                HashMap::from([(node.clone(), ConnState::Reconnecting(PongConnection))]),
+                SlotMap::from_slots(vec![SlotRange::new(0, 16_383, node.clone(), vec![])]),
+            )),
+            topology_epoch: AtomicU64::new(0),
+            cluster_params: ClusterParams::default(),
+            pending_requests_tx,
+            initial_nodes: Vec::new(),
+            subscription_tracker: Some(Arc::new(Mutex::new(tracker))),
+            routing_strategy: None,
+            push_sender: futures_channel::mpsc::unbounded().0,
+        }));
+
+        // Like a redirect to a node that `reconnect_loop` is repairing.
+        core.connect_check_and_add(&node)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let CmdArg::Cmd { cmd, .. } = pending_requests_rx.try_recv().unwrap().cmd else {
+            panic!("expected a resubscription command");
+        };
+        assert_eq!(
+            cmd.get_packed_command(),
+            crate::cmd("SUBSCRIBE").arg("foo").get_packed_command()
+        );
+
+        // The node already has a live connection, which was resubscribed when it was installed.
+        core.connect_check_and_add(&node)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(pending_requests_rx.try_recv().is_err());
     }
 }
