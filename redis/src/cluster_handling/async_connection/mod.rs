@@ -879,6 +879,7 @@ where
     }
 
     async fn get_connection(&self, route: InternalSingleNodeRouting<C>) -> ConnectionLookup<C> {
+        let is_user_address = matches!(route, InternalSingleNodeRouting::ByUserAddress(_));
         let route = match route {
             InternalSingleNodeRouting::Random => {
                 let guard = self.conn_lock.lock().unwrap();
@@ -900,20 +901,19 @@ where
                     .await
                     .map_err(|err| (OperationTarget::NotFound, err));
             }
-            InternalSingleNodeRouting::ByAddress {
-                address,
-                from_caller,
-            } => {
+            InternalSingleNodeRouting::ByAddress(address)
+            | InternalSingleNodeRouting::ByUserAddress(address) => {
                 let guard = self.conn_lock.lock().unwrap();
                 let target = match guard.0.get(&address) {
                     Some(ConnState::Connected(conn)) => return Ok((address, conn.clone())),
-                    None if from_caller
+                    None if is_user_address
                         && guard
                             .0
                             .values()
-                            .any(|state| matches!(state, ConnState::Connected(_))) =>
+                            .any(|state| matches!(state, ConnState::Connected(_)))
+                        && !guard.1.values().flatten().any(|node| node == &address) =>
                     {
-                        OperationTarget::AddressNotFound
+                        OperationTarget::UnknownUserRequestedAddress
                     }
                     _ => OperationTarget::NotFound,
                 };
@@ -1202,11 +1202,7 @@ where
                 sender: request::ResultExpectation::Internal,
                 cmd: CmdArg::Cmd {
                     cmd: Arc::new(cmd),
-                    routing: InternalSingleNodeRouting::ByAddress {
-                        address: addr.clone(),
-                        from_caller: false,
-                    }
-                    .into(),
+                    routing: InternalSingleNodeRouting::ByAddress(addr.clone()).into(),
                 },
             };
             let _ = self
@@ -1328,7 +1324,7 @@ pub(crate) enum Response {
 #[derive(Debug)]
 enum OperationTarget {
     Node { address: NodeAddress },
-    AddressNotFound,
+    UnknownUserRequestedAddress,
     NotFound,
     FanOut,
 }

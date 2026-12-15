@@ -1336,6 +1336,46 @@ mod cluster_async {
     }
 
     #[test]
+    fn test_async_cluster_by_address_recovers_node_in_slot_map() {
+        let name = "by_address_node_in_slot_map";
+        let node_available = Arc::new(AtomicBool::new(false));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}:6379")]).retries(1),
+            name,
+            {
+                let node_available = node_available.clone();
+                move |command, port| {
+                    if port == 6380 && !node_available.load(Ordering::SeqCst) {
+                        return Err(Err(broken_pipe_error()));
+                    }
+                    respond_startup_two_nodes(name, command)?;
+                    assert_eq!(port, 6380);
+                    assert!(contains_slice(command, b"GET"));
+                    Err(Ok(Value::Int(123)))
+                }
+            },
+        );
+        // The slot map includes 6380, but its connection failed during startup.
+        node_available.store(true, Ordering::SeqCst);
+
+        let mut get = cmd("GET");
+        get.arg("foo");
+        let reply = runtime.block_on(connection.route_command(
+            get,
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                host: name.into(),
+                port: 6380,
+            }),
+        ));
+        assert_eq!(reply, Ok(Value::Int(123)));
+    }
+
+    #[test]
     fn test_async_cluster_ask_redirect() {
         let name = "test_async_cluster_ask_redirect";
         let completed = Arc::new(AtomicI32::new(0));
