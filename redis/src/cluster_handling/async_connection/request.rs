@@ -226,6 +226,10 @@ pub(crate) fn choose_response<C>(
         actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
 
     match (target, retry_method) {
+        (OperationTarget::UnknownUserRequestedAddress, _) => {
+            request.sender.send(Err(err));
+            (None, PollFlushAction::None)
+        }
         (_, RetryMethod::ReconnectFromInitialConnections) => {
             let retry = retry_or_send!(|mut request: PendingRequest<C>| {
                 request.cmd.reset_routing();
@@ -643,6 +647,26 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
         assert_eq!(next, PollFlushAction::None);
+    }
+
+    #[test]
+    fn unknown_user_requested_address_returns_error_without_retry_or_recovery() {
+        let retry_params = RetryParams::default();
+        let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries - 1);
+        let error = RedisError::from((
+            crate::ErrorKind::ClusterConnectionNotFound,
+            "Requested connection not found",
+            ADDRESS.to_string(),
+        ));
+        let result = (OperationTarget::UnknownUserRequestedAddress, 0, Err(error));
+
+        let (retry, action) = choose_response(result, request, &retry_params);
+
+        let error = receiver.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::ClusterConnectionNotFound);
+        assert_eq!(error.detail(), Some(ADDRESS.to_string().as_str()));
+        assert!(retry.is_none());
+        assert_eq!(action, PollFlushAction::None);
     }
 
     #[test]
