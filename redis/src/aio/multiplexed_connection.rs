@@ -1193,7 +1193,10 @@ impl MultiplexedConnection {
                 // already applied authenticates as the same user.
                 Err(err)
                     if attempt < RE_AUTHENTICATION_ATTEMPTS
-                        && matches!(err.retry_method(), crate::RetryMethod::RetryImmediately) =>
+                        && (matches!(err.retry_method(), crate::RetryMethod::RetryImmediately)
+                            || err
+                                .as_io_error()
+                                .is_some_and(|err| err.kind() == std::io::ErrorKind::TimedOut)) =>
                 {
                     warn!("Re-authentication attempt {attempt} failed, retrying: {err}");
                     Runtime::locate().sleep(Duration::from_millis(5)).await;
