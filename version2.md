@@ -614,3 +614,9 @@ Cluster routing has been updated for commands that fan out or use a non-default 
 For errors that wrap another error (I/O, TLS, JSON, and a refused RESP2 `AUTH`), `source()` used to return the `Arc` holding that error, so downcasting it to the real type failed (see [this issue](https://github.com/redis-rs/redis-rs/issues/2625)). It now returns the wrapped error, so `err.source().and_then(|s| s.downcast_ref::<std::io::Error>())` works. Display and the rest of the source chain are unchanged.
 
 **Migration:** If you downcast `source()` to `Arc<dyn std::error::Error + Send + Sync>`, downcast to the wrapped type instead.
+
+### `aio::MultiplexedConnection` and `aio::PubSub` no longer implement `UnwindSafe` and `RefUnwindSafe`
+
+The async connections now use `futures-channel`'s channels instead of tokio's (to allow dropping the `tokio::sync` dependency later), and `MultiplexedConnection` uses tokio's semaphore instead of `async-lock`'s when running on tokio. Neither `futures-channel`'s `mpsc::Sender` nor tokio's `Semaphore` (when tokio's `parking_lot` feature is enabled) implements these auto traits, so `MultiplexedConnection` and `PubSub` lost them too. No API changed and the connections behave the same after a caught panic: they remain cancellation-safe, so unwinding through a request is the same as dropping its future. `ConnectionManager`, the cluster connections and the sync `Connection` never implemented these traits, so they're unaffected.
+
+**Migration:** If you pass one of these connections into `std::panic::catch_unwind` or another API that requires `UnwindSafe`, wrap it, or the closure that captures it, in `std::panic::AssertUnwindSafe`.
