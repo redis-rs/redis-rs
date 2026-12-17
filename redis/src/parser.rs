@@ -671,7 +671,7 @@ macro_rules! to_redis_err {
 mod aio_support {
     use super::*;
 
-    use bytes::{Buf, BytesMut};
+    use bytes::{Buf, Bytes, BytesMut};
     use tokio::io::AsyncRead;
     use tokio_util::codec::{Decoder, Encoder};
 
@@ -918,10 +918,21 @@ mod aio_support {
         }
     }
 
+    /// Commands of at least this many bytes replace an empty write buffer instead of being copied
+    /// into it. Smaller commands are copied, which keeps the buffer's allocation for batching the
+    /// commands that follow. This is `Framed`'s default backpressure boundary, so by default a
+    /// command that replaced the buffer is flushed before another one is encoded.
+    const MIN_LEN_TO_REUSE: usize = 8 * 1024;
+
     impl Encoder<Vec<u8>> for ValueCodec {
         type Error = RedisError;
         fn encode(&mut self, item: Vec<u8>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-            dst.extend_from_slice(item.as_ref());
+            if dst.is_empty() && item.len() >= MIN_LEN_TO_REUSE {
+                // This takes over the allocation of `item`, without copying it.
+                *dst = Bytes::from(item).into();
+            } else {
+                dst.extend_from_slice(&item);
+            }
             Ok(())
         }
     }
@@ -1125,6 +1136,34 @@ mod tests {
             }
             Self(out)
         }
+    }
+
+    #[cfg(feature = "aio")]
+    #[test]
+    fn test_encode_reuses_only_large_commands_in_an_empty_buffer() {
+        use tokio_util::codec::Encoder;
+
+        let mut codec = ValueCodec::default();
+        let large = vec![b'x'; 8 * 1024];
+        let small = vec![b'y'; 8 * 1024 - 1];
+
+        let mut dst = bytes::BytesMut::new();
+        let item = large.clone();
+        let allocation = item.as_ptr();
+        codec.encode(item, &mut dst).unwrap();
+        assert_eq!(dst.as_ptr(), allocation);
+        assert_eq!(dst, large);
+
+        // Commands are appended to a buffer that isn't empty, whatever their size.
+        codec.encode(small.clone(), &mut dst).unwrap();
+        codec.encode(large.clone(), &mut dst).unwrap();
+        assert_eq!(dst, [&large[..], &small, &large].concat());
+
+        let mut dst = bytes::BytesMut::with_capacity(16 * 1024);
+        let allocation = dst.as_ptr();
+        codec.encode(small.clone(), &mut dst).unwrap();
+        assert_eq!(dst.as_ptr(), allocation);
+        assert_eq!(dst, small);
     }
 
     fn assert_same_as_combine(input: &[u8]) {
