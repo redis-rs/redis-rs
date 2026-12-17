@@ -107,6 +107,20 @@ fn fast_line(buf: &[u8], pos: usize) -> Option<(&str, usize)> {
 /// Reads an integer line, with the same leniency as `combine`'s `int()`.
 #[inline]
 fn fast_int(buf: &[u8], pos: usize) -> Option<(i64, usize)> {
+    // Nearly all integers are lengths and counters: a few plain digits. Read those directly,
+    // and leave signs, whitespace and anything that might overflow to `parse`.
+    const MAX_DIGITS: usize = 18;
+    let mut n = 0;
+    for (i, &b) in buf.get(pos..)?.iter().take(MAX_DIGITS + 1).enumerate() {
+        match b {
+            b'0'..=b'9' if i < MAX_DIGITS => n = n * 10 + i64::from(b - b'0'),
+            b'\r' if i > 0 && buf.get(pos + i + 1) == Some(&b'\n') => {
+                return Some((n, pos + i + 2));
+            }
+            _ => break,
+        }
+    }
+
     let (line, pos) = fast_line(buf, pos)?;
     Some((line.trim().parse().ok()?, pos))
 }
@@ -1164,6 +1178,38 @@ mod tests {
         codec.encode(small.clone(), &mut dst).unwrap();
         assert_eq!(dst.as_ptr(), allocation);
         assert_eq!(dst, small);
+    }
+
+    #[test]
+    fn test_fast_int_agrees_with_parse() {
+        for line in [
+            "0",
+            "7",
+            "007",
+            "-1",
+            "+5",
+            " 12 ",
+            "",
+            "-",
+            "1a",
+            "1 2",
+            "999999999999999999",
+            "1000000000000000000",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "00000000000000000000001",
+            "1\r2",
+            "\r1",
+        ] {
+            let input = format!("{line}\r\nrest");
+            let expected = line.trim().parse().ok().map(|n: i64| (n, line.len() + 2));
+            assert_eq!(fast_int(input.as_bytes(), 0), expected, "{line:?}");
+            // The terminator is incomplete.
+            for end in 0..line.len() + 2 {
+                assert_eq!(fast_int(&input.as_bytes()[..end], 0), None, "{line:?}");
+            }
+        }
     }
 
     fn assert_same_as_combine(input: &[u8]) {
