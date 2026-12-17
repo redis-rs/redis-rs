@@ -1350,6 +1350,8 @@ mod cluster_async {
                 vec![ask, down, down, ask, down, importer],
                 Ok("importer"),
             ),
+            (8, vec![ask, down, down, down, owner], Ok("owner")),
+            (9, vec![ask, down, down, down, owner], Ok("owner")),
         ] {
             let attempts = Arc::new(atomic::AtomicUsize::new(0));
             let count = attempts.clone();

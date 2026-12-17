@@ -318,9 +318,9 @@ pub(crate) fn choose_response<C>(
                 let kind = actionable_in_transaction
                     .and_then(ServerError::kind)
                     .map_or_else(|| err.kind(), ErrorKind::Server);
-                // A direct ASK gets two attempts at the importer. Leave room to follow another redirect.
+                // Give the importer a delayed retry after a direct ASK and leave room for another redirect.
                 if kind == ErrorKind::Server(ServerErrorKind::ClusterDown)
-                    && request.retry == 3
+                    && request.retry == (retry_params.number_of_retries / 2).max(3)
                     && request.retry < retry_params.number_of_retries
                 {
                     request.cmd.set_ask_fallback(true);
@@ -475,7 +475,7 @@ mod tests {
         use crate::cluster_routing::{Route, SlotAddr};
 
         let route = Route::new(6918, SlotAddr::Master);
-        let (mut request, _receiver) = request_and_receiver(2);
+        let (mut request, _receiver) = request_and_receiver(7);
         let mut pipeline = crate::pipe();
         pipeline.atomic().get("test");
         request.cmd = CmdArg::Pipeline {
