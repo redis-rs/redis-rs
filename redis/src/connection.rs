@@ -210,10 +210,9 @@ pub enum ConnectionAddr {
         ///
         /// # Warning
         ///
-        /// You should think very carefully before you use this method. If certificate
-        /// verification is not used, any certificate presented by the server will be
-        /// trusted for use. This introduces a significant
-        /// vulnerability to man-in-the-middle attacks.
+        /// You should think very carefully before using this. If certificate verification
+        /// is not used, any certificate presented by the server will be trusted for
+        /// use. This introduces a significant vulnerability to man-in-the-middle attacks.
         insecure: bool,
 
         /// TLS certificates and client key.
@@ -283,11 +282,11 @@ impl ConnectionAddr {
     /// trusted for use from any other. This introduces a significant
     /// vulnerability to man-in-the-middle attacks.
     #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    pub fn set_danger_accept_invalid_hostnames(&mut self, insecure: bool) {
+    pub fn set_danger_accept_invalid_hostnames(&mut self, accept_invalid_hostnames: bool) {
         if let Self::TcpTls { tls_params, .. } = self {
             if let Some(params) = tls_params {
-                params.danger_accept_invalid_hostnames = insecure;
-            } else if insecure {
+                params.danger_accept_invalid_hostnames = accept_invalid_hostnames;
+            } else if accept_invalid_hostnames {
                 *tls_params = Some(TlsConnParams {
                     #[cfg(feature = "tls-rustls")]
                     client_tls_params: None,
@@ -299,7 +298,7 @@ impl ConnectionAddr {
                         all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
                     ))]
                     native_tls_params: None,
-                    danger_accept_invalid_hostnames: insecure,
+                    danger_accept_invalid_hostnames: accept_invalid_hostnames,
                 });
             }
         }

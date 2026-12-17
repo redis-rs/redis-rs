@@ -209,10 +209,9 @@ impl SentinelNodeConnectionInfo {
     ///
     /// # Warning
     ///
-    /// You should think very carefully before you use this method. If hostname
-    /// verification is not used, any valid certificate for any site will be
-    /// trusted for use from any other. This introduces a significant
-    /// vulnerability to man-in-the-middle attacks.
+    /// You should think very carefully before using this method. If hostname verification
+    /// is not used, any valid certificate for any site will be trusted for use from any
+    /// other. This introduces a significant vulnerability to man-in-the-middle attacks.
     #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
     pub fn set_danger_accept_invalid_hostnames(
         mut self,
@@ -246,12 +245,7 @@ impl SentinelNodeConnectionInfo {
             TlsCertificates,
         >,
     ) -> RedisResult<ConnectionInfo> {
-        // The `mut` is only needed when the hostname-verification flag below is compiled in.
-        #[cfg_attr(
-            not(any(feature = "tls-rustls-insecure", feature = "tls-native-tls")),
-            allow(unused_mut)
-        )]
-        let mut addr = match self.tls_mode {
+        let addr = match self.tls_mode {
             None => crate::ConnectionAddr::Tcp(ip, port),
             Some(TlsMode::Secure) => crate::ConnectionAddr::TcpTls {
                 host: ip,
@@ -282,9 +276,15 @@ impl SentinelNodeConnectionInfo {
         };
 
         #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-        if self.danger_accept_invalid_hostnames {
-            addr.set_danger_accept_invalid_hostnames(true);
-        }
+        let addr = {
+            let mut addr = addr;
+
+            if self.danger_accept_invalid_hostnames {
+                addr.set_danger_accept_invalid_hostnames(true);
+            }
+
+            addr
+        };
 
         Ok(ConnectionInfo {
             addr,
@@ -1737,7 +1737,7 @@ impl SentinelClientBuilder {
                     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     if let Some(certs) = &self.client_to_sentinel_params.certificates {
                         let new_tls_params = retrieve_tls_certificates(certs)?;
-                        // The certificates replace the TLS parameters wholesale, so carry the
+                        // The certificates replace the TLS parameters entirely, so carry the
                         // hostname-verification flag over from the address' existing ones.
                         #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
                         let new_tls_params = {
@@ -1953,7 +1953,7 @@ impl SentinelClientBuilder {
     /// # Warning
     ///
     /// You should think very carefully before you use this method. If hostname
-    /// verification is not used, any valid certificate for any site will be
+    /// verification is not used, any valid certificate for any domain will be
     /// trusted for use from any other. This introduces a significant
     /// vulnerability to man-in-the-middle attacks.
     #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]

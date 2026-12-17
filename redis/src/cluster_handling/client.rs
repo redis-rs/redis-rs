@@ -637,8 +637,8 @@ impl ClusterClientBuilder {
     /// trusted for use from any other. This introduces a significant
     /// vulnerability to man-in-the-middle attacks.
     #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    pub fn danger_accept_invalid_hostnames(mut self, insecure: bool) -> Self {
-        self.builder_params.danger_accept_invalid_hostnames = insecure;
+    pub fn danger_accept_invalid_hostnames(mut self, accept_invalid_hostnames: bool) -> Self {
+        self.builder_params.danger_accept_invalid_hostnames = accept_invalid_hostnames;
         self
     }
 
