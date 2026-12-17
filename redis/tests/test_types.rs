@@ -1213,6 +1213,31 @@ mod types {
     }
 
     #[test]
+    fn test_tuple_num_of_args_counts_the_args_of_each_item() {
+        let tuple = ("key1", "key2");
+        assert_eq!(tuple.num_of_args(), 2);
+        assert_arg_metadata(&tuple);
+
+        let tuple = ("key1", vec!["key2", "key3"]);
+        assert_eq!(tuple.num_of_args(), 3);
+        assert_eq!(tuple.to_redis_args().len(), 3);
+        assert_arg_metadata(&tuple);
+
+        let tuple = (("key1", "key2"), "key3");
+        assert_eq!(tuple.num_of_args(), 3);
+        assert_arg_metadata(&tuple);
+
+        let tuple = ("key1", None::<&str>);
+        assert_eq!(tuple.num_of_args(), 1);
+        assert_eq!(tuple.to_redis_args().len(), 1);
+        assert_arg_metadata(&tuple);
+
+        let items = vec![("field1", Some("value1")), ("field2", None)];
+        assert_eq!(items.num_of_args(), 3);
+        assert_eq!(items.to_redis_args().len(), 3);
+    }
+
+    #[test]
     fn test_large_usize_array_to_redis_args_and_back() {
         use crate::support::encode_value;
 
