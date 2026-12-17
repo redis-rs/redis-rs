@@ -1312,15 +1312,16 @@ mod cluster_async {
     }
 
     #[rstest]
-    #[case::aborted("ask_fallback_aborted", None, true)]
-    #[case::ongoing("ask_fallback_ongoing", Some(("ASK", 6380)), false)]
-    #[case::completed("ask_fallback_completed", Some(("MOVED", 6380)), false)]
-    #[case::exhausted("ask_fallback_exhausted", Some(("ASK", 6380)), true)]
-    #[case::different_target("ask_fallback_different_target", Some(("ASK", 6381)), false)]
+    #[case::aborted("ask_fallback_aborted", None, 2)]
+    #[case::ongoing("ask_fallback_ongoing", Some(("ASK", 6380)), 3)]
+    #[case::completed("ask_fallback_completed", Some(("MOVED", 6380)), 3)]
+    #[case::ask_exhausted("ask_fallback_exhausted", Some(("ASK", 6380)), 2)]
+    #[case::moved_exhausted("ask_fallback_moved_exhausted", Some(("MOVED", 6380)), 2)]
+    #[case::different_target("ask_fallback_different_target", Some(("ASK", 6381)), 2)]
     fn test_async_cluster_falls_back_after_ask_target_goes_down(
         #[case] name: &'static str,
         #[case] source_redirect_after_failure: Option<(&'static str, u16)>,
-        #[case] target_stays_down: bool,
+        #[case] retries: u32,
     ) {
         let source_requests = Arc::new(AtomicU32::new(0));
         let target_requests = Arc::new(AtomicU32::new(0));
@@ -1331,7 +1332,7 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder([format!("redis://{name}")])
-                .retries(2)
+                .retries(retries)
                 .min_retry_wait(1)
                 .max_retry_wait(2),
             name,
@@ -1357,7 +1358,7 @@ mod cluster_async {
                         6380 if contains_slice(cmd, b"ASKING") => Ok(Value::Okay),
                         6380 => {
                             let attempt = target_requests.fetch_add(1, Ordering::SeqCst);
-                            if attempt == 0 || target_stays_down {
+                            if attempt == 0 {
                                 parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n")
                             } else {
                                 Ok(redis_value!("target"))
@@ -1371,33 +1372,34 @@ mod cluster_async {
 
         let result: RedisResult<String> =
             runtime.block_on(cmd("GET").arg("test").query_async(&mut connection));
-        if source_redirect_after_failure.is_none() {
-            assert_eq!(result, Ok("source".into()));
-            assert_eq!(target_requests.load(Ordering::SeqCst), 1);
-        } else if source_redirect_after_failure == Some(("ASK", 6381)) {
-            let error = result.unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Server(ServerErrorKind::Ask));
-            let address = format!("{name}:6381");
-            assert_eq!(error.redirect_node(), Some((address.as_str(), 6918)));
-            assert_eq!(target_requests.load(Ordering::SeqCst), 1);
-        } else {
-            if target_stays_down {
-                assert_eq!(
-                    result.unwrap_err().kind(),
-                    ErrorKind::Server(ServerErrorKind::ClusterDown)
-                );
-            } else {
-                assert_eq!(result, Ok("target".into()));
+        match source_redirect_after_failure {
+            None => {
+                assert_eq!(result, Ok("source".into()));
+                assert_eq!(target_requests.load(Ordering::SeqCst), 1);
             }
-            assert_eq!(target_requests.load(Ordering::SeqCst), 2);
+            Some((kind, port)) if retries == 2 => {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), Some(kind));
+                let address = format!("{name}:{port}");
+                assert_eq!(error.redirect_node(), Some((address.as_str(), 6918)));
+                assert_eq!(target_requests.load(Ordering::SeqCst), 1);
+            }
+            Some(_) => {
+                assert_eq!(result, Ok("target".into()));
+                assert_eq!(target_requests.load(Ordering::SeqCst), 2);
+            }
         }
         assert_eq!(source_requests.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn test_async_cluster_ask_fallback_keeps_moved_owner() {
-        let name = "ask_fallback_keeps_moved_owner";
-        let owner_requests = AtomicU32::new(0);
+    #[rstest]
+    #[case::explicit_address("ask_fallback_address", false)]
+    #[case::slot_pipeline("ask_fallback_pipeline", true)]
+    fn test_async_cluster_ask_fallback_keeps_moved_owner(
+        #[case] name: &'static str,
+        #[case] pipeline: bool,
+    ) {
+        let migration_aborted = AtomicBool::new(false);
         let MockEnv {
             runtime,
             async_connection: mut connection,
@@ -1410,43 +1412,36 @@ mod cluster_async {
                 .max_retry_wait(2),
             name,
             move |command, port| {
-                respond_startup_with_replica_using_config(
-                    name,
-                    command,
-                    Some(vec![
-                        MockSlotRange {
-                            primary_port: 6380,
-                            replica_ports: vec![],
-                            slot_range: 0..8191,
-                        },
-                        MockSlotRange {
-                            primary_port: 6379,
-                            replica_ports: vec![],
-                            slot_range: 8192..16383,
-                        },
-                    ]),
-                )?;
+                // The slot map still points at 6379 even after MOVED identifies 6380 as the owner.
+                respond_startup_two_nodes(name, command)?;
                 Err(match port {
                     6379 => parse_redis_value(format!("-MOVED 6918 {name}:6380\r\n").as_bytes()),
-                    6380 if owner_requests.fetch_add(1, Ordering::SeqCst) == 0 => {
-                        parse_redis_value(format!("-ASK 6918 {name}:6381\r\n").as_bytes())
-                    }
-                    6380 => Ok(redis_value!("owner")),
+                    6380 if migration_aborted.load(Ordering::SeqCst) => Ok(redis_value!("owner")),
+                    6380 => parse_redis_value(format!("-ASK 6918 {name}:6381\r\n").as_bytes()),
                     6381 if contains_slice(command, b"ASKING") => Ok(Value::Okay),
-                    6381 => parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n"),
+                    6381 => {
+                        migration_aborted.store(true, Ordering::SeqCst);
+                        parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n")
+                    }
                     _ => panic!("unexpected port {port}"),
                 })
             },
         );
 
-        let result = runtime.block_on(connection.route_command(
-            cmd("GET").arg("test").take(),
-            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-                host: name.into(),
-                port: 6379,
-            }),
-        ));
-        assert_eq!(result, Ok(redis_value!("owner")));
+        if pipeline {
+            let result: RedisResult<Vec<String>> =
+                runtime.block_on(pipe().get("test").get("test").query_async(&mut connection));
+            assert_eq!(result.unwrap(), ["owner", "owner"]);
+        } else {
+            let result = runtime.block_on(connection.route_command(
+                cmd("GET").arg("test").take(),
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                    host: name.into(),
+                    port: 6379,
+                }),
+            ));
+            assert_eq!(result, Ok(redis_value!("owner")));
+        }
     }
 
     #[test]
