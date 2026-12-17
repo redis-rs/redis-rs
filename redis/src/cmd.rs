@@ -405,6 +405,12 @@ impl<'a, T: FromRedisValue + Unpin + Send + 'a> Stream for AsyncIter<'a, T> {
         let inner = std::mem::replace(&mut this.inner, IterOrFuture::Empty);
         match inner {
             IterOrFuture::Iter(mut iter) => {
+                // Only fetching the next batch needs a future, so items that are already
+                // buffered are returned without boxing one.
+                if let Some(value) = iter.batch.next() {
+                    this.inner = IterOrFuture::Iter(iter);
+                    return Poll::Ready(Some(value.map_err(|err| err.into())));
+                }
                 let fut = async move {
                     let next_item = iter.next_item().await;
                     (iter, next_item)
@@ -1257,6 +1263,81 @@ mod tests {
         c2.write_arg(b"");
 
         assert_practical_equivalent(c1, c2);
+    }
+
+    #[test]
+    #[cfg(feature = "aio")]
+    fn test_async_iter_yields_buffered_items_before_fetching_a_batch() {
+        use crate::types::{RedisFuture, Value};
+
+        // Replies to the first fetch with one more item and the final cursor.
+        struct MockConnection {
+            requests: usize,
+        }
+
+        impl AsyncConnection for MockConnection {
+            fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+                self.requests += 1;
+                assert_eq!(self.requests, 1);
+                let reply = Value::Array(vec![
+                    Value::BulkString(b"0".to_vec()),
+                    Value::Array(vec![Value::Int(3)]),
+                ]);
+                Box::pin(async move { Ok(reply) })
+            }
+
+            fn req_packed_commands<'a>(
+                &'a mut self,
+                _cmd: &'a Pipeline,
+                _offset: usize,
+                _count: usize,
+            ) -> RedisFuture<'a, Vec<Value>> {
+                unimplemented!()
+            }
+
+            fn get_db(&self) -> i64 {
+                0
+            }
+        }
+
+        let mut con = MockConnection { requests: 0 };
+        let mut cmd = cmd("SSCAN");
+        cmd.arg("key").cursor_arg(7);
+        let mut iter = AsyncIter::<i64> {
+            inner: IterOrFuture::Iter(AsyncIterInner {
+                batch: i64::from_each_redis_values(vec![
+                    Value::Int(1),
+                    Value::BulkString(b"not a number".to_vec()),
+                    Value::Int(2),
+                ])
+                .into_iter(),
+                con: &mut con,
+                cmd,
+            }),
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(1)))
+        );
+        // An item that fails to convert doesn't end the iteration.
+        assert!(matches!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        ));
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(2)))
+        );
+        // The batch is used up, so the next item comes from the server.
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(3)))
+        );
+        assert_eq!(Pin::new(&mut iter).poll_next(&mut cx), Poll::Ready(None));
+        drop(iter);
+        assert_eq!(con.requests, 1);
     }
 
     #[test]
