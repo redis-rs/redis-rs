@@ -650,36 +650,38 @@ impl Value {
 
     /// If value contains a server error, return it as an Err. Otherwise wrap the value in Ok.
     pub fn extract_error(self) -> RedisResult<Self> {
-        match self {
-            Self::Array(val) => Ok(Self::Array(Self::extract_error_vec(val)?)),
-            Self::Map(map) => Ok(Self::Map(Self::extract_error_map(map)?)),
-            Self::Attribute { data, attributes } => {
-                let data = Box::new((*data).extract_error()?);
-                let attributes = Self::extract_error_map(attributes)?;
-                Ok(Self::Attribute { data, attributes })
-            }
-            Self::Set(set) => Ok(Self::Set(Self::extract_error_vec(set)?)),
-            Self::Push { kind, data } => Ok(Self::Push {
-                kind,
-                data: Self::extract_error_vec(data)?,
-            }),
-            Self::ServerError(err) => Err(err.into()),
-            _ => Ok(self),
+        match self.first_error() {
+            Some(err) => Err(err.clone().into()),
+            None => Ok(self),
         }
     }
 
     pub(crate) fn extract_error_vec(vec: Vec<Self>) -> RedisResult<Vec<Self>> {
-        vec.into_iter()
-            .map(Self::extract_error)
-            .collect::<RedisResult<Vec<_>>>()
+        match vec.iter().find_map(Self::first_error) {
+            Some(err) => Err(err.clone().into()),
+            None => Ok(vec),
+        }
     }
 
-    pub(crate) fn extract_error_map(map: Vec<(Self, Self)>) -> RedisResult<Vec<(Self, Self)>> {
-        let mut vec = Vec::with_capacity(map.len());
-        for (key, value) in map.into_iter() {
-            vec.push((key.extract_error()?, value.extract_error()?));
+    /// Returns the first server error in the value, including in nested values.
+    fn first_error(&self) -> Option<&ServerError> {
+        fn in_pairs(pairs: &[(Value, Value)]) -> Option<&ServerError> {
+            pairs
+                .iter()
+                .find_map(|(key, value)| key.first_error().or_else(|| value.first_error()))
         }
-        Ok(vec)
+
+        match self {
+            Self::Array(values) | Self::Set(values) | Self::Push { data: values, .. } => {
+                values.iter().find_map(Self::first_error)
+            }
+            Self::Map(pairs) => in_pairs(pairs),
+            Self::Attribute { data, attributes } => {
+                data.first_error().or_else(|| in_pairs(attributes))
+            }
+            Self::ServerError(err) => Some(err),
+            _ => None,
+        }
     }
 
     fn is_collection_of_len(&self, len: usize) -> bool {
