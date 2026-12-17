@@ -1292,7 +1292,7 @@ mod tests {
                 _offset: usize,
                 _count: usize,
             ) -> RedisFuture<'a, Vec<Value>> {
-                unimplemented!()
+                unreachable!("AsyncIter doesn't send pipelines")
             }
 
             fn get_db(&self) -> i64 {
