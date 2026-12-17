@@ -1136,11 +1136,18 @@ where
         connections: &mut ConnectionMap<C>,
         nodes: HashSet<NodeAddress>,
     ) {
+        // `connections` lacks a node's current connection when the refresh started from the
+        // initial connections, or when the connection was made after the refresh started. Then the
+        // current map's connection is checked instead, and reused if it still answers.
+        let mut current_connections = self.conn_lock.lock().unwrap().0.clone();
         let nodes_len = nodes.len();
         let addresses_and_connections_iter = nodes
             .into_iter()
             .map(|addr| {
-                let connection = connections.remove(&addr).and_then(ConnState::into_conn);
+                let connection = connections
+                    .remove(&addr)
+                    .or_else(|| current_connections.remove(&addr))
+                    .and_then(ConnState::into_conn);
                 async move {
                     let res = get_or_create_conn(
                         &addr,
@@ -1551,15 +1558,13 @@ where
                 }
                 Err(err) => {
                     error!("async cluster client recovery: slot refresh failed: `{err}`");
-                    if err.kind() == ErrorKind::ClusterConnectionNotFound {
-                        // With no connections left to refresh from, retrying the refresh fails
-                        // at once, forever. Rediscover the topology through the initial nodes.
-                        self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
-                            Box::pin(self.reconnect_to_initial_nodes()),
-                        ));
-                    } else {
-                        *future = Box::pin(self.inner.clone().refresh_slots());
-                    }
+                    // No node in the connection map returned the topology, even after the
+                    // refresh checked or reconnected each of them. Retrying would ask the same
+                    // nodes again, forever if they are gone for good, so rediscover the topology
+                    // through the initial nodes.
+                    self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
+                        Box::pin(self.reconnect_to_initial_nodes()),
+                    ));
                     Err(err)
                 }
             },
