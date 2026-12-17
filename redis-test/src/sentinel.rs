@@ -7,7 +7,7 @@ use crate::server::RedisServerBuilder;
 use crate::utils::CommandMultiArgs;
 use crate::{
     server::{Module, RedisServer},
-    utils::{TlsFilePaths, build_keys_and_certs_for_tls, get_random_available_port},
+    utils::{TlsFilePaths, build_keys_and_certs_for_tls_ext, get_random_available_port},
 };
 
 /// A mock Redis Sentinel cluster for testing.
@@ -465,6 +465,31 @@ impl RedisSentinelCluster {
         modules: &[Module],
         server_type: crate::server::ServerType,
     ) -> Self {
+        Self::with_modules_server_type_and_certs_with_ip_alts(
+            masters,
+            replicas_per_master,
+            sentinels,
+            modules,
+            server_type,
+            true,
+        )
+    }
+
+    /// Like [`RedisSentinelCluster::with_modules_and_server_type`], with control over
+    /// whether the generated TLS certificates include the `127.0.0.1` IP
+    /// subject-alternative name.
+    ///
+    /// When `certs_with_ip_alts` is `false`, TLS connections that verify the certificate
+    /// hostname against `127.0.0.1` fail the verification, which allows testing
+    /// hostname-verification behavior.
+    pub fn with_modules_server_type_and_certs_with_ip_alts(
+        masters: u16,
+        replicas_per_master: u16,
+        sentinels: u16,
+        modules: &[Module],
+        server_type: crate::server::ServerType,
+        certs_with_ip_alts: bool,
+    ) -> Self {
         let mut servers = vec![];
         let mut folders = vec![];
         let mut master_ports = vec![];
@@ -485,7 +510,7 @@ impl RedisSentinelCluster {
                 .prefix("redistls")
                 .tempdir()
                 .expect("failed to create tempdir");
-            let tlspaths = build_keys_and_certs_for_tls(&tempdir);
+            let tlspaths = build_keys_and_certs_for_tls_ext(&tempdir, certs_with_ip_alts);
             folders.push(tempdir);
             tlspaths
         });

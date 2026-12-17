@@ -92,6 +92,63 @@ mod basic {
         redis::invalidate_cert_bundle();
     }
 
+    /// An insecure (`#insecure`) TLS connection skips the server certificate verification
+    /// altogether, so any certificates passed to `Client::build_with_tls` are ignored for it.
+    /// This is the reference behavior that the cluster and sentinel clients are aligned
+    /// with; `danger_accept_invalid_hostnames` is the way to skip only the hostname check.
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn test_tls_insecure_mode_skips_certificates_verification() {
+        use redis_test::server::ServerType;
+
+        if ServerType::get_intended() != ServerType::TcpTls {
+            // No point testing this TLS-specific mode in non-TLS configurations.
+            return;
+        }
+
+        let ctx = TestContext::default();
+        let (host, port) = ctx
+            .server
+            .host_and_port()
+            .expect("TCP servers have a host and port");
+
+        // A CA unrelated to the server's certificates: it can't verify them.
+        let tempdir = tempfile::TempDir::new().unwrap();
+        let wrong_ca_crt = redis_test::utils::build_keys_and_certs_for_tls(&tempdir).ca_crt;
+        let wrong_ca = std::fs::read(wrong_ca_crt).unwrap();
+        let certificates = redis::TlsCertificates::new().root_cert(wrong_ca);
+
+        // In secure mode the unrelated CA fails to verify the server.
+        let error = match redis::Client::build_with_tls(
+            format!("rediss://{host}:{port}"),
+            certificates.clone(),
+        )
+        .unwrap()
+        .get_connection()
+        {
+            Ok(_) => panic!("expected the unrelated CA to fail the server verification"),
+            Err(error) => error,
+        };
+        assert!(
+            error.is_io_error(),
+            "expected a TLS handshake error, got: {error:?}"
+        );
+
+        // In insecure mode the server verification is skipped altogether, so the
+        // certificates are ignored and the connection succeeds.
+        let mut con = redis::Client::build_with_tls(
+            format!("rediss://{host}:{port}/#insecure"),
+            certificates,
+        )
+        .unwrap()
+        .get_connection()
+        .unwrap();
+        assert_eq!(
+            redis::cmd("PING").query::<String>(&mut con),
+            Ok("PONG".to_string())
+        );
+    }
+
     #[test]
     fn test_args() {
         let ctx = TestContext::default();

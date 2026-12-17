@@ -349,7 +349,13 @@ pub(crate) mod mtls_test {
     use super::*;
     use redis::{ConnectionInfo, IntoConnectionInfo, RedisError, cluster::ClusterClient};
 
-    fn clean_node_info(nodes: &[ConnectionInfo]) -> Vec<ConnectionInfo> {
+    /// Returns the given nodes with their TLS addresses marked as secure and stripped of
+    /// TLS parameters.
+    ///
+    /// The servers' connection infos carry `insecure: true` so that clients without the
+    /// cluster's CA can still connect, but tests that pass the CA expect fully verified
+    /// connections.
+    pub(crate) fn clean_node_info(nodes: &[ConnectionInfo]) -> Vec<ConnectionInfo> {
         nodes
             .iter()
             .map(|node| match node.addr() {

@@ -467,6 +467,10 @@ impl ClusterClientBuilder {
             }
         };
 
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        let certs_set = self.builder_params.certs.is_some();
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        let danger_accept_invalid_hostnames = self.builder_params.danger_accept_invalid_hostnames;
         let mut cluster_params = ClusterParams::from(self.builder_params)?;
         let password = if cluster_params.password.is_none() {
             cluster_params
@@ -489,6 +493,24 @@ impl ClusterClientBuilder {
             cluster_params.tls = first_node.addr.tls_mode();
             cluster_params.tls
         });
+
+        // Certificates and hostname-verification settings only affect TLS connections, so
+        // reject them instead of silently ignoring them when the cluster doesn't use TLS.
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        if certs_set && cluster_params.tls.is_none() {
+            return Err(RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "Certificates cannot be set for a cluster without a TLS mode. \
+                 Use TLS initial nodes (rediss://) or set an explicit TLS mode.",
+            )));
+        }
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        if danger_accept_invalid_hostnames && cluster_params.tls.is_none() {
+            return Err(RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "danger_accept_invalid_hostnames cannot be set for a cluster without a TLS mode.",
+            )));
+        }
         let protocol = if cluster_params.protocol.is_none() {
             cluster_params.protocol = Some(first_node.redis.protocol);
             cluster_params.protocol
@@ -604,6 +626,10 @@ impl ClusterClientBuilder {
     /// similar to what `redis-cli` does: TLS connections do check certificates,
     /// but hostname errors are ignored.
     ///
+    /// This has no effect if the cluster's TLS mode is
+    /// [`TlsMode::Insecure`], since that mode already skips
+    /// the server certificate verification altogether.
+    ///
     /// # Warning
     ///
     /// You should think very carefully before you use this method. If hostname
@@ -618,7 +644,16 @@ impl ClusterClientBuilder {
 
     /// Sets raw TLS certificates for the new ClusterClient.
     ///
-    /// When set, enforces the connection must be TLS secured.
+    /// The certificates are used by the TLS connections of the cluster client, so this
+    /// requires the cluster to connect over TLS: either at least one initial node with a
+    /// `rediss://` URL, or an explicit [`ClusterClientBuilder::tls`] mode. Building the
+    /// client fails if TLS is not in use, so the certificates are never silently ignored.
+    ///
+    /// The secure or insecure TLS mode is taken from the initial nodes (or from
+    /// [`ClusterClientBuilder::tls`]). In
+    /// [`TlsMode::Insecure`] the server certificate verification
+    /// is skipped altogether, so `root_cert` is ignored, but the client certificate is
+    /// still presented to the server.
     ///
     /// All certificates must be provided as byte streams loaded from PEM files their consistency is
     /// checked during `build()` call.
@@ -634,10 +669,6 @@ impl ClusterClientBuilder {
     /// If `root_cert` is not provided, then system root certificates are used instead.
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     pub fn certs(mut self, certificates: TlsCertificates) -> Self {
-        if self.builder_params.tls.is_none() {
-            self.builder_params.tls = Some(TlsMode::Secure);
-        }
-
         self.builder_params.certs = Some(certificates);
         self
     }

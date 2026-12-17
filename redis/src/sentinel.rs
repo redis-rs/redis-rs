@@ -186,6 +186,10 @@ pub struct SentinelNodeConnectionInfo {
 
     /// TCP settings for the connection.
     tcp_settings: Option<TcpSettings>,
+
+    /// Skip hostname verification while still verifying the server certificate chain.
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    danger_accept_invalid_hostnames: bool,
 }
 
 impl SentinelNodeConnectionInfo {
@@ -195,6 +199,27 @@ impl SentinelNodeConnectionInfo {
             tls_mode: Some(tls_mode),
             ..self
         }
+    }
+
+    /// Sets whether hostname verification is skipped for the connection, while still
+    /// verifying that the server's certificate chain is signed by a trusted root.
+    ///
+    /// This differs from [`TlsMode::Insecure`], which skips the server certificate
+    /// verification altogether, and only takes effect in [`TlsMode::Secure`].
+    ///
+    /// # Warning
+    ///
+    /// You should think very carefully before you use this method. If hostname
+    /// verification is not used, any valid certificate for any site will be
+    /// trusted for use from any other. This introduces a significant
+    /// vulnerability to man-in-the-middle attacks.
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    pub fn set_danger_accept_invalid_hostnames(
+        mut self,
+        danger_accept_invalid_hostnames: bool,
+    ) -> Self {
+        self.danger_accept_invalid_hostnames = danger_accept_invalid_hostnames;
+        self
     }
 
     /// Sets the Redis specific/connection independent information to be used, if needed
@@ -221,7 +246,12 @@ impl SentinelNodeConnectionInfo {
             TlsCertificates,
         >,
     ) -> RedisResult<ConnectionInfo> {
-        let addr = match self.tls_mode {
+        // The `mut` is only needed when the hostname-verification flag below is compiled in.
+        #[cfg_attr(
+            not(any(feature = "tls-rustls-insecure", feature = "tls-native-tls")),
+            allow(unused_mut)
+        )]
+        let mut addr = match self.tls_mode {
             None => crate::ConnectionAddr::Tcp(ip, port),
             Some(TlsMode::Secure) => crate::ConnectionAddr::TcpTls {
                 host: ip,
@@ -232,6 +262,17 @@ impl SentinelNodeConnectionInfo {
                 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 tls_params: certs.as_ref().map(retrieve_tls_certificates).transpose()?,
             },
+            // The certificates are attached in insecure mode as well, so that the client
+            // certificate is still presented to servers that require mTLS - only the
+            // verification of the server is skipped.
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+            Some(TlsMode::Insecure) => crate::ConnectionAddr::TcpTls {
+                host: ip,
+                port,
+                insecure: true,
+                tls_params: certs.as_ref().map(retrieve_tls_certificates).transpose()?,
+            },
+            #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
             Some(TlsMode::Insecure) => crate::ConnectionAddr::TcpTls {
                 host: ip,
                 port,
@@ -239,6 +280,11 @@ impl SentinelNodeConnectionInfo {
                 tls_params: None,
             },
         };
+
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        if self.danger_accept_invalid_hostnames {
+            addr.set_danger_accept_invalid_hostnames(true);
+        }
 
         Ok(ConnectionInfo {
             addr,
@@ -254,6 +300,8 @@ impl Default for &SentinelNodeConnectionInfo {
             tls_mode: None,
             redis_connection_info: None,
             tcp_settings: None,
+            #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+            danger_accept_invalid_hostnames: false,
         };
         &DEFAULT_VALUE
     }
@@ -1474,6 +1522,8 @@ struct BuilderConnectionParams {
     tcp_settings: TcpSettings,
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     certificates: Option<TlsCertificates>,
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    danger_accept_invalid_hostnames: bool,
 }
 
 impl std::fmt::Debug for BuilderConnectionParams {
@@ -1487,6 +1537,8 @@ impl std::fmt::Debug for BuilderConnectionParams {
             tcp_settings,
             #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
             certificates,
+            #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+            danger_accept_invalid_hostnames,
         } = self;
 
         let mut str = f.debug_struct("BuilderConnectionParams");
@@ -1499,6 +1551,12 @@ impl std::fmt::Debug for BuilderConnectionParams {
 
         #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         str.field("certificates", &redacted_if_set(certificates));
+
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        str.field(
+            "danger_accept_invalid_hostnames",
+            danger_accept_invalid_hostnames,
+        );
 
         str.finish()
     }
@@ -1559,6 +1617,8 @@ impl SentinelClientBuilder {
                 tcp_settings: TcpSettings::default(),
                 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 certificates: None,
+                #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+                danger_accept_invalid_hostnames: false,
             },
             client_to_sentinel_params: BuilderConnectionParams {
                 tls_mode: None,
@@ -1569,6 +1629,8 @@ impl SentinelClientBuilder {
                 tcp_settings: TcpSettings::default(),
                 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                 certificates: None,
+                #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+                danger_accept_invalid_hostnames: false,
             },
         })
     }
@@ -1584,6 +1646,17 @@ impl SentinelClientBuilder {
             return Err(RedisError::from((
                 ErrorKind::InvalidClientConfig,
                 "Certificates cannot be set for the Redis nodes without a TLS mode.",
+            )));
+        }
+
+        // Likewise, skipping hostname verification only affects TLS connections.
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        if self.client_to_redis_params.tls_mode.is_none()
+            && self.client_to_redis_params.danger_accept_invalid_hostnames
+        {
+            return Err(RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "danger_accept_invalid_hostnames cannot be set for the Redis nodes without a TLS mode.",
             )));
         }
 
@@ -1609,6 +1682,10 @@ impl SentinelClientBuilder {
             tls_mode: self.client_to_redis_params.tls_mode,
             redis_connection_info: Some(client_to_redis_connection_info),
             tcp_settings: Some(self.client_to_redis_params.tcp_settings),
+            #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+            danger_accept_invalid_hostnames: self
+                .client_to_redis_params
+                .danger_accept_invalid_hostnames,
         };
 
         for sentinel in &mut self.sentinels {
@@ -1625,6 +1702,16 @@ impl SentinelClientBuilder {
                         return Err(RedisError::from((
                             ErrorKind::InvalidClientConfig,
                             "Certificates cannot be set for Tcp connection.",
+                        )));
+                    }
+                    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+                    if self
+                        .client_to_sentinel_params
+                        .danger_accept_invalid_hostnames
+                    {
+                        return Err(RedisError::from((
+                            ErrorKind::InvalidClientConfig,
+                            "danger_accept_invalid_hostnames cannot be set for Tcp connection.",
                         )));
                     }
                 }
@@ -1650,6 +1737,17 @@ impl SentinelClientBuilder {
                     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     if let Some(certs) = &self.client_to_sentinel_params.certificates {
                         let new_tls_params = retrieve_tls_certificates(certs)?;
+                        // The certificates replace the TLS parameters wholesale, so carry the
+                        // hostname-verification flag over from the address' existing ones.
+                        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+                        let new_tls_params = {
+                            let mut new_tls_params = new_tls_params;
+                            let preserved = tls_params
+                                .as_ref()
+                                .is_some_and(|params| params.danger_accept_invalid_hostnames);
+                            new_tls_params.danger_accept_invalid_hostnames = preserved;
+                            new_tls_params
+                        };
                         *tls_params = Some(new_tls_params);
                     }
                 }
@@ -1667,7 +1765,30 @@ impl SentinelClientBuilder {
                             "Certificates cannot be set for unix sockets.",
                         )));
                     }
+                    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+                    if self
+                        .client_to_sentinel_params
+                        .danger_accept_invalid_hostnames
+                    {
+                        return Err(RedisError::from((
+                            ErrorKind::InvalidClientConfig,
+                            "danger_accept_invalid_hostnames cannot be set for unix sockets.",
+                        )));
+                    }
                 }
+            }
+        }
+
+        // Skip hostname verification on the connections to the sentinels, while still
+        // verifying their certificate chains. This is done after the loop above, so the
+        // flag isn't overwritten by the certificates assigned there.
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        if self
+            .client_to_sentinel_params
+            .danger_accept_invalid_hostnames
+        {
+            for sentinel in &mut self.sentinels {
+                sentinel.set_danger_accept_invalid_hostnames(true);
             }
         }
 
@@ -1709,7 +1830,13 @@ impl SentinelClientBuilder {
         )
     }
 
-    /// Set tls mode for the connection to redis
+    /// Set tls mode for the connection to redis.
+    ///
+    /// With [`TlsMode::Insecure`] the server certificate verification is skipped altogether:
+    /// certificates supplied via [`SentinelClientBuilder::set_client_to_redis_certificates`]
+    /// are ignored for server verification (the client certificate is still presented),
+    /// so consider [`SentinelClientBuilder::set_client_to_redis_danger_accept_invalid_hostnames`]
+    /// if only hostname verification should be skipped.
     pub fn set_client_to_redis_tls_mode(mut self, tls_mode: TlsMode) -> Self {
         self.client_to_redis_params.tls_mode = Some(tls_mode);
         self
@@ -1746,13 +1873,41 @@ impl SentinelClientBuilder {
         self
     }
 
+    /// Configure the connections to the redis nodes to skip hostname verification, while
+    /// still verifying that the server's certificate chain is signed by a trusted root.
+    ///
+    /// This differs from [`TlsMode::Insecure`], which skips the server certificate
+    /// verification altogether, and has no effect in that mode.
+    ///
+    /// # Warning
+    ///
+    /// You should think very carefully before you use this method. If hostname
+    /// verification is not used, any valid certificate for any site will be
+    /// trusted for use from any other. This introduces a significant
+    /// vulnerability to man-in-the-middle attacks.
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    pub fn set_client_to_redis_danger_accept_invalid_hostnames(
+        mut self,
+        danger_accept_invalid_hostnames: bool,
+    ) -> Self {
+        self.client_to_redis_params.danger_accept_invalid_hostnames =
+            danger_accept_invalid_hostnames;
+        self
+    }
+
     /// Set TCP settings for the connection to the Redis nodes
     pub fn set_client_to_redis_tcp_settings(mut self, tcp_settings: TcpSettings) -> Self {
         self.client_to_redis_params.tcp_settings = tcp_settings;
         self
     }
 
-    /// Set tls mode for the connection to the sentinels
+    /// Set tls mode for the connection to the sentinels.
+    ///
+    /// With [`TlsMode::Insecure`] the server certificate verification is skipped altogether:
+    /// certificates supplied via [`SentinelClientBuilder::set_client_to_sentinel_certificates`]
+    /// are ignored for server verification (the client certificate is still presented),
+    /// so consider [`SentinelClientBuilder::set_client_to_sentinel_danger_accept_invalid_hostnames`]
+    /// if only hostname verification should be skipped.
     pub fn set_client_to_sentinel_tls_mode(mut self, tls_mode: TlsMode) -> Self {
         self.client_to_sentinel_params.tls_mode = Some(tls_mode);
         self
@@ -1786,6 +1941,28 @@ impl SentinelClientBuilder {
     /// Set certificate for the connection to the sentinels
     pub fn set_client_to_sentinel_certificates(mut self, certificates: TlsCertificates) -> Self {
         self.client_to_sentinel_params.certificates = Some(certificates);
+        self
+    }
+
+    /// Configure the connections to the sentinel nodes to skip hostname verification, while
+    /// still verifying that the server's certificate chain is signed by a trusted root.
+    ///
+    /// This differs from [`TlsMode::Insecure`], which skips the server certificate
+    /// verification altogether, and has no effect in that mode.
+    ///
+    /// # Warning
+    ///
+    /// You should think very carefully before you use this method. If hostname
+    /// verification is not used, any valid certificate for any site will be
+    /// trusted for use from any other. This introduces a significant
+    /// vulnerability to man-in-the-middle attacks.
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    pub fn set_client_to_sentinel_danger_accept_invalid_hostnames(
+        mut self,
+        danger_accept_invalid_hostnames: bool,
+    ) -> Self {
+        self.client_to_sentinel_params
+            .danger_accept_invalid_hostnames = danger_accept_invalid_hostnames;
         self
     }
 }
