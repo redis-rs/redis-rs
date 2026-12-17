@@ -656,6 +656,7 @@ impl Value {
         }
     }
 
+    #[cfg(any(feature = "aio", feature = "cluster"))]
     pub(crate) fn extract_error_vec(vec: Vec<Self>) -> RedisResult<Vec<Self>> {
         match vec.iter().find_map(Self::first_error) {
             Some(err) => Err(err.clone().into()),
