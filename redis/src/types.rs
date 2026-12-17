@@ -1852,9 +1852,8 @@ macro_rules! to_redis_args_for_tuple {
 
             #[allow(non_snake_case, unused_variables)]
             #[inline] fn num_of_args(&self) -> usize {
-                let mut n: usize = 0;
-                $(let $name = (); n += 1;)*
-                n
+                let ($(ref $name,)*) = *self;
+                0 $( + $name.num_of_args())*
             }
 
             #[allow(non_snake_case, unused_variables)]
@@ -1866,8 +1865,13 @@ macro_rules! to_redis_args_for_tuple {
             #[allow(non_snake_case, unused_variables)]
             #[inline] fn num_of_args_and_size(&self) -> (usize, usize) {
                 let ($(ref $name,)*) = *self;
-                let args_count = 0usize $( + { let $name = (); 1usize })*;
-                let args_size = 0usize $( + $name.args_size())*;
+                let mut args_count = 0usize;
+                let mut args_size = 0usize;
+                $(
+                    let (count, size) = $name.num_of_args_and_size();
+                    args_count += count;
+                    args_size += size;
+                )*
                 (args_count, args_size)
             }
         }
