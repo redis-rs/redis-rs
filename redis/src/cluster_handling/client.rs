@@ -159,6 +159,8 @@ impl std::fmt::Debug for BuilderParams {
 #[derive(Clone, Debug)]
 pub(crate) struct RetryParams {
     pub(crate) number_of_retries: u32,
+    #[cfg(feature = "cluster-async")]
+    pub(crate) redirects_only: bool,
     max_wait_time: u64,
     min_wait_time: u64,
     exponent_base: u64,
@@ -174,6 +176,8 @@ impl Default for RetryParams {
         const DEFAULT_FACTOR: u64 = 10;
         Self {
             number_of_retries: DEFAULT_RETRIES,
+            #[cfg(feature = "cluster-async")]
+            redirects_only: false,
             max_wait_time: DEFAULT_MAX_RETRY_WAIT_TIME,
             min_wait_time: DEFAULT_MIN_RETRY_WAIT_TIME,
             exponent_base: DEFAULT_EXPONENT_BASE,
@@ -565,6 +569,22 @@ impl ClusterClientBuilder {
     /// Sets number of retries for the new ClusterClient.
     pub fn retries(mut self, retries: u32) -> Self {
         self.builder_params.retries_configuration.number_of_retries = retries;
+        self
+    }
+
+    /// Restricts async Cluster retries to `ASK` and `MOVED` redirects for individual
+    /// single-node commands, within the configured retry count and timeout.
+    ///
+    /// With this option enabled, a failed command is not replayed after a lost reply
+    /// or timeout. Whole pipelines and transactions are also excluded from retries.
+    /// Connection repair and topology refresh still run as needed for later requests.
+    /// This assumes the server returns genuine routing errors. A script can return an
+    /// `ASK` or `MOVED` error after applying a write.
+    ///
+    /// Defaults to `false` and only affects async Cluster connections.
+    #[cfg(feature = "cluster-async")]
+    pub fn retry_redirects_only(mut self, enabled: bool) -> Self {
+        self.builder_params.retries_configuration.redirects_only = enabled;
         self
     }
 
@@ -1392,11 +1412,9 @@ mod tests {
     #[test]
     fn cluster_retry_wait_time_does_not_panic_when_min_equals_max() {
         let p = super::RetryParams {
-            number_of_retries: 16,
             max_wait_time: 100,
             min_wait_time: 100,
-            exponent_base: 2,
-            factor: 10,
+            ..Default::default()
         };
         let _ = p.wait_time_for_retry(0);
     }
