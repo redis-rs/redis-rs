@@ -50,6 +50,7 @@ pub(super) enum InternalSingleNodeRouting<C> {
     },
     Redirect {
         redirect: Redirect,
+        try_previous: bool,
         previous_routing: Box<Self>,
     },
 }
@@ -69,10 +70,12 @@ impl<C> std::fmt::Debug for InternalSingleNodeRouting<C> {
                 .finish(),
             Self::Redirect {
                 redirect,
+                try_previous,
                 previous_routing,
             } => f
                 .debug_struct("Redirect")
                 .field("redirect", redirect)
+                .field("try_previous", try_previous)
                 .field("previous_routing", previous_routing)
                 .finish(),
         }

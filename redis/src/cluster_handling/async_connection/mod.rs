@@ -884,6 +884,14 @@ where
         route: InternalSingleNodeRouting<C>,
     ) -> RedisResult<(NodeAddress, C)> {
         let route = match route {
+            InternalSingleNodeRouting::Redirect {
+                try_previous: true,
+                previous_routing,
+                ..
+            } => *previous_routing,
+            route => route,
+        };
+        let route = match route {
             InternalSingleNodeRouting::Random => {
                 let guard = self.conn_lock.lock().unwrap();
                 return match get_random_connection(&guard.0) {
@@ -1557,8 +1565,10 @@ where
             Some(Retry::MoveToPending { request }) => {
                 let _ = self.inner.pending_requests_tx.send(request);
             }
-            Some(Retry::Immediately { request }) => {
+            Some(Retry::Immediately { mut request }) => {
                 let future = self.inner.clone().try_request(request.cmd.clone());
+                // Only this attempt uses the previous route, even if it also fails.
+                request.cmd.set_ask_fallback(false);
                 self.in_flight_requests.push(Box::pin(Request {
                     retry_params: self.inner.cluster_params.retry_params.clone(),
                     request: Some(request),

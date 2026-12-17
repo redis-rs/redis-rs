@@ -61,6 +61,7 @@ impl<C> CmdArg<C> {
                     InternalRoutingInfo::SingleNode(route) => {
                         let redirect = InternalSingleNodeRouting::Redirect {
                             redirect,
+                            try_previous: false,
                             previous_routing: Box::new(std::mem::take(route)),
                         }
                         .into();
@@ -74,6 +75,7 @@ impl<C> CmdArg<C> {
                 Self::Pipeline { route, .. } => {
                     let redirect = InternalSingleNodeRouting::Redirect {
                         redirect,
+                        try_previous: false,
                         previous_routing: Box::new(std::mem::take(route)),
                     };
                     *route = redirect;
@@ -82,7 +84,7 @@ impl<C> CmdArg<C> {
         }
     }
 
-    fn clear_ask_redirects(&mut self) {
+    pub(super) fn set_ask_fallback(&mut self, enabled: bool) {
         let route = match self {
             Self::Cmd {
                 routing: InternalRoutingInfo::SingleNode(route),
@@ -91,13 +93,13 @@ impl<C> CmdArg<C> {
             | Self::Pipeline { route, .. } => route,
             _ => return,
         };
-        // Keep a preceding MOVED because the slot map may still point to the old owner.
-        while let InternalSingleNodeRouting::Redirect {
+        if let InternalSingleNodeRouting::Redirect {
             redirect: Redirect::Ask(_),
-            previous_routing,
+            try_previous,
+            ..
         } = route
         {
-            *route = std::mem::take(previous_routing.as_mut());
+            *try_previous = enabled;
         }
     }
 
@@ -316,8 +318,12 @@ pub(crate) fn choose_response<C>(
                 let kind = actionable_in_transaction
                     .and_then(ServerError::kind)
                     .map_or_else(|| err.kind(), ErrorKind::Server);
-                if kind == ErrorKind::Server(ServerErrorKind::ClusterDown) {
-                    request.cmd.clear_ask_redirects();
+                // A direct ASK gets two attempts at the importer. Leave room to follow another redirect.
+                if kind == ErrorKind::Server(ServerErrorKind::ClusterDown)
+                    && request.retry == 3
+                    && request.retry < retry_params.number_of_retries
+                {
+                    request.cmd.set_ask_fallback(true);
                 }
                 Retry::AfterSleep {
                     sleep_duration,
@@ -469,7 +475,7 @@ mod tests {
         use crate::cluster_routing::{Route, SlotAddr};
 
         let route = Route::new(6918, SlotAddr::Master);
-        let (mut request, _receiver) = request_and_receiver(1);
+        let (mut request, _receiver) = request_and_receiver(2);
         let mut pipeline = crate::pipe();
         pipeline.atomic().get("test");
         request.cmd = CmdArg::Pipeline {
@@ -497,7 +503,11 @@ mod tests {
         else {
             panic!("Expected a pipeline");
         };
-        assert_matches!(retry_route, InternalSingleNodeRouting::SpecificNode(slot) if slot == route);
+        assert_matches!(retry_route, InternalSingleNodeRouting::Redirect {
+            redirect: Redirect::Ask(_),
+            try_previous: true,
+            previous_routing,
+        } if matches!(*previous_routing, InternalSingleNodeRouting::SpecificNode(slot) if slot == route));
     }
 
     #[test]

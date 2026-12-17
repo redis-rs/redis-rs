@@ -1311,85 +1311,81 @@ mod cluster_async {
         assert_eq!(value, Ok(Some(123)));
     }
 
-    #[rstest]
-    #[case::aborted("ask_fallback_aborted", None, 2)]
-    #[case::ongoing("ask_fallback_ongoing", Some(("ASK", 6380)), 3)]
-    #[case::completed("ask_fallback_completed", Some(("MOVED", 6380)), 3)]
-    #[case::ask_exhausted("ask_fallback_exhausted", Some(("ASK", 6380)), 2)]
-    #[case::moved_exhausted("ask_fallback_moved_exhausted", Some(("MOVED", 6380)), 2)]
-    #[case::different_target("ask_fallback_different_target", Some(("ASK", 6381)), 2)]
-    fn test_async_cluster_falls_back_after_ask_target_goes_down(
-        #[case] name: &'static str,
-        #[case] source_redirect_after_failure: Option<(&'static str, u16)>,
-        #[case] retries: u32,
-    ) {
-        let source_requests = Arc::new(AtomicU32::new(0));
-        let target_requests = Arc::new(AtomicU32::new(0));
-        let MockEnv {
-            async_connection: mut connection,
-            handler: _handler,
-            runtime,
-            ..
-        } = MockEnv::with_client_builder(
-            ClusterClient::builder([format!("redis://{name}")])
-                .retries(retries)
-                .min_retry_wait(1)
-                .max_retry_wait(2),
-            name,
-            {
-                let source_requests = source_requests.clone();
-                let target_requests = target_requests.clone();
+    #[test]
+    fn test_async_cluster_ask_fallback_retry_budget() {
+        let name = "ask_fallback_retry_budget";
+        let ask = (6379, Ok("-ASK 6918 :6380"));
+        let new_target = (6379, Ok("-ASK 6918 :6381"));
+        let moved = (6379, Ok("-MOVED 6918 :6380"));
+        let down = (6380, Ok("-CLUSTERDOWN Hash slot not served"));
+        let owner_down = (6379, Ok("-CLUSTERDOWN The cluster is down"));
+        let timeout = (6379, Err(std::io::ErrorKind::TimedOut));
+        let busy = (6380, Ok("-TRYAGAIN busy"));
+        let owner = (6379, Ok("+owner"));
+        let importer = (6380, Ok("+importer"));
+        let other = (6381, Ok("+other"));
+
+        for (retries, replies, expected) in [
+            (2, vec![ask, down, importer], Ok("importer")),
+            (3, vec![ask, down, down, importer], Ok("importer")),
+            (4, vec![ask, down, importer], Ok("importer")),
+            (4, vec![ask, down, down, owner], Ok("owner")),
+            (4, vec![ask, down, down, ask, importer], Ok("importer")),
+            (4, vec![ask, down, down, moved, importer], Ok("importer")),
+            (
+                4,
+                vec![ask, down, down, owner_down, importer],
+                Ok("importer"),
+            ),
+            (4, vec![ask, down, down, timeout, importer], Ok("importer")),
+            (4, vec![ask, down, down, new_target, other], Ok("other")),
+            (4, vec![ask, down, busy, importer], Ok("importer")),
+            (
+                4,
+                vec![ask, down, down, ask, down],
+                Err(ServerErrorKind::ClusterDown.into()),
+            ),
+            (
+                5,
+                vec![ask, down, down, ask, down, importer],
+                Ok("importer"),
+            ),
+        ] {
+            let attempts = Arc::new(atomic::AtomicUsize::new(0));
+            let count = attempts.clone();
+            let expected_attempts = replies.len();
+            let MockEnv {
+                async_connection: mut connection,
+                handler: _handler,
+                runtime,
+                ..
+            } = MockEnv::with_client_builder(
+                ClusterClient::builder([format!("redis://{name}")])
+                    .retries(retries)
+                    .min_retry_wait(1)
+                    .max_retry_wait(2),
+                name,
                 move |cmd, port| {
                     respond_startup_two_nodes(name, cmd)?;
-                    Err(match port {
-                        6379 => {
-                            let redirect = if source_requests.fetch_add(1, Ordering::SeqCst) == 0 {
-                                Some(("ASK", 6380))
-                            } else {
-                                source_redirect_after_failure
-                            };
-                            match redirect {
-                                Some((kind, target_port)) => parse_redis_value(
-                                    format!("-{kind} 6918 {name}:{target_port}\r\n").as_bytes(),
-                                ),
-                                None => Ok(redis_value!("source")),
-                            }
-                        }
-                        6380 if contains_slice(cmd, b"ASKING") => Ok(Value::Okay),
-                        6380 => {
-                            let attempt = target_requests.fetch_add(1, Ordering::SeqCst);
-                            if attempt == 0 {
-                                parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n")
-                            } else {
-                                Ok(redis_value!("target"))
-                            }
-                        }
-                        _ => panic!("unexpected port {port}"),
+                    if contains_slice(cmd, b"ASKING") {
+                        assert!(matches!(port, 6380 | 6381));
+                        return Err(Ok(Value::Okay));
+                    }
+                    let attempt = count.fetch_add(1, Ordering::SeqCst);
+                    let (expected_port, reply) = replies[attempt];
+                    assert_eq!(port, expected_port, "attempt {attempt} in {replies:?}");
+                    Err(match reply {
+                        Ok(line) => parse_redis_value(format!("{line}\r\n").as_bytes()),
+                        Err(kind) => Err(std::io::Error::from(kind).into()),
                     })
-                }
-            },
-        );
+                },
+            );
 
-        let result: RedisResult<String> =
-            runtime.block_on(cmd("GET").arg("test").query_async(&mut connection));
-        match source_redirect_after_failure {
-            None => {
-                assert_eq!(result, Ok("source".into()));
-                assert_eq!(target_requests.load(Ordering::SeqCst), 1);
-            }
-            Some((kind, port)) if retries == 2 => {
-                let error = result.unwrap_err();
-                assert_eq!(error.code(), Some(kind));
-                let address = format!("{name}:{port}");
-                assert_eq!(error.redirect_node(), Some((address.as_str(), 6918)));
-                assert_eq!(target_requests.load(Ordering::SeqCst), 1);
-            }
-            Some(_) => {
-                assert_eq!(result, Ok("target".into()));
-                assert_eq!(target_requests.load(Ordering::SeqCst), 2);
-            }
+            let result: RedisResult<String> =
+                runtime.block_on(cmd("GET").arg("test").query_async(&mut connection));
+            assert_eq!(result.as_deref().map_err(RedisError::kind), expected);
+            assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
         }
-        assert_eq!(source_requests.load(Ordering::SeqCst), 2);
     }
 
     #[rstest]
@@ -1407,7 +1403,7 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder([format!("redis://{name}")])
-                .retries(3)
+                .retries(4)
                 .min_retry_wait(1)
                 .max_retry_wait(2),
             name,
