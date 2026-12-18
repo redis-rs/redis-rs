@@ -957,6 +957,7 @@ mod basic_async {
         use std::time::Duration;
 
         use redis::aio::{MultiplexedConnection, PubSubSink, PubSubStream};
+        use redis_test::{REDIS_CE_7_0, TestContextVersioning};
 
         use super::*;
 
@@ -1843,12 +1844,14 @@ mod basic_async {
             let key = probe_key("issue-2533");
             set_probe_key(&mut conn, &key).await;
 
+            let mut commands = vec![("SUBSCRIBE", "UNSUBSCRIBE"), ("PSUBSCRIBE", "PUNSUBSCRIBE")];
+            // Sharded pub/sub was added in Redis 7.0.
+            if ctx.supports(REDIS_CE_7_0) {
+                commands.push(("SSUBSCRIBE", "SUNSUBSCRIBE"));
+            }
+
             let names = ["issue-2533-a", "issue-2533-b", "issue-2533-c"];
-            for (subscribe, unsubscribe) in [
-                ("SUBSCRIBE", "UNSUBSCRIBE"),
-                ("PSUBSCRIBE", "PUNSUBSCRIBE"),
-                ("SSUBSCRIBE", "SUNSUBSCRIBE"),
-            ] {
+            for (subscribe, unsubscribe) in commands {
                 // The last unsubscribe has no arguments, so it's confirmed once for the remaining
                 // subscription.
                 for (command, args) in [
