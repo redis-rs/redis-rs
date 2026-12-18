@@ -385,19 +385,17 @@ macro_rules! implement_pipeline_commands {
                 &mut self.commands[idx]
             }
 
-            fn filter_ignored_results(&self, resp: Vec<Value>) -> Vec<Value> {
-                // Common case: nothing was `.ignore()`d, so every result is kept.
-                // Return the response as-is instead of rebuilding the whole
-                // `Vec<Value>` (which would reallocate and move every element).
+            fn filter_ignored_results(&self, mut resp: Vec<Value>) -> Vec<Value> {
                 if self.ignored_commands.is_empty() {
                     return resp;
                 }
-                resp.into_iter()
-                    .enumerate()
-                    .filter_map(|(index, result)| {
-                        (!self.ignored_commands.contains(&index)).then(|| result)
-                    })
-                    .collect()
+                let mut index = 0;
+                resp.retain(|_| {
+                    let ignored = self.ignored_commands.contains(&index);
+                    index += 1;
+                    !ignored
+                });
+                resp
             }
 
             fn compose_response<T: FromRedisValue>(&self, response: Vec<Value>) -> RedisResult<T> {
