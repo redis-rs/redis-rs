@@ -6,7 +6,7 @@ mod support;
 mod cluster {
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     use redis_test::cluster::ClusterType;
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     use redis_test::utils::load_certs_from_file;
     use std::collections::HashMap;
     use std::sync::{
@@ -172,6 +172,70 @@ mod cluster {
         );
 
         smoke_test_connection(cluster.connection());
+    }
+
+    /// `certs` must not silently upgrade insecure initial nodes to secure ones: like
+    /// `Client::build_with_tls`, the insecure mode wins, so the server certificate
+    /// verification is skipped altogether and the certificates are ignored for it.
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn test_cluster_certs_dont_upgrade_insecure_initial_nodes() {
+        if ClusterType::get_intended() != ClusterType::TcpTls {
+            // No point testing this TLS-specific mode in non-TLS configurations.
+            return;
+        }
+
+        let cluster = TestClusterContext::new_with_config(
+            RedisClusterConfiguration::default()
+                .insecure_tls()
+                .certs_without_ip_alts(),
+        );
+
+        // The certificates don't cover the nodes' addresses, so a verified connection fails
+        // (see test_default_reject_invalid_hostnames). The initial nodes are marked insecure,
+        // so passing the certificates must skip the verification instead of upgrading the
+        // nodes to a secure connection.
+        let tls_file_paths = cluster
+            .cluster
+            .servers
+            .first()
+            .expect("Expected at least 1 server")
+            .tls_paths
+            .as_ref()
+            .expect("TLS cluster without TLS paths");
+
+        let client = redis::cluster::ClusterClientBuilder::new(cluster.nodes.clone())
+            .certs(load_certs_from_file(tls_file_paths))
+            .build()
+            .unwrap();
+
+        smoke_test_connection(client.get_connection().unwrap());
+    }
+
+    /// Certificates only affect TLS connections, so passing them for a cluster whose initial
+    /// nodes don't use TLS is rejected instead of being silently ignored.
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn test_cluster_rejects_certificates_without_tls_mode() {
+        let error = redis::cluster::ClusterClientBuilder::new(vec!["redis://127.0.0.1:6379"])
+            .certs(redis::TlsCertificates::new())
+            .build()
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
+    }
+
+    /// Skipping hostname verification only affects TLS connections, so it is rejected for a
+    /// cluster whose initial nodes don't use TLS, instead of being silently ignored.
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    #[test]
+    fn test_cluster_rejects_danger_accept_invalid_hostnames_without_tls_mode() {
+        let error = redis::cluster::ClusterClientBuilder::new(vec!["redis://127.0.0.1:6379"])
+            .danger_accept_invalid_hostnames(true)
+            .build()
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
     }
 
     #[test]
@@ -1695,6 +1759,9 @@ mod cluster {
             .iter_servers()
             .map(|s| s.connection_info())
             .collect();
+        // The connections must be verified for this test, so that only the address map
+        // makes the hostname check pass; the servers' raw addresses are marked insecure.
+        let initial_nodes = crate::support::mtls_test::clean_node_info(&initial_nodes);
 
         let mut builder = redis::cluster::ClusterClient::builder(initial_nodes)
             .use_protocol(use_protocol())

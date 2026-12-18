@@ -49,6 +49,19 @@ redis = { version = "2", features = ["smol-rustls-comp", "tls-rustls-webpki-root
 
 Choose `tls-rustls-native-roots` to keep the previous behavior, or `tls-rustls-webpki-roots` for a root bundle that behaves identically across all targets. Both stores may be enabled together if you want to trust the union of the platform's certificates and Mozilla's root bundle. `tls-rustls-insecure` keeps working without a store.
 
+### TLS certificates and insecure mode are now handled consistently
+
+The three client entry points treated the combination of TLS certificates with an insecure connection (`#insecure` URLs, `ConnectionAddr::TcpTls { insecure: true, .. }`, or `TlsMode::Insecure`) differently (see [#2608](https://github.com/redis-rs/redis-rs/issues/2608)). They are now aligned on one rule:
+
+* The insecure mode skips the server certificate verification altogether — both the certificate chain and the hostname are accepted as-is. A root certificate passed alongside it is ignored for verification, while a client certificate is still presented to servers that require mTLS.
+* Certificates require TLS: passing them without a TLS mode is now an error (`InvalidClientConfig`) instead of being silently ignored or silently upgrading the connection.
+
+Concretely, `ClusterClientBuilder::certs` no longer upgrades initial nodes marked insecure to `TlsMode::Secure`: an insecure initial node now yields an insecure connection, as it already did for `Client::build_with_tls` and the sentinel client. Passing `certs` to a cluster whose initial nodes are plain TCP now fails, as it already did for the sentinel client.
+
+To skip only the hostname check while still verifying the server's certificate chain, use `danger_accept_invalid_hostnames` (`ConnectionAddr::set_danger_accept_invalid_hostnames`, `ClusterClientBuilder::danger_accept_invalid_hostnames`, or the new `SentinelClientBuilder::set_client_to_{redis,sentinel}_danger_accept_invalid_hostnames` and `SentinelNodeConnectionInfo::set_danger_accept_invalid_hostnames`). The docs of the `insecure` flag previously described this narrower behavior; they now describe what it actually does.
+
+**Migration:** If you passed certificates to `ClusterClientBuilder::certs` together with insecure initial nodes and relied on the connections being upgraded to secure ones, mark the initial nodes secure (`rediss://` without `#insecure`) or set an explicit `.tls(TlsMode::Secure)` mode on the builder. If you passed certificates to a cluster over plain TCP initial nodes, add `.tls(TlsMode::Secure)` to keep the upgrade.
+
 ### Async Commands now return impl Future
 Methods on `AsyncCommands`, `AsyncTypedCommands`, and `AsyncHotkeysCommands` now returns `impl Future<Output = RedisResult<...>>`.
 Along with this change, explicit lifetime parameters are removed and are now implicit.
