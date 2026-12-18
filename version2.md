@@ -301,6 +301,112 @@ con.rpop::<_, Vec<String>>("foo", NonZeroUsize::new(1));
 //            ^^^ RV as last type parameter
 ```
 
+### Zero-copy response parsing (Breaking Change)
+
+`Value` now stores its textual and binary payloads in cheaply-cloneable,
+reference-counted buffers instead of owned `Vec<u8>`/`String`:
+
+- `Value::BulkString(Vec<u8>)` → `Value::BulkString(bytes::Bytes)`
+- `Value::SimpleString(String)` → `Value::SimpleString(Str)`
+- `Value::VerbatimString { text: String, .. }` → `{ text: Str, .. }`
+- `Value::BigNumber(Vec<u8>)` → `Value::BigNumber(bytes::Bytes)` (unchanged under the `num-bigint` feature)
+
+`Str` is a new UTF-8-guaranteed string backed by `bytes::Bytes`, exported as
+`redis::Str`. It derefs to `&str`, so most code keeps working unchanged, and it
+implements `FromRedisValue`/`ToRedisArgs`, so `con.get::<_, Str>("key")` reads a
+string without copying it again. `Str::from_static` and `From<String>` are
+free; `From<&str>` copies, as does `Into<String>` when the `Str` is a shared slice
+of a response. `Into<Bytes>` just moves the buffer.
+
+`Str` otherwise carries the borrowed-string traits of the `String` it replaced:
+`Borrow<str>`, `AsRef<str>`/`AsRef<[u8]>`, `Display`/`Debug`, `str`-consistent
+`Hash`/`Eq`/`Ord` (so it is a `HashMap`/`BTreeMap` key you can look up by `&str`),
+`From<&str>`/`String`/`&String`/`Cow<str>`/`char`, `FromStr`, and
+`Into<String>`/`Into<Bytes>`/`Into<Vec<u8>>`. It also compares and orders directly
+against `str`, `&str`, `String` and `Cow<str>` in either operand position.
+
+`Str` and `Bytes` are immutable views, so payloads can no longer be edited in
+place: convert out (`String::from(s)`, `b.to_vec()`), modify, convert back.
+Traits that other crates implement for `Vec<u8>`/`String` — quickcheck's
+`Arbitrary`, proptest strategies — no longer apply to a payload either, so
+convert at that boundary too.
+
+Long payloads are no longer copied out of the response: the async connections
+decode them as reference-counted slices of the buffer they were read into.
+Cloning a payload is a reference-count bump rather than a copy, whatever its
+length.
+
+**Migration:** Most code that goes through `FromRedisValue`/`from_redis_value`
+is unaffected. Code that matches on `Value` directly should:
+
+```rust
+// Before:
+if let Value::BulkString(bytes) = v {
+    let s = String::from_utf8(bytes)?;       // bytes: Vec<u8>
+}
+// After:
+if let Value::BulkString(bytes) = v {
+    let s = String::from_utf8(bytes.into())?; // bytes: Bytes  (or use &bytes as &[u8])
+}
+```
+
+`Str` derefs to `&str`, so `match` arms that previously used the inner `String`
+of a `Value::SimpleString` as a `&str` continue to work. Constructing and
+byte-wise reading are where the compiler will stop you:
+
+```rust
+// Constructing a `Value` (tests, mocks, `redis-test` expectations):
+Value::BulkString(b"key".to_vec())      // → Value::BulkString(b"key".to_vec().into())
+Value::SimpleString("OK".to_string())   // → Value::SimpleString("OK".into())
+// For literals, `Bytes::from_static(b"OK")` / `Str::from_static("OK")` skip the copy.
+// `.as_bytes().into()` on a non-'static string will not borrow-check: use
+// `Bytes::copy_from_slice(..)`, or move a `String` in with `.into()`.
+
+// Reading a `BulkString` payload:
+b.as_slice()                            // → b.as_ref()
+b == b"OK"                              // → b.as_ref() == b"OK", or simply b == "OK"
+takes_vec(b)                            // → takes_vec(b.into())
+```
+
+`.as_slice()` is worth calling out: on `Bytes` it resolves to an unstable method
+and reports `error[E0658]: use of unstable library feature 'str_as_str'`, which
+mentions neither `Bytes` nor the fix. You do not need nightly — use `.as_ref()`.
+
+`redis`'s `bytes` feature is gone: `bytes` is now an unconditional dependency, so
+the `FromRedisValue for bytes::Bytes` and `RedisWrite::bufmut_for_next_arg` impls
+it used to gate are always available. Remove `"bytes"` from your `redis` features
+— Cargo errors on features that no longer exist. (`redis-test` keeps its own
+`bytes` feature; leave that one alone.) Code that needs to *name* `Bytes`/
+`BytesMut` (rather than rely on `.into()` and `Deref<Target = [u8]>`) should add
+`bytes = "1"` to its own `Cargo.toml`.
+
+#### Performance
+
+Payloads of at least 1 KiB are sliced out of the read buffer instead of
+copied, once at least 4 KiB of replies are buffered. That makes decoding a
+16 KiB string about a third faster, a 1 MiB one twice as fast, and an array
+or pipeline of such values faster by up to 40%. Shorter payloads are still
+copied, since on current CPUs the pair of atomic operations a shared slice
+costs is about as expensive as allocating and copying a short payload. Those
+replies decode within about 6% of the speed they did before, and nested
+arrays within about 15%.
+
+#### Trade-offs to be aware of
+
+- **Memory retention:** a sliced payload keeps the whole buffer it was read
+  into alive, together with every other reply that arrived in the same read.
+  If you keep a long payload from a large response for a long time, while
+  dropping the rest, copy it out (e.g. `Vec::from(&bytes[..])`). The client
+  side cache copies payloads before storing them, for this reason.
+- **Extracting owned `Vec<u8>`/`String`:** conversions like
+  `from_redis_value::<Vec<u8>>` perform their copy at conversion time rather
+  than at parse time. Code that reads payloads by reference performs no copy at
+  all.
+- **`Debug` output for binary payloads changed:** `Value::BulkString`'s `Debug`
+  now renders through `Bytes`, so `binary-data([255, 0, 1])` reads
+  `binary-data(b"\xff\0\x01")`. This text appears in type-mismatch error
+  messages, so anything asserting on those strings needs updating.
+
 ### Removed `zinterstore_*` and `zunionstore_*` commands in favor of `zinterstore`, `zinterstore_with_weights`, `zunionstore`, and `zunionstore_with_weights`
 
 The following commands have been removed:

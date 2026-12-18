@@ -30,7 +30,7 @@ fn multi_key_cmd(name: &str, keys: &[String]) -> Cmd {
 fn mget_reply(count: usize) -> Value {
     Value::Array(
         (0..count)
-            .map(|i| Value::BulkString(format!("value:{i}").into_bytes()))
+            .map(|i| Value::BulkString(format!("value:{i}").into_bytes().into()))
             .collect(),
     )
 }
@@ -43,7 +43,7 @@ fn bench_single_key(c: &mut Criterion) {
     let mut group = c.benchmark_group("cache/single_key");
 
     for (label, size) in [("16B", 16), ("16KiB", 16 * 1024)] {
-        let value = Value::BulkString(vec![b'x'; size]);
+        let value = Value::BulkString(vec![b'x'; size].into());
         let get = redis::cmd("GET").arg("key").take();
 
         let cache = harness();
@@ -76,7 +76,7 @@ fn bench_single_key(c: &mut Criterion) {
 
     // Commands with arguments past the key are matched on every argument.
     let hget = redis::cmd("HGET").arg("hash").arg("field").take();
-    let value = Value::BulkString(b"value".to_vec());
+    let value = Value::BulkString(b"value".to_vec().into());
     let cache = harness();
     cache.query(&hget, &value).unwrap();
     group.bench_function("hget_hit", |b| {
@@ -120,7 +120,7 @@ fn bench_multi_key(c: &mut Criterion) {
 
         // Commands whose single reply depends on all of their keys.
         let sinter = multi_key_cmd("SINTER", &keys);
-        let reply = Value::Array(vec![Value::BulkString(b"member".to_vec())]);
+        let reply = Value::Array(vec![Value::BulkString(b"member".to_vec().into())]);
         let cache = harness();
         cache.query(&sinter, &reply).unwrap();
         group.bench_function(format!("sinter_hit/{count}"), |b| {

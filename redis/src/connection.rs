@@ -1835,7 +1835,7 @@ impl Connection {
                     // weren't read, arrive ahead of the confirmations. Like the RESP3 branch,
                     // skip them instead of reading them as confirmations.
                     if let Some(Value::BulkString(kind)) = vec.first()
-                        && matches!(kind.as_slice(), b"message" | b"pmessage")
+                        && matches!(kind.as_ref(), b"message" | b"pmessage")
                     {
                         continue;
                     }
@@ -2441,7 +2441,7 @@ impl Msg {
     /// in the raw bytes in it.
     pub fn get_payload_bytes(&self) -> &[u8] {
         match self.payload {
-            Value::BulkString(ref bytes) => bytes,
+            Value::BulkString(ref bytes) => bytes.as_ref(),
             _ => b"",
         }
     }
