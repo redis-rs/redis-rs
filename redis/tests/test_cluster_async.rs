@@ -1430,6 +1430,137 @@ mod cluster_async {
     }
 
     #[test]
+    fn test_async_cluster_ask_fallback_retry_budget() {
+        let name = "ask_fallback_retry_budget";
+        let ask = (6379, Ok("-ASK 6918 :6380"));
+        let new_target = (6379, Ok("-ASK 6918 :6381"));
+        let moved = (6379, Ok("-MOVED 6918 :6380"));
+        let down = (6380, Ok("-CLUSTERDOWN Hash slot not served"));
+        let owner_down = (6379, Ok("-CLUSTERDOWN The cluster is down"));
+        let timeout = (6379, Err(std::io::ErrorKind::TimedOut));
+        let busy = (6380, Ok("-TRYAGAIN busy"));
+        let owner = (6379, Ok("+owner"));
+        let importer = (6380, Ok("+importer"));
+        let other = (6381, Ok("+other"));
+
+        for (retries, replies, expected) in [
+            (2, vec![ask, down, importer], Ok("importer")),
+            (3, vec![ask, down, down, importer], Ok("importer")),
+            (4, vec![ask, down, importer], Ok("importer")),
+            (4, vec![ask, down, down, owner], Ok("owner")),
+            (4, vec![ask, down, down, ask, importer], Ok("importer")),
+            (4, vec![ask, down, down, moved, importer], Ok("importer")),
+            (
+                4,
+                vec![ask, down, down, owner_down, importer],
+                Ok("importer"),
+            ),
+            (4, vec![ask, down, down, timeout, importer], Ok("importer")),
+            (4, vec![ask, down, down, new_target, other], Ok("other")),
+            (4, vec![ask, down, busy, importer], Ok("importer")),
+            (
+                4,
+                vec![ask, down, down, ask, down],
+                Err(ServerErrorKind::ClusterDown.into()),
+            ),
+            (
+                5,
+                vec![ask, down, down, ask, down, importer],
+                Ok("importer"),
+            ),
+            (8, vec![ask, down, down, down, owner], Ok("owner")),
+            (9, vec![ask, down, down, down, owner], Ok("owner")),
+        ] {
+            let attempts = Arc::new(atomic::AtomicUsize::new(0));
+            let count = attempts.clone();
+            let expected_attempts = replies.len();
+            let MockEnv {
+                async_connection: mut connection,
+                handler: _handler,
+                runtime,
+                ..
+            } = MockEnv::with_client_builder(
+                ClusterClient::builder([format!("redis://{name}")])
+                    .retries(retries)
+                    .min_retry_wait(1)
+                    .max_retry_wait(2),
+                name,
+                move |cmd, port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    if contains_slice(cmd, b"ASKING") {
+                        assert!(matches!(port, 6380 | 6381));
+                        return Err(Ok(Value::Okay));
+                    }
+                    let attempt = count.fetch_add(1, Ordering::SeqCst);
+                    let (expected_port, reply) = replies[attempt];
+                    assert_eq!(port, expected_port, "attempt {attempt} in {replies:?}");
+                    Err(match reply {
+                        Ok(line) => parse_redis_value(format!("{line}\r\n").as_bytes()),
+                        Err(kind) => Err(std::io::Error::from(kind).into()),
+                    })
+                },
+            );
+
+            let result: RedisResult<String> =
+                runtime.block_on(cmd("GET").arg("test").query_async(&mut connection));
+            assert_eq!(result.as_deref().map_err(RedisError::kind), expected);
+            assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+        }
+    }
+
+    #[rstest]
+    #[case::explicit_address("ask_fallback_address", false)]
+    #[case::slot_pipeline("ask_fallback_pipeline", true)]
+    fn test_async_cluster_ask_fallback_keeps_moved_owner(
+        #[case] name: &'static str,
+        #[case] pipeline: bool,
+    ) {
+        let migration_aborted = AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder([format!("redis://{name}")])
+                .retries(4)
+                .min_retry_wait(1)
+                .max_retry_wait(2),
+            name,
+            move |command, port| {
+                // The slot map still points at 6379 even after MOVED identifies 6380 as the owner.
+                respond_startup_two_nodes(name, command)?;
+                Err(match port {
+                    6379 => parse_redis_value(format!("-MOVED 6918 {name}:6380\r\n").as_bytes()),
+                    6380 if migration_aborted.load(Ordering::SeqCst) => Ok(redis_value!("owner")),
+                    6380 => parse_redis_value(format!("-ASK 6918 {name}:6381\r\n").as_bytes()),
+                    6381 if contains_slice(command, b"ASKING") => Ok(Value::Okay),
+                    6381 => {
+                        migration_aborted.store(true, Ordering::SeqCst);
+                        parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n")
+                    }
+                    _ => panic!("unexpected port {port}"),
+                })
+            },
+        );
+
+        if pipeline {
+            let result: RedisResult<Vec<String>> =
+                runtime.block_on(pipe().get("test").get("test").query_async(&mut connection));
+            assert_eq!(result.unwrap(), ["owner", "owner"]);
+        } else {
+            let result = runtime.block_on(connection.route_command(
+                cmd("GET").arg("test").take(),
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                    host: name.into(),
+                    port: 6379,
+                }),
+            ));
+            assert_eq!(result, Ok(redis_value!("owner")));
+        }
+    }
+
+    #[test]
     fn test_async_cluster_redirect_without_host() {
         for redirect in ["ASK", "MOVED"] {
             let name = "test_async_cluster_redirect_without_host";

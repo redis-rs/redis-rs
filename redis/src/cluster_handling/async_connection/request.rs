@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
-use crate::errors::{RetryMethod, ServerError};
+use crate::errors::{RetryMethod, ServerError, ServerErrorKind};
 use crate::{
-    Cmd, RedisResult, cluster_async::OperationTarget, cluster_handling::NodeAddress,
+    Cmd, ErrorKind, RedisResult, cluster_async::OperationTarget, cluster_handling::NodeAddress,
     cluster_handling::client::RetryParams, cluster_handling::redirect_address,
     cluster_routing::Redirect,
 };
@@ -61,6 +61,7 @@ impl<C> CmdArg<C> {
                     InternalRoutingInfo::SingleNode(route) => {
                         let redirect = InternalSingleNodeRouting::Redirect {
                             redirect,
+                            try_previous: false,
                             previous_routing: Box::new(std::mem::take(route)),
                         }
                         .into();
@@ -74,11 +75,31 @@ impl<C> CmdArg<C> {
                 Self::Pipeline { route, .. } => {
                     let redirect = InternalSingleNodeRouting::Redirect {
                         redirect,
+                        try_previous: false,
                         previous_routing: Box::new(std::mem::take(route)),
                     };
                     *route = redirect;
                 }
             }
+        }
+    }
+
+    pub(super) fn set_ask_fallback(&mut self, enabled: bool) {
+        let route = match self {
+            Self::Cmd {
+                routing: InternalRoutingInfo::SingleNode(route),
+                ..
+            }
+            | Self::Pipeline { route, .. } => route,
+            _ => return,
+        };
+        if let InternalSingleNodeRouting::Redirect {
+            redirect: Redirect::Ask(_),
+            try_previous,
+            ..
+        } = route
+        {
+            *try_previous = enabled;
         }
     }
 
@@ -297,7 +318,17 @@ pub(crate) fn choose_response<C>(
         }
 
         (_, RetryMethod::WaitAndRetry) => (
-            retry_or_send!(|request: PendingRequest<C>| {
+            retry_or_send!(|mut request: PendingRequest<C>| {
+                let kind = actionable_in_transaction
+                    .and_then(ServerError::kind)
+                    .map_or_else(|| err.kind(), ErrorKind::Server);
+                // Give the importer a delayed retry after a direct ASK and leave room for another redirect.
+                if kind == ErrorKind::Server(ServerErrorKind::ClusterDown)
+                    && request.retry == (retry_params.number_of_retries / 2).max(3)
+                    && request.retry < retry_params.number_of_retries
+                {
+                    request.cmd.set_ask_fallback(true);
+                }
                 Retry::AfterSleep {
                     sleep_duration,
                     request,
@@ -441,6 +472,46 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
         assert_eq!(next, PollFlushAction::None);
+    }
+
+    #[test]
+    fn aborted_transaction_falls_back_to_slot_after_ask_target_goes_down() {
+        use crate::cluster_routing::{Route, SlotAddr};
+
+        let route = Route::new(6918, SlotAddr::Master);
+        let (mut request, _receiver) = request_and_receiver(7);
+        let mut pipeline = crate::pipe();
+        pipeline.atomic().get("test");
+        request.cmd = CmdArg::Pipeline {
+            pipeline: Arc::new(pipeline),
+            offset: 2,
+            count: 1,
+            route: InternalSingleNodeRouting::SpecificNode(route),
+        };
+        request.cmd.set_redirect(Some(Redirect::Ask(ADDRESS)));
+
+        let result = (
+            OperationTarget::Node { address: ADDRESS },
+            0,
+            Err(aborted_transaction(&[
+                "-CLUSTERDOWN Hash slot not served\r\n".into(),
+            ])),
+        );
+        let (retry, _) = choose_response(result, request, &RetryParams::default());
+        let Some(Retry::AfterSleep { request, .. }) = retry else {
+            panic!("Expected a delayed retry");
+        };
+        let CmdArg::Pipeline {
+            route: retry_route, ..
+        } = request.cmd
+        else {
+            panic!("Expected a pipeline");
+        };
+        assert_matches!(retry_route, InternalSingleNodeRouting::Redirect {
+            redirect: Redirect::Ask(_),
+            try_previous: true,
+            previous_routing,
+        } if matches!(*previous_routing, InternalSingleNodeRouting::SpecificNode(slot) if slot == route));
     }
 
     #[test]
