@@ -300,7 +300,7 @@ where
             // subscriptions before the current confirmation is applied to them, which are
             // exactly the subscriptions that existed when the command ran - all commands that
             // were sent before it are confirmed by now, even if they were sent concurrently.
-            let update_subscriptions = if let Some(InFlight {
+            if let Some(InFlight {
                 response_aggregate: ResponseAggregate::Pipeline { expectation, .. },
                 ..
             }) = self_.in_flight.front_mut()
@@ -325,17 +325,9 @@ where
                         .unwrap()
                         .unsubscribe_all_target(kind);
                     expectation.expected = ExpectedConfirmations::Count(expected);
-
-                    false
-                } else {
-                    true
                 }
-            } else {
-                true
-            };
-            if update_subscriptions {
-                self_.subscriptions.lock().unwrap().apply(change);
             }
+            self_.subscriptions.lock().unwrap().apply(change);
         }
 
         // A cluster node sends `sunsubscribe` on its own when a shard channel's slot moves away
@@ -1765,6 +1757,86 @@ mod tests {
 
         assert!(!err.is_unrecoverable_error());
         assert_eq!(received.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_unsubscribe_all_forgets_every_subscription_it_removes() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client_half, server_half) = tokio::io::duplex(4096);
+        let (server_read, mut server_write) = tokio::io::split(server_half);
+
+        // The number of commands the server waits for at each step, and the replies it then sends.
+        let steps: Vec<(usize, &'static [u8])> = vec![
+            // SUBSCRIBE a b
+            (
+                1,
+                b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+                  >3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n",
+            ),
+            // UNSUBSCRIBE
+            (
+                1,
+                b">3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n\
+                  >3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:0\r\n",
+            ),
+            // SUBSCRIBE c d
+            (
+                1,
+                b">3\r\n$9\r\nsubscribe\r\n$1\r\nc\r\n:1\r\n\
+                  >3\r\n$9\r\nsubscribe\r\n$1\r\nd\r\n:2\r\n",
+            ),
+            // UNSUBSCRIBE, and a GET right behind it
+            (
+                2,
+                b">3\r\n$11\r\nunsubscribe\r\n$1\r\nc\r\n:1\r\n\
+                  >3\r\n$11\r\nunsubscribe\r\n$1\r\nd\r\n:0\r\n\
+                  $5\r\nvalue\r\n",
+            ),
+        ];
+        tokio::spawn(async move {
+            let mut reader = FramedRead::new(server_read, ValueCodec::default());
+            // HELLO
+            reader.next().await.unwrap().unwrap();
+            server_write.write_all(b"%0\r\n").await.unwrap();
+            for (commands, replies) in steps {
+                for _ in 0..commands {
+                    reader.next().await.unwrap().unwrap();
+                }
+                server_write.write_all(replies).await.unwrap();
+            }
+            while reader.next().await.is_some() {}
+        });
+
+        let conn_info = RedisConnectionInfo {
+            protocol: ProtocolVersion::RESP3,
+            ..mock_conn_info()
+        };
+        let config = AsyncConnectionConfig::new()
+            .set_response_timeout(Some(Duration::from_secs(1)))
+            .set_connection_timeout(None);
+        let (mut conn, driver) =
+            MultiplexedConnection::new_with_config(&conn_info, client_half, config)
+                .await
+                .unwrap();
+        tokio::spawn(driver);
+
+        conn.subscribe(&["a", "b"]).await.unwrap();
+        conn.unsubscribe(Vec::<String>::new()).await.unwrap();
+        conn.subscribe(&["c", "d"]).await.unwrap();
+
+        // Only c and d are left, so the second unsubscribe waits for two confirmations and
+        // doesn't take the GET's reply as a third one.
+        let mut get_conn = conn.clone();
+        let (unsubscribed, value) = futures_util::future::join(
+            conn.unsubscribe(Vec::<String>::new()),
+            get_conn.send_packed_command(cmd("GET").arg("key")),
+        )
+        .await;
+        unsubscribed.unwrap();
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
     }
 
     #[tokio::test]
