@@ -1823,6 +1823,54 @@ mod basic_async {
             assert_connection_usable(&mut conn, &key).await;
         }
 
+        // A subscription command sent through the raw command interface waits for all of its
+        // confirmations, like the built-in subscription methods.
+        // https://github.com/redis-rs/redis-rs/issues/2533
+        #[async_test]
+        async fn test_multiplexed_raw_subscription_commands_await_all_confirmations_issue_2533() {
+            let ctx = TestContext::default();
+            if !ctx.protocol.supports_resp3() {
+                return;
+            }
+
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let config = redis::AsyncConnectionConfig::new().set_push_sender(tx);
+            let mut conn = ctx
+                .client
+                .get_multiplexed_async_connection_with_config(&config)
+                .await
+                .unwrap();
+            let key = probe_key("issue-2533");
+            set_probe_key(&mut conn, &key).await;
+
+            let names = ["issue-2533-a", "issue-2533-b", "issue-2533-c"];
+            for (subscribe, unsubscribe) in [
+                ("SUBSCRIBE", "UNSUBSCRIBE"),
+                ("PSUBSCRIBE", "PUNSUBSCRIBE"),
+                ("SSUBSCRIBE", "SUNSUBSCRIBE"),
+            ] {
+                // The last unsubscribe has no arguments, so it's confirmed once for the remaining
+                // subscription.
+                for (command, args) in [
+                    (subscribe, &names[..]),
+                    (unsubscribe, &names[..2]),
+                    (unsubscribe, &[][..]),
+                ] {
+                    let mut raw = cmd(command);
+                    raw.arg(args);
+                    let mut command_conn = conn.clone();
+                    assert_requests_uncorrupted_during(
+                        async move { raw.exec_async(&mut command_conn).await },
+                        &conn,
+                        &key,
+                    )
+                    .await;
+                }
+            }
+
+            assert_connection_usable(&mut conn, &key).await;
+        }
+
         // Runs a scenario on a fresh connection manager that passes its pushes to the returned
         // channel. Subscriptions on a connection manager require RESP3.
         #[cfg(feature = "connection-manager")]
