@@ -312,7 +312,6 @@ where
                     ExpectedConfirmations::UnsubscribeAllPatterns => {
                         Some(SubscriptionKind::Pattern)
                     }
-                    #[cfg(feature = "cluster-async")]
                     ExpectedConfirmations::UnsubscribeAllShardChannels => {
                         Some(SubscriptionKind::ShardChannel)
                     }
@@ -341,9 +340,7 @@ where
         // A cluster node sends `sunsubscribe` on its own when a shard channel's slot moves away
         // from it, which is the only subscription push the server isn't asked for. Unless the
         // oldest request is a subscription request, the push isn't its reply, and consuming it
-        // would hand every following reply to the wrong request. Raw `SUNSUBSCRIBE` commands
-        // aren't recognised as subscription requests yet, see
-        // <https://github.com/redis-rs/redis-rs/issues/2533>.
+        // would hand every following reply to the wrong request.
         if matches!(
             result,
             Ok(Value::Push {
@@ -422,9 +419,8 @@ where
                     // Resolved to `Count` when the first confirmation arrived, so this is only
                     // reached when the response isn't a confirmation.
                     ExpectedConfirmations::UnsubscribeAllChannels
-                    | ExpectedConfirmations::UnsubscribeAllPatterns => 1,
-                    #[cfg(feature = "cluster-async")]
-                    ExpectedConfirmations::UnsubscribeAllShardChannels => 1,
+                    | ExpectedConfirmations::UnsubscribeAllPatterns
+                    | ExpectedConfirmations::UnsubscribeAllShardChannels => 1,
                 };
                 if buffer.len() < expected {
                     // Need to gather more response values
@@ -971,6 +967,35 @@ impl MultiplexedConnection {
                 }
                 PrepCacheItem::NotCacheable => (),
             }
+        }
+        // A subscription command is confirmed once per argument, so like the built-in
+        // subscription methods it waits for all of its confirmations, instead of leaving the
+        // surplus ones to be taken as the replies of the following requests. The built-in methods
+        // require RESP3, so commands on a RESP2 connection are sent as they were.
+        if self.protocol.supports_resp3()
+            && let Some((command, args_count)) = SubscribeLikeCommand::from_cmd(cmd)
+        {
+            let expectation = PipelineResponseExpectation::subscribe_like(
+                0,
+                command.expected_confirmations(args_count),
+            );
+            let value = self
+                .pipeline
+                .send_recv(
+                    cmd.get_packed_command(),
+                    Some(expectation),
+                    self.response_timeout,
+                    cmd.is_no_response(),
+                )
+                .await?;
+            // The command is answered with its first confirmation, as it was before it waited
+            // for the others.
+            return Ok(match value {
+                Value::Array(confirmations) => {
+                    confirmations.into_iter().next().unwrap_or(Value::Nil)
+                }
+                value => value,
+            });
         }
         self.pipeline
             .send_recv(
@@ -1821,5 +1846,129 @@ mod tests {
 
         let push = push_rx.recv().await.unwrap();
         assert_eq!(push.kind, crate::PushKind::SUnsubscribe);
+    }
+
+    /// Connects a RESP3 connection to a mock server that answers HELLO and then goes through
+    /// `exchanges`: it waits for the given number of commands, and then sends the given replies
+    /// together, so that they all arrive while those commands are in flight.
+    async fn create_resp3_connection_with_exchanges(
+        exchanges: Vec<(usize, &'static [u8])>,
+    ) -> MultiplexedConnection {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client_half, server_half) = tokio::io::duplex(4096);
+        let (server_read, mut server_write) = tokio::io::split(server_half);
+
+        tokio::spawn(async move {
+            let mut reader = FramedRead::new(server_read, ValueCodec::default());
+            // HELLO
+            reader.next().await.unwrap().unwrap();
+            server_write.write_all(b"%0\r\n").await.unwrap();
+            for (commands, replies) in exchanges {
+                for _ in 0..commands {
+                    reader.next().await.unwrap().unwrap();
+                }
+                server_write.write_all(replies).await.unwrap();
+            }
+            while reader.next().await.is_some() {}
+        });
+
+        let conn_info = RedisConnectionInfo {
+            protocol: ProtocolVersion::RESP3,
+            ..mock_conn_info()
+        };
+        let config = AsyncConnectionConfig::new()
+            .set_response_timeout(Some(Duration::from_secs(1)))
+            .set_connection_timeout(None);
+        let (conn, driver) =
+            MultiplexedConnection::new_with_config(&conn_info, client_half, config)
+                .await
+                .unwrap();
+        tokio::spawn(driver);
+
+        conn
+    }
+
+    /// Sends `command` and a GET right behind it, and returns both replies.
+    async fn send_with_get_in_flight(
+        conn: &MultiplexedConnection,
+        command: &Cmd,
+    ) -> (RedisResult<Value>, RedisResult<Value>) {
+        let mut get = cmd("GET");
+        get.arg("key");
+        let (mut command_conn, mut get_conn) = (conn.clone(), conn.clone());
+        futures_util::future::join(
+            command_conn.send_packed_command(command),
+            get_conn.send_packed_command(&get),
+        )
+        .await
+    }
+
+    fn confirmation(kind: PushKind, channel: &[u8], count: i64) -> Value {
+        Value::Push {
+            kind,
+            data: vec![Value::BulkString(channel.to_vec()), Value::Int(count)],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_raw_subscribe_waits_for_every_confirmation() {
+        let conn = create_resp3_connection_with_exchanges(vec![(
+            2,
+            b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n\
+              $5\r\nvalue\r\n",
+        )])
+        .await;
+
+        let mut subscribe = cmd("SUBSCRIBE");
+        subscribe.arg("a").arg("b");
+        let (subscribed, value) = send_with_get_in_flight(&conn, &subscribe).await;
+
+        // The command is answered with its first confirmation, and the second one isn't taken as
+        // the GET's reply.
+        assert_eq!(
+            subscribed.unwrap(),
+            confirmation(PushKind::Subscribe, b"a", 1)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn test_raw_sunsubscribe_waits_for_its_confirmations() {
+        let conn = create_resp3_connection_with_exchanges(vec![
+            (
+                1,
+                b">3\r\n$10\r\nssubscribe\r\n$1\r\na\r\n:1\r\n\
+                  >3\r\n$10\r\nssubscribe\r\n$1\r\nb\r\n:2\r\n",
+            ),
+            (
+                2,
+                b">3\r\n$12\r\nsunsubscribe\r\n$1\r\na\r\n:1\r\n\
+                  >3\r\n$12\r\nsunsubscribe\r\n$1\r\nb\r\n:0\r\n\
+                  $5\r\nvalue\r\n",
+            ),
+        ])
+        .await;
+
+        // Command names are recognized regardless of their case.
+        let mut ssubscribe = cmd("ssubscribe");
+        ssubscribe.arg("a").arg("b");
+        let subscribed = conn.clone().send_packed_command(&ssubscribe).await;
+        assert_eq!(
+            subscribed.unwrap(),
+            confirmation(PushKind::SSubscribe, b"a", 1)
+        );
+
+        // Without arguments, the command is confirmed once for each of the shard channels that
+        // the connection is subscribed to.
+        let (unsubscribed, value) = send_with_get_in_flight(&conn, &cmd("SUNSUBSCRIBE")).await;
+        assert_eq!(
+            unsubscribed.unwrap(),
+            confirmation(PushKind::SUnsubscribe, b"a", 1)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
     }
 }

@@ -1,5 +1,5 @@
 //! Adds async IO support to redis.
-use crate::cmd::Cmd;
+use crate::cmd::{Arg, Cmd};
 use crate::connection::{
     AuthResult, ConnectionSetupComponents, RedisConnectionInfo, check_connection_setup,
     connection_setup_pipeline,
@@ -107,13 +107,31 @@ pub(crate) enum SubscribeLikeCommand {
     Unsubscribe,
     PSubscribe,
     PUnsubscribe,
-    #[cfg(feature = "cluster-async")]
     SSubscribe,
-    #[cfg(feature = "cluster-async")]
     SUnsubscribe,
 }
 
 impl SubscribeLikeCommand {
+    /// Recognizes a subscription command that was built with the raw command interface, e.g.
+    /// `cmd("SUBSCRIBE").arg("channel")`, and returns it with its number of arguments.
+    pub(crate) fn from_cmd(cmd: &Cmd) -> Option<(Self, usize)> {
+        let mut args = cmd.args_iter();
+        let Arg::Simple(name) = args.next()? else {
+            return None;
+        };
+        let command = [
+            Self::Subscribe,
+            Self::Unsubscribe,
+            Self::PSubscribe,
+            Self::PUnsubscribe,
+            Self::SSubscribe,
+            Self::SUnsubscribe,
+        ]
+        .into_iter()
+        .find(|command| name.eq_ignore_ascii_case(command.name().as_bytes()))?;
+        Some((command, args.len()))
+    }
+
     /// The name of the command as sent to the server.
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -121,9 +139,7 @@ impl SubscribeLikeCommand {
             Self::Unsubscribe => "UNSUBSCRIBE",
             Self::PSubscribe => "PSUBSCRIBE",
             Self::PUnsubscribe => "PUNSUBSCRIBE",
-            #[cfg(feature = "cluster-async")]
             Self::SSubscribe => "SSUBSCRIBE",
-            #[cfg(feature = "cluster-async")]
             Self::SUnsubscribe => "SUNSUBSCRIBE",
         }
     }
@@ -136,13 +152,12 @@ impl SubscribeLikeCommand {
                 // subscriptions of that kind, so the count depends on the connection's state.
                 Self::Unsubscribe => ExpectedConfirmations::UnsubscribeAllChannels,
                 Self::PUnsubscribe => ExpectedConfirmations::UnsubscribeAllPatterns,
-                #[cfg(feature = "cluster-async")]
                 Self::SUnsubscribe => ExpectedConfirmations::UnsubscribeAllShardChannels,
                 // A SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE without arguments is rejected with a single
                 // error.
-                Self::Subscribe | Self::PSubscribe => ExpectedConfirmations::Count(1),
-                #[cfg(feature = "cluster-async")]
-                Self::SSubscribe => ExpectedConfirmations::Count(1),
+                Self::Subscribe | Self::PSubscribe | Self::SSubscribe => {
+                    ExpectedConfirmations::Count(1)
+                }
             }
         } else {
             ExpectedConfirmations::Count(args_count)
