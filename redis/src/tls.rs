@@ -9,7 +9,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::connection::TlsConnParams;
 use crate::types::redacted_if_set;
-use crate::{Client, ConnectionAddr, ConnectionInfo, ErrorKind, RedisError, RedisResult};
+use crate::{Client, ConnectionAddr, ConnectionInfo, ErrorKind, RedisError, RedisResult, TlsMode};
 
 /// Structure to hold mTLS client _certificate_ and _key_ binaries in PEM format
 ///
@@ -51,6 +51,12 @@ impl std::fmt::Debug for ClientTlsConfig {
 /// - `client_tls`: binaries of clientkey and certificate within a `ClientTlsConfig` structure if mTLS is used
 /// - `root_cert`: binary CA certificate in PEM format if CA is not in local truststore
 ///
+/// A `root_cert` cannot be combined with insecure TLS (`#insecure` or [`TlsMode::Insecure`]),
+/// which skips server certificate verification. Building such a client returns an
+/// [`InvalidClientConfig`](ErrorKind::InvalidClientConfig) error. `client_tls` alone is still
+/// accepted with insecure TLS.
+///
+/// [`TlsMode::Insecure`]: crate::TlsMode::Insecure
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct TlsCertificates {
@@ -94,10 +100,85 @@ impl std::fmt::Debug for TlsCertificates {
     }
 }
 
+const ROOT_CERT_WITH_INSECURE_ERROR: &str = "A root certificate cannot be used with insecure TLS, which skips server certificate verification.";
+
+fn validate_root_cert(has_root_cert: bool, insecure: bool) -> RedisResult<()> {
+    if has_root_cert && insecure {
+        return Err(RedisError::from((
+            ErrorKind::InvalidClientConfig,
+            ROOT_CERT_WITH_INSECURE_ERROR,
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects a root certificate in `certificates` when `mode` skips server certificate verification.
+pub(crate) fn validate_certificates(
+    certificates: &TlsCertificates,
+    mode: TlsMode,
+) -> RedisResult<()> {
+    validate_root_cert(certificates.root_cert.is_some(), mode == TlsMode::Insecure)
+}
+
+/// Rejects already parsed TLS parameters that hold a root certificate when the connection uses
+/// insecure TLS.
+#[cfg(any(
+    feature = "sentinel",
+    all(feature = "tls-native-tls", not(feature = "tls-rustls")),
+    all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
+    all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
+))]
+pub(crate) fn validate_tls_conn_params(
+    tls_params: &TlsConnParams,
+    insecure: bool,
+) -> RedisResult<()> {
+    validate_root_cert(tls_params.has_root_cert(), insecure)
+}
+
+/// Rejects an address whose already parsed TLS parameters hold a root certificate while the
+/// address uses insecure TLS.
+#[cfg(feature = "sentinel")]
+pub(crate) fn validate_addr_tls_params(addr: &ConnectionAddr) -> RedisResult<()> {
+    match addr {
+        ConnectionAddr::TcpTls {
+            insecure,
+            tls_params: Some(tls_params),
+            ..
+        } => validate_tls_conn_params(tls_params, *insecure),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(any(
+    feature = "sentinel",
+    all(feature = "tls-native-tls", not(feature = "tls-rustls")),
+    all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
+    all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
+))]
+impl TlsConnParams {
+    pub(crate) fn has_root_cert(&self) -> bool {
+        // When both backends are enabled, they parse the same certificate bundle.
+        #[cfg(feature = "tls-rustls")]
+        {
+            self.root_cert_store.is_some()
+        }
+        #[cfg(not(feature = "tls-rustls"))]
+        {
+            self.native_tls_params
+                .as_ref()
+                .is_some_and(|params| !params.root_certs.is_empty())
+        }
+    }
+}
+
 pub(crate) fn inner_build_with_tls(
     mut connection_info: ConnectionInfo,
     certificates: &TlsCertificates,
 ) -> RedisResult<Client> {
+    if let Some(mode) = connection_info.addr.tls_mode() {
+        validate_certificates(certificates, mode)?;
+    }
+
     let tls_params = retrieve_tls_certificates(certificates)?;
 
     connection_info.addr = if let ConnectionAddr::TcpTls {
@@ -379,12 +460,95 @@ impl NativeCertBundle {
     }
 }
 
-#[cfg(all(test, feature = "tls-rustls-native-roots"))]
-mod tests {
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn root_certificates() -> TlsCertificates {
+        // A self-signed CA used to exercise certificate parsing in both TLS backends.
+        TlsCertificates::new().root_cert(
+            b"-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUQL9mK4ld077MSUxJfomDn/P7OHYwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQcmVkaXMtcnMgdGVzdCBDQTAgFw0yNjEyMDYyMjM0NDJaGA8y
+MTI2MTExMjIyMzQ0MlowGzEZMBcGA1UEAwwQcmVkaXMtcnMgdGVzdCBDQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABMiq55/gGT74wAf4sgacIE7xVMDAUdqYhqjU
+2rdfr8CruKwVEJfyGLIqRcuKOMoStYFCgmAB/WaQJgLRgCC9Z5ajUzBRMB0GA1Ud
+DgQWBBS0f7rjGFQ1oEfhP1LEg/9jX+MysTAfBgNVHSMEGDAWgBS0f7rjGFQ1oEfh
+P1LEg/9jX+MysTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCi
+YWGaaO2Yvaehb7uxRCc2IbUMgysLHjHNB//gfb13lgIhANCUG6pYRx3XJe7VTFnO
+orae3++zC6kIUJZAn24Be8P0
+-----END CERTIFICATE-----
+"
+            .to_vec(),
+        )
+    }
+
+    // Used by the sentinel TLS tests and the native-tls connector tests.
+    #[cfg(any(
+        all(
+            feature = "sentinel",
+            any(feature = "tls-rustls", feature = "tls-native-tls")
+        ),
+        all(feature = "tls-native-tls", not(feature = "tls-rustls")),
+        all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
+        all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
+    ))]
+    pub(crate) fn client_only_certificates() -> TlsCertificates {
+        // Throwaway key; the certificate is the test CA, as only parsing is exercised.
+        let cert = root_certificates().root_cert.unwrap();
+        let key = b"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbtVYWH5jhQ0nf5tK
+e8+VLvStjfAFjDGMhHEuKC/5f/6hRANCAAQ5B55DH0vRCPtGF9OpsEIq8km715WA
+0lsmfj7S/l7qg0hqXF9Z4rGz2K5uFrdQ2LHAa/FnXNSCFZizYCotxhHf
+-----END PRIVATE KEY-----
+";
+        TlsCertificates::new().client_tls_config(ClientTlsConfig::new(cert, key.to_vec()))
+    }
+
+    pub(crate) fn assert_root_cert_with_insecure_error(error: RedisError) {
+        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
+        assert!(
+            error.to_string().contains(ROOT_CERT_WITH_INSECURE_ERROR),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn build_with_tls_rejects_root_cert_with_insecure_url() {
+        let error = Client::build_with_tls(
+            "rediss://127.0.0.1:6379/#insecure",
+            TlsCertificates::new()
+                .root_cert(Vec::new())
+                .client_tls_config(ClientTlsConfig::new(Vec::new(), Vec::new())),
+        )
+        .unwrap_err();
+        assert_root_cert_with_insecure_error(error);
+    }
+
+    #[test]
+    fn build_with_tls_accepts_root_cert_with_secure_url() {
+        let client =
+            Client::build_with_tls("rediss://127.0.0.1:6379/", root_certificates()).unwrap();
+        assert_eq!(
+            client.get_connection_info().addr().tls_mode(),
+            Some(crate::TlsMode::Secure)
+        );
+    }
+
+    #[test]
+    fn build_with_tls_accepts_insecure_url_without_certificates() {
+        let client =
+            Client::build_with_tls("rediss://127.0.0.1:6379/#insecure", TlsCertificates::new())
+                .unwrap();
+        assert_eq!(
+            client.get_connection_info().addr().tls_mode(),
+            Some(crate::TlsMode::Insecure)
+        );
+    }
 
     /// The platform trust store is read at most once, and every caller observes
     /// the same set of roots.
+    #[cfg(feature = "tls-rustls-native-roots")]
     #[test]
     fn test_native_cert_bundle_cache() {
         let bundle = NativeCertBundle::new();

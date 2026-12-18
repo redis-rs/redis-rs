@@ -125,7 +125,7 @@ impl RedisRuntime for Tokio {
         tcp_settings: &crate::io::tcp::TcpSettings,
     ) -> RedisResult<Self> {
         let tls_connector: tokio_native_tls::TlsConnector =
-            create_native_tls_connector_builder(insecure, params.clone())
+            create_native_tls_connector_builder(insecure, params.clone())?
                 .build()?
                 .into();
         Ok(tls_connector
