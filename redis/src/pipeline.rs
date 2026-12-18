@@ -2,7 +2,7 @@
 
 #[cfg(feature = "cache-aio")]
 use crate::cmd::CommandCacheConfig;
-use crate::cmd::{Arg, Cmd, CmdRef, args_len, write_command};
+use crate::cmd::{Arg, Cmd, CmdRef, ReplyHook, args_len, write_command};
 use crate::connection::ConnectionLike;
 use crate::errors::ErrorKind;
 use crate::types::{FromRedisValue, RedisResult, ToRedisArgs, Value, from_redis_value};
@@ -23,6 +23,7 @@ pub(crate) struct CommandRecord {
     pub(crate) no_response: bool,
     #[cfg(feature = "cache-aio")]
     pub(crate) cache: Option<CommandCacheConfig>,
+    pub(crate) reply_hook: Option<ReplyHook>,
 }
 
 /// Represents a redis command pipeline.
@@ -33,6 +34,8 @@ pub struct Pipeline {
     pub(crate) commands: Vec<CommandRecord>,
     pub(crate) transaction_mode: bool,
     pub(crate) ignore_errors: bool,
+    /// Lets a pipeline without hooks skip the pass over its replies.
+    pub(crate) has_reply_hooks: bool,
     /// Set for a pipeline that holds a single subscription command, to describe how the server
     /// will confirm it. See [`ExpectedConfirmations`].
     #[cfg(feature = "aio")]
@@ -97,6 +100,7 @@ impl Pipeline {
             commands: Vec::new(),
             transaction_mode: false,
             ignore_errors: false,
+            has_reply_hooks: false,
             #[cfg(feature = "aio")]
             subscription_confirmations: None,
         }
@@ -383,6 +387,7 @@ macro_rules! implement_pipeline_commands {
                     no_response: false,
                     #[cfg(feature = "cache-aio")]
                     cache: None,
+                    reply_hook: None,
                 });
             }
 
@@ -399,6 +404,8 @@ macro_rules! implement_pipeline_commands {
                 if let Some(record) = self.commands.last_mut() {
                     record.cursor = cmd.cursor_value();
                     record.no_response = cmd.is_no_response();
+                    record.reply_hook = cmd.reply_hook();
+                    self.has_reply_hooks |= record.reply_hook.is_some();
                     #[cfg(feature = "cache-aio")]
                     {
                         record.cache = cmd.get_cache_config().clone();
@@ -466,6 +473,7 @@ macro_rules! implement_pipeline_commands {
                     record.ignored,
                     #[cfg(feature = "cache-aio")]
                     &record.cache,
+                    record.reply_hook,
                 )
             }
 
@@ -480,6 +488,18 @@ macro_rules! implement_pipeline_commands {
             pub fn ignore(&mut self) -> &mut Self {
                 if let Some(record) = self.commands.last_mut() {
                     record.ignored = true;
+                }
+                self
+            }
+
+            /// Sets the [`ReplyHook`](crate::cmd::ReplyHook) of the last command.
+            #[inline]
+            // Without the `search` feature, no command sets a hook.
+            #[cfg_attr(not(feature = "search"), allow(dead_code))]
+            pub(crate) fn set_reply_hook(&mut self, hook: $crate::cmd::ReplyHook) -> &mut Self {
+                if let Some(record) = self.commands.last_mut() {
+                    record.reply_hook = Some(hook);
+                    self.has_reply_hooks = true;
                 }
                 self
             }
@@ -504,6 +524,7 @@ macro_rules! implement_pipeline_commands {
                 self.data.clear();
                 self.args.clear();
                 self.commands.clear();
+                self.has_reply_hooks = false;
             }
 
             fn filter_ignored_results(&self, mut resp: Vec<Value>) -> Vec<Value> {
@@ -512,8 +533,31 @@ macro_rules! implement_pipeline_commands {
                 resp
             }
 
+            /// Runs each command's [`ReplyHook`](crate::cmd::ReplyHook) on its reply.
+            ///
+            /// A reply that holds a server error at any depth stays as it is, so the error
+            /// handling below reports the error. `Cmd::query` also removes errors before its
+            /// hook runs. Replies of ignored commands also stay as they are.
+            fn apply_reply_hooks(&self, mut response: Vec<Value>) -> Vec<Value> {
+                if !self.has_reply_hooks {
+                    return response;
+                }
+                for (idx, reply) in response.iter_mut().enumerate() {
+                    let has_hook = self
+                        .commands
+                        .get(idx)
+                        .is_some_and(|record| record.reply_hook.is_some() && !record.ignored);
+                    if has_hook && !reply.contains_server_error() {
+                        let taken = std::mem::take(reply);
+                        *reply = self.command_ref(idx).apply_reply_hook(taken);
+                    }
+                }
+                response
+            }
+
             fn compose_response<T: FromRedisValue>(&self, response: Vec<Value>) -> RedisResult<T> {
                 if self.ignore_errors {
+                    let response = self.apply_reply_hooks(response);
                     return Ok(from_redis_value(Value::Array(
                         self.filter_ignored_results(response),
                     ))?);
@@ -529,6 +573,7 @@ macro_rules! implement_pipeline_commands {
                     .collect();
 
                 if server_errors.is_empty() {
+                    let response = self.apply_reply_hooks(response);
                     Ok(from_redis_value(
                         Value::Array(self.filter_ignored_results(response)).extract_error()?,
                     )?)
@@ -622,6 +667,8 @@ impl Pipeline {
             record.cursor = cmd.cursor();
             record.no_response = cmd.is_no_response();
             record.cache = cmd.get_cache_config().clone();
+            record.reply_hook = cmd.reply_hook();
+            self.has_reply_hooks |= record.reply_hook.is_some();
         }
         self
     }
@@ -700,5 +747,184 @@ mod tests {
                 .clone()
                 .is_err_and(|e| e.to_string().contains("CrossSlot"))
         );
+    }
+
+    #[cfg(feature = "search")]
+    fn search_options() -> crate::search::SearchOptions {
+        crate::search::SearchOptions {
+            with_payloads: true,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "search")]
+    fn resp2_search_reply() -> Value {
+        Value::Array(vec![Value::Int(0)])
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_pipeline_runs_reply_hook_of_each_command() {
+        use crate::search::SearchReply;
+
+        let mut pipeline = pipe();
+        pipeline
+            .cmd("SET")
+            .arg("counter")
+            .arg(1)
+            .ignore()
+            .ft_search("idx", "shoes", &search_options())
+            .incr("counter", 1);
+        let inputs = vec![Value::Okay, resp2_search_reply(), Value::Int(2)];
+
+        let (reply, count): (SearchReply, i64) = pipeline.complete_request(inputs).unwrap();
+        assert!(reply.with_payloads);
+        assert_eq!(count, 2);
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_pipeline_with_reply_hooks_groups_replies_into_tuples() {
+        use crate::search::SearchReply;
+
+        let options = search_options();
+        let mut pipeline = pipe();
+        pipeline
+            .get("a")
+            .ft_search("idx", "shoes", &options)
+            .get("c")
+            .ft_search("idx", "boots", &Default::default());
+        let inputs = vec![
+            Value::SimpleString("a_result".to_string()),
+            resp2_search_reply(),
+            Value::SimpleString("c_result".to_string()),
+            resp2_search_reply(),
+        ];
+
+        let replies: Vec<(String, SearchReply)> = pipeline.complete_request(inputs).unwrap();
+        assert_eq!(
+            replies,
+            vec![
+                (
+                    "a_result".to_string(),
+                    SearchReply {
+                        with_payloads: true
+                    }
+                ),
+                (
+                    "c_result".to_string(),
+                    SearchReply {
+                        with_payloads: false
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_atomic_pipeline_runs_reply_hooks() {
+        use crate::search::SearchReply;
+
+        let mut pipeline = pipe();
+        pipeline
+            .atomic()
+            .ft_search("idx", "shoes", &search_options())
+            .incr("counter", 1);
+        let exec_reply = Value::Array(vec![resp2_search_reply(), Value::Int(2)]);
+        let inputs = vec![
+            Value::Okay,
+            Value::SimpleString("QUEUED".to_string()),
+            Value::SimpleString("QUEUED".to_string()),
+            exec_reply,
+        ];
+
+        let (reply, count): (SearchReply, i64) = pipeline.complete_request(inputs).unwrap();
+        assert!(reply.with_payloads);
+        assert_eq!(count, 2);
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_pipeline_add_command_keeps_reply_hook() {
+        use crate::search::SearchReply;
+
+        let mut pipeline = pipe();
+        pipeline.add_command(Cmd::ft_search("idx", "shoes", &search_options()));
+
+        let (reply,): (SearchReply,) = pipeline
+            .complete_request(vec![resp2_search_reply()])
+            .unwrap();
+        assert!(reply.with_payloads);
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_pipeline_ignoring_errors_runs_reply_hooks_and_keeps_errors() {
+        use crate::search::SearchReply;
+
+        let mut pipeline = pipe();
+        pipeline
+            .ignore_errors()
+            .ft_search("idx", "shoes", &search_options())
+            .ft_search("missing", "shoes", &search_options());
+        let inputs = vec![resp2_search_reply(), server_error()];
+
+        let replies: Vec<RedisResult<SearchReply>> = pipeline.complete_request(inputs).unwrap();
+        assert_eq!(
+            replies[0],
+            Ok(SearchReply {
+                with_payloads: true
+            })
+        );
+        replies[1].as_ref().unwrap_err();
+    }
+
+    #[cfg(feature = "search")]
+    fn search_reply_with_nested_error() -> Value {
+        Value::Array(vec![Value::Int(1), server_error()])
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_pipeline_reports_nested_error_instead_of_running_reply_hook() {
+        use crate::search::SearchReply;
+
+        let mut pipeline = pipe();
+        pipeline.ft_search("idx", "shoes", &search_options());
+
+        let error = pipeline
+            .complete_request::<(SearchReply,)>(vec![search_reply_with_nested_error()])
+            .unwrap_err();
+        assert!(error.to_string().contains("CrossSlot"), "{error}");
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_pipeline_ignoring_errors_skips_reply_hook_for_nested_error() {
+        let mut pipeline = pipe();
+        pipeline
+            .ignore_errors()
+            .ft_search("idx", "shoes", &search_options());
+
+        let (reply,): (Value,) = pipeline
+            .complete_request(vec![search_reply_with_nested_error()])
+            .unwrap();
+        assert_eq!(reply, search_reply_with_nested_error());
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_reply_hook_passes_unknown_reply_through() {
+        let mut pipeline = pipe();
+        pipeline
+            .ft_search("idx", "shoes", &search_options())
+            .incr("counter", 1);
+        let unknown = Value::SimpleString("QUEUED".to_string());
+
+        let replies: Vec<Value> = pipeline
+            .complete_request(vec![unknown.clone(), Value::Int(2)])
+            .unwrap();
+        assert_eq!(replies, vec![unknown, Value::Int(2)]);
     }
 }

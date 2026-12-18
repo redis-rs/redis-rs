@@ -648,6 +648,26 @@ impl Value {
         }
     }
 
+    /// Returns `true` if the value is a server error or holds one at any depth.
+    pub(crate) fn contains_server_error(&self) -> bool {
+        match self {
+            Self::ServerError(_) => true,
+            Self::Array(values) | Self::Set(values) | Self::Push { data: values, .. } => {
+                values.iter().any(Self::contains_server_error)
+            }
+            Self::Map(map) => map
+                .iter()
+                .any(|(key, value)| key.contains_server_error() || value.contains_server_error()),
+            Self::Attribute { data, attributes } => {
+                data.contains_server_error()
+                    || attributes.iter().any(|(key, value)| {
+                        key.contains_server_error() || value.contains_server_error()
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// If value contains a server error, return it as an Err. Otherwise wrap the value in Ok.
     pub fn extract_error(self) -> RedisResult<Self> {
         match self.first_error() {

@@ -11,7 +11,7 @@ use std::time::Duration;
 use std::{fmt, io::Write};
 
 use crate::pipeline::Pipeline;
-use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, from_redis_value};
+use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, Value, from_redis_value};
 use crate::{ParsingError, connection::ConnectionLike};
 
 /// An argument to a redis command
@@ -46,7 +46,25 @@ pub struct CmdRef<'a> {
     ignored: bool,
     #[cfg(feature = "cache-aio")]
     cache: &'a Option<CommandCacheConfig>,
+    reply_hook: Option<ReplyHook>,
 }
+
+/// Rewrites a command's reply before [`FromRedisValue`] parses it.
+///
+/// Some commands send a reply whose layout depends on the command's arguments. A hook reads the
+/// arguments and rewrites the reply into one layout, so [`FromRedisValue`] does not need them.
+///
+/// The hook must output the layout of the server's RESP3 reply to the same command. Users who
+/// parse the reply as [`Value`] or into their own types then see one layout on both protocols,
+/// and that layout is one the server documents, not one this crate invents. A reply that already
+/// has the RESP3 layout must pass through unchanged.
+///
+/// A hook cannot fail. It returns a reply that it does not recognise unchanged, and
+/// [`FromRedisValue`] reports the error. So a caller who parses the reply as [`Value`], or who
+/// calls `exec`, never gets an error from the hook.
+///
+/// [`Cmd::iter`] and [`Cmd::iter_async`] do not run the hook.
+pub(crate) type ReplyHook = fn(&CmdRef<'_>, Value) -> Value;
 
 impl<'a> CmdRef<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -58,6 +76,7 @@ impl<'a> CmdRef<'a> {
         no_response: bool,
         ignored: bool,
         #[cfg(feature = "cache-aio")] cache: &'a Option<CommandCacheConfig>,
+        reply_hook: Option<ReplyHook>,
     ) -> Self {
         CmdRef {
             data,
@@ -68,11 +87,11 @@ impl<'a> CmdRef<'a> {
             ignored,
             #[cfg(feature = "cache-aio")]
             cache,
+            reply_hook,
         }
     }
 
     /// Creates a view borrowing from a standalone [`Cmd`].
-    #[cfg(feature = "cache-aio")]
     pub(crate) fn from_cmd(cmd: &'a Cmd) -> Self {
         CmdRef {
             data: &cmd.data,
@@ -83,6 +102,20 @@ impl<'a> CmdRef<'a> {
             ignored: false,
             #[cfg(feature = "cache-aio")]
             cache: &cmd.cache,
+            reply_hook: cmd.reply_hook,
+        }
+    }
+
+    #[cfg(feature = "cache-aio")]
+    pub(crate) fn reply_hook(&self) -> Option<ReplyHook> {
+        self.reply_hook
+    }
+
+    /// Runs the command's [`ReplyHook`] on `reply`, if the command has one.
+    pub(crate) fn apply_reply_hook(&self, reply: Value) -> Value {
+        match self.reply_hook {
+            Some(hook) => hook(self, reply),
+            None => reply,
         }
     }
 
@@ -175,6 +208,7 @@ impl<'a> CmdRef<'a> {
         }
         cmd.cursor = self.cursor;
         cmd.no_response = self.no_response;
+        cmd.reply_hook = self.reply_hook;
         #[cfg(feature = "cache-aio")]
         {
             cmd.cache = self.cache.clone();
@@ -245,6 +279,7 @@ pub struct Cmd {
     pub(crate) skip_concurrency_limit: bool,
     #[cfg(feature = "cache-aio")]
     cache: Option<CommandCacheConfig>,
+    reply_hook: Option<ReplyHook>,
 }
 
 impl std::fmt::Debug for Cmd {
@@ -657,6 +692,7 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            reply_hook: None,
         }
     }
 
@@ -670,6 +706,7 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            reply_hook: None,
         }
     }
 
@@ -704,6 +741,7 @@ impl Cmd {
         self.cursor = None;
         self.no_response = false;
         self.skip_concurrency_limit = false;
+        self.reply_hook = None;
         #[cfg(feature = "cache-aio")]
         {
             self.cache = None;
@@ -797,15 +835,30 @@ impl Cmd {
         self.cursor
     }
 
+    pub(crate) fn reply_hook(&self) -> Option<ReplyHook> {
+        self.reply_hook
+    }
+
+    /// Sets the [`ReplyHook`] that rewrites the reply before it is parsed.
+    #[inline]
+    // Without the `search` feature, no command sets a hook.
+    #[cfg_attr(not(feature = "search"), allow(dead_code))]
+    pub(crate) fn set_reply_hook(&mut self, hook: ReplyHook) -> &mut Self {
+        self.reply_hook = Some(hook);
+        self
+    }
+
+    fn parse_reply<T: FromRedisValue>(&self, reply: Value) -> RedisResult<T> {
+        let reply = CmdRef::from_cmd(self).apply_reply_hook(reply.extract_error()?);
+        Ok(from_redis_value(reply)?)
+    }
+
     /// Sends the command as query to the connection and converts the
     /// result to the target redis value.  This is the general way how
     /// you can retrieve data.
     #[inline]
     pub fn query<T: FromRedisValue>(&self, con: &mut dyn ConnectionLike) -> RedisResult<T> {
-        match con.req_command(self) {
-            Ok(val) => Ok(from_redis_value(val.extract_error()?)?),
-            Err(e) => Err(e),
-        }
+        self.parse_reply(con.req_command(self)?)
     }
 
     /// Async version of `query`.
@@ -815,8 +868,7 @@ impl Cmd {
         &self,
         con: &mut impl crate::aio::ConnectionLike,
     ) -> RedisResult<T> {
-        let val = con.req_packed_command(self).await?;
-        Ok(from_redis_value(val.extract_error()?)?)
+        self.parse_reply(con.req_packed_command(self).await?)
     }
 
     /// Sets the cursor and converts the passed value to a batch used by the
@@ -1355,5 +1407,39 @@ mod tests {
         assert_eq!(c.arg_idx(2), Some(&b"42"[..]));
         assert_eq!(c.arg_idx(3), None);
         assert_eq!(c.arg_idx(4), None);
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_reply_hook_rewrites_reply_before_parsing() {
+        use crate::search::{SearchOptions, SearchReply};
+
+        let options = SearchOptions {
+            with_payloads: true,
+            ..Default::default()
+        };
+        let cmd = Cmd::ft_search("idx", "shoes", &options);
+        let reply = Value::Array(vec![Value::Int(0)]);
+
+        let reply: SearchReply = cmd.parse_reply(reply).unwrap();
+        assert!(reply.with_payloads);
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_reply_hook_survives_conversion_to_cmd_ref_and_back() {
+        let cmd = Cmd::ft_search("idx", "shoes", &Default::default());
+        let copy = CmdRef::from_cmd(&cmd).to_cmd();
+
+        assert!(copy.reply_hook().is_some());
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn test_clear_removes_reply_hook() {
+        let mut cmd = Cmd::ft_search("idx", "shoes", &Default::default());
+        cmd.clear();
+
+        assert!(cmd.reply_hook().is_none());
     }
 }

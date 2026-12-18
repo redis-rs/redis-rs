@@ -64,6 +64,24 @@ macro_rules! convert_ret {
     };
 }
 
+/// Attaches a command's `reply_hook` to the command that `$target` builds.
+///
+/// `cmd` takes an owned [`Cmd`](crate::Cmd). `pipeline` takes a pipeline whose last command is
+/// the one to change.
+macro_rules! attach_reply_hook {
+    ($kind:ident, , $target:expr) => {
+        $target
+    };
+    (cmd, $hook:ident, $target:expr) => {{
+        let mut cmd = $target;
+        cmd.set_reply_hook($hook);
+        cmd
+    }};
+    (pipeline, $hook:ident, $target:expr) => {
+        $target.set_reply_hook($hook)
+    };
+}
+
 #[cfg(feature = "aio")]
 macro_rules! implement_command_async {
     // Expand the `Generic` return type to `RV`
@@ -297,12 +315,31 @@ macro_rules! implement_iterators {
     };
 }
 
+/// Generates the command methods on `Cmd`, `Pipeline`, `ClusterPipeline` and the command traits.
+///
+/// After the return type, a command can name up to two functions, in this order:
+///
+/// * `via $ret_conv_fn` - converts the parsed reply into the final type. Only
+///   `TypedCommands` and `AsyncTypedCommands` run it. See [`convert_ret`].
+/// * `reply_hook $reply_hook` - a [`ReplyHook`](crate::cmd::ReplyHook) that rewrites the reply
+///   before `FromRedisValue` parses it. The hook is stored on the command, so every API that
+///   parses the reply runs it: `Cmd::query`, the command traits, and pipelines.
+///
+/// ```text
+/// fn ft_search<K: ToSingleRedisArg, Q: ToSingleRedisArg>(
+///     index_name: K,
+///     query: Q,
+///     options: &SearchOptions
+/// ) -> (SearchReply) reply_hook search_reply_hook {
+///     ready_cmd!("FT.SEARCH", index_name, query, options).take()
+/// }
+/// ```
 macro_rules! implement_commands {
     (
         $(
             $(#[$attr:meta])+
             fn $name:ident<$($tyargs:ident : $ty:ident),*>(
-                $($argname:ident: $argty:ty),*) -> $rettype:tt $(via $ret_conv_fn:ident)? { $($body:tt)* }
+                $($argname:ident: $argty:ty),*) -> $rettype:tt $(via $ret_conv_fn:ident)? $(reply_hook $reply_hook:ident)? { $($body:tt)* }
         )*
     ) =>
     (
@@ -361,7 +398,7 @@ macro_rules! implement_commands {
                 #[inline]
                 #[allow(clippy::extra_unused_lifetimes, clippy::needless_lifetimes)]
                 pub fn $name<$($tyargs: $ty),*>($($argname: $argty),*) -> if_redisresult!($rettype, wrap_redisresult, Self) {
-                    if_redisresult!($rettype, wrap_ok, { $($body)* })
+                    if_redisresult!($rettype, wrap_ok, (attach_reply_hook!(cmd, $($reply_hook)?, { $($body)* })))
                 }
             )*
         }
@@ -493,7 +530,7 @@ macro_rules! implement_commands {
                 pub fn $name<$($tyargs: $ty),*>(
                     &mut self $(, $argname: $argty)*
                 ) -> if_redisresult!($rettype, wrap_redisresult, (&mut Self)) {
-                    if_redisresult!($rettype, wrap_ok, (write_pipeline_command!(self, { $($body)* })))
+                    if_redisresult!($rettype, wrap_ok, (attach_reply_hook!(pipeline, $($reply_hook)?, write_pipeline_command!(self, { $($body)* }))))
                 }
             )*
         }
@@ -510,7 +547,7 @@ macro_rules! implement_commands {
                 pub fn $name<$($tyargs: $ty),*>(
                     &mut self $(, $argname: $argty)*
                 ) -> if_redisresult!($rettype, wrap_redisresult, (&mut Self)) {
-                    if_redisresult!($rettype, wrap_ok, (write_pipeline_command!(self, { $($body)* })))
+                    if_redisresult!($rettype, wrap_ok, (attach_reply_hook!(pipeline, $($reply_hook)?, write_pipeline_command!(self, { $($body)* }))))
                 }
             )*
         }
