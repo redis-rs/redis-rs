@@ -13,7 +13,42 @@ type RedisKey = Vec<u8>;
 
 pub(crate) struct CacheCmdEntry {
     cmd: RedisCmd,
-    value: Value,
+    value: CachedValue,
+}
+
+/// A cached reply. Values that take long to copy are shared, so that `get` can copy them after it
+/// releases the shard's lock. For small values, sharing costs more than copying under the lock.
+#[derive(Clone)]
+enum CachedValue {
+    Small(Value),
+    Shared(Arc<Value>),
+}
+
+impl CachedValue {
+    const MAX_SMALL_LEN: usize = 1024;
+
+    fn new(value: Value) -> Self {
+        let is_small = match &value {
+            Value::BulkString(bytes) => bytes.len() <= Self::MAX_SMALL_LEN,
+            Value::SimpleString(text) | Value::VerbatimString { text, .. } => {
+                text.len() <= Self::MAX_SMALL_LEN
+            }
+            Value::Nil | Value::Int(_) | Value::Okay | Value::Double(_) | Value::Boolean(_) => true,
+            _ => false,
+        };
+        if is_small {
+            Self::Small(value)
+        } else {
+            Self::Shared(Arc::new(value))
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Small(value) => value,
+            Self::Shared(value) => Arc::unwrap_or_clone(value),
+        }
+    }
 }
 
 /// CacheItem keeps information about a key's expiry time and cached response for each key, command pair.
@@ -101,11 +136,15 @@ impl ShardedLRU {
                 return None;
             }
             // Found redis key in cache, but KEY,CMD combination also must be in the cache otherwise, it will be fetched from server.
-            for entry in &cache_item.value_list {
-                if entry.cmd == redis_cmd {
-                    self.statistics.increase_hit(1);
-                    return Some(entry.value.clone());
-                }
+            let value = cache_item
+                .value_list
+                .iter()
+                .find(|entry| entry.cmd == redis_cmd)
+                .map(|entry| entry.value.clone());
+            if let Some(value) = value {
+                drop(shard);
+                self.statistics.increase_hit(1);
+                return Some(value.into_value());
             }
         }
         drop(shard);
@@ -123,6 +162,7 @@ impl ShardedLRU {
         epoch: usize,
         invalidation_count: usize,
     ) {
+        let value = CachedValue::new(value);
         let mut shard = self.get_shard(redis_key);
         // The invalidation for a write made while the command was in flight can be received before
         // its reply is inserted, in which case the reply is already stale and must not be cached.
@@ -244,6 +284,29 @@ mod tests {
             None,
             "Cache must be expired"
         );
+    }
+
+    #[test]
+    fn test_small_and_shared_values_are_returned_unchanged() {
+        let sharded_lru = ShardedLRU::new(NonZeroUsize::new(64).unwrap());
+        let expire_time = Instant::now().add(Duration::from_secs(10));
+
+        for (value, is_small) in [
+            (Value::Nil, true),
+            (Value::BulkString(vec![b'x'; 1024]), true),
+            (Value::BulkString(vec![b'x'; 1025]), false),
+            (Value::Array(vec![Value::Int(1), Value::Nil]), false),
+        ] {
+            assert_eq!(
+                matches!(CachedValue::new(value.clone()), CachedValue::Small(_)),
+                is_small
+            );
+            sharded_lru.insert(REDIS_KEY, CMD_KEY, value.clone(), expire_time, 0, 0);
+            // A hit must leave the cached value in place.
+            for _ in 0..2 {
+                assert_eq!(sharded_lru.get(REDIS_KEY, CMD_KEY, 0), Some(value.clone()));
+            }
+        }
     }
 
     #[test]
