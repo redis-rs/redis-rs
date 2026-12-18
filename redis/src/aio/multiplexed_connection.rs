@@ -294,6 +294,7 @@ where
             _ => None,
         };
         if let Some(change) = change {
+            let mut subscriptions = self_.subscriptions.lock().unwrap();
             // Requests are completed in the order they were sent, so if the oldest request
             // awaits the confirmations of an unsubscribe-all, then this confirmation is its
             // first confirmation. The number of confirmations is derived from the tracked
@@ -319,15 +320,11 @@ where
                     ExpectedConfirmations::Count(_) => None,
                 };
                 if let Some(kind) = kind {
-                    let expected = self_
-                        .subscriptions
-                        .lock()
-                        .unwrap()
-                        .unsubscribe_all_target(kind);
-                    expectation.expected = ExpectedConfirmations::Count(expected);
+                    expectation.expected =
+                        ExpectedConfirmations::Count(subscriptions.unsubscribe_all_target(kind));
                 }
             }
-            self_.subscriptions.lock().unwrap().apply(change);
+            subscriptions.apply(change);
         }
 
         // A cluster node sends `sunsubscribe` on its own when a shard channel's slot moves away
@@ -1201,6 +1198,9 @@ impl MultiplexedConnection {
 mod tests {
     use super::*;
     use crate::cmd;
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::codec::FramedRead;
 
     #[test]
     fn test_pipeline_resolve_buffer_size_default() {
@@ -1761,10 +1761,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_unsubscribe_all_forgets_every_subscription_it_removes() {
-        use futures_util::StreamExt;
-        use tokio::io::AsyncWriteExt;
-        use tokio_util::codec::FramedRead;
-
         let (client_half, server_half) = tokio::io::duplex(4096);
         let (server_read, mut server_write) = tokio::io::split(server_half);
 
