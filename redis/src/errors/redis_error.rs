@@ -797,6 +797,30 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_error_returns_the_first_nested_error() {
+        for (reply, expected) in [
+            (&b"-A a\r\n"[..], "A"),
+            (b"*3\r\n:1\r\n*2\r\n:2\r\n-A a\r\n-B b\r\n", "A"),
+            (b"~2\r\n:1\r\n-A a\r\n", "A"),
+            (b"%2\r\n:1\r\n-A a\r\n-B b\r\n:2\r\n", "A"),
+            (b"%1\r\n-A a\r\n-B b\r\n", "A"),
+            (b">2\r\n+message\r\n-A a\r\n", "A"),
+            // The data comes before the attributes, although it's sent after them.
+            (b"|1\r\n:1\r\n-B b\r\n-A a\r\n", "A"),
+            (b"|1\r\n:1\r\n-B b\r\n:2\r\n", "B"),
+        ] {
+            let err = parse_redis_value(reply)
+                .unwrap()
+                .extract_error()
+                .unwrap_err();
+            assert_eq!(err.code(), Some(expected), "{reply:?}");
+        }
+
+        let value = parse_redis_value(b"%1\r\n:1\r\n*2\r\n~1\r\n:2\r\n$1\r\na\r\n").unwrap();
+        assert_eq!(value.clone().extract_error(), Ok(value));
+    }
+
+    #[test]
     fn test_redirect_node() {
         let err = parse_redis_value(b"-ASK 123 foobar:6380\r\n")
             .unwrap()
