@@ -4263,7 +4263,7 @@ mod cluster_async {
         }
 
         // A zero-argument unsubscribe isn't routed by a key, so it is sent to a random node that
-        // might not hold the tested subscriptions, and its confirmation count can't be derived.
+        // might not hold the tested subscriptions.
         // Unsubscribing with explicit arguments is routed by the first argument's slot, so it is
         // served by the same connection as the subscription command.
         //
@@ -4279,6 +4279,90 @@ mod cluster_async {
         async fn test_pub_sub_partial_punsubscribe_leaves_connection_usable_issue_2423() {
             assert_scenario_on_cluster(SubscriptionKind::Pattern, Scenario::PartialUnsubscribe)
                 .await;
+        }
+
+        // The node connections of a cluster connection share its subscription tracker, which
+        // also holds the other nodes' subscriptions. A zero-argument unsubscribe is confirmed only
+        // for the subscriptions of the connection it is sent to, so the connection must not wait
+        // for confirmations of subscriptions that other nodes hold.
+        //
+        // https://github.com/redis-rs/redis-rs/issues/2533
+        #[async_test]
+        async fn test_pub_sub_raw_unsubscribe_all_awaits_only_its_node_confirmations() {
+            if !use_protocol().supports_resp3() {
+                return;
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
+                builder.push_sender(tx.clone())
+            });
+            let mut connection = ctx.async_connection().await;
+
+            // `foo` and `bar` hash to slots 12182 and 5061, which different nodes serve.
+            let (elsewhere, here) = ("foo", "bar");
+            for channel in [elsewhere, here] {
+                connection.subscribe(channel).await.unwrap();
+                assert_push(
+                    &mut rx,
+                    PushKind::Subscribe,
+                    vec![redis_value!(channel), redis_value!(1)],
+                )
+                .await;
+            }
+            set_probe_key(&mut connection, here).await;
+
+            // A zero-argument UNSUBSCRIBE isn't routed by a key, so it's sent to `here`'s node.
+            let slot: u16 = cmd("CLUSTER")
+                .arg("KEYSLOT")
+                .arg(here)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                slot,
+                SlotAddr::Master,
+            )));
+            let mut unsubscribe_conn = connection.clone();
+            assert_requests_uncorrupted_during(
+                async move {
+                    unsubscribe_conn
+                        .route_command(cmd("UNSUBSCRIBE"), route)
+                        .await
+                        .map(drop)
+                },
+                &connection,
+                here,
+            )
+            .await;
+            assert_push(
+                &mut rx,
+                PushKind::Unsubscribe,
+                vec![redis_value!(here), redis_value!(0)],
+            )
+            .await;
+        }
+
+        // A zero-argument unsubscribe is sent to a random node, which confirms it only for the
+        // subscriptions that its connection holds.
+        //
+        // https://github.com/redis-rs/redis-rs/issues/2533
+        #[async_test]
+        async fn test_pub_sub_unsubscribe_all_awaits_only_its_node_confirmations() {
+            if !use_protocol().supports_resp3() {
+                return;
+            }
+
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
+                builder.push_sender(tx.clone())
+            });
+            let mut connection = ctx.async_connection().await;
+
+            // `foo` and `bar` hash to slots 12182 and 5061, which different nodes serve.
+            connection.subscribe("foo").await.unwrap();
+            connection.subscribe("bar").await.unwrap();
+            connection.unsubscribe(Vec::<&str>::new()).await.unwrap();
         }
 
         // https://github.com/redis-rs/redis-rs/issues/2423

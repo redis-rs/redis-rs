@@ -183,6 +183,9 @@ pin_project! {
         // reference, with the layer that owns the connection so that it can resubscribe with
         // the same state without allocating a second copy.
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        // The tracker of a cluster connection, which all of its node connections update. It holds
+        // the other nodes' subscriptions too, so the counts are resolved from `subscriptions`.
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
     }
 }
 
@@ -199,6 +202,9 @@ pin_project! {
         // reference, with the layer that owns the connection so that it can resubscribe with
         // the same state without allocating a second copy.
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        // The tracker of a cluster connection, which all of its node connections update. It holds
+        // the other nodes' subscriptions too, so the counts are resolved from `subscriptions`.
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
     }
 }
 
@@ -222,6 +228,7 @@ where
         sink_stream: T,
         push_sender: Option<Arc<dyn AsyncPushSender>>,
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
         #[cfg(feature = "cache-aio")] cache_manager: Option<CacheManager>,
     ) -> Self
     where
@@ -235,6 +242,7 @@ where
             #[cfg(feature = "cache-aio")]
             cache_manager,
             subscriptions,
+            cluster_subscriptions,
         }
     }
 
@@ -333,6 +341,9 @@ where
                 true
             };
             if update_subscriptions {
+                if let Some(cluster_subscriptions) = self_.cluster_subscriptions {
+                    cluster_subscriptions.lock().unwrap().apply(change.clone());
+                }
                 self_.subscriptions.lock().unwrap().apply(change);
             }
         }
@@ -582,6 +593,7 @@ impl Pipeline {
         sink_stream: T,
         push_sender: Option<Arc<dyn AsyncPushSender>>,
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
         #[cfg(feature = "cache-aio")] cache_manager: Option<CacheManager>,
         buffer_size: usize,
     ) -> (Self, impl Future<Output = ()>)
@@ -596,6 +608,7 @@ impl Pipeline {
             sink_stream,
             push_sender,
             subscriptions,
+            cluster_subscriptions,
             #[cfg(feature = "cache-aio")]
             cache_manager,
         );
@@ -852,6 +865,7 @@ impl MultiplexedConnection {
             codec,
             config.push_sender,
             subscriptions,
+            config.cluster_subscription_tracker.clone(),
             #[cfg(feature = "cache-aio")]
             cache_manager_opt.clone(),
             Pipeline::resolve_buffer_size(config.pipeline_buffer_size),
@@ -1854,6 +1868,14 @@ mod tests {
     async fn create_resp3_connection_with_exchanges(
         exchanges: Vec<(usize, &'static [u8])>,
     ) -> MultiplexedConnection {
+        create_resp3_connection_with_config(AsyncConnectionConfig::new(), exchanges).await
+    }
+
+    /// Like `create_resp3_connection_with_exchanges`, with the given connection config.
+    async fn create_resp3_connection_with_config(
+        config: AsyncConnectionConfig,
+        exchanges: Vec<(usize, &'static [u8])>,
+    ) -> MultiplexedConnection {
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
         use tokio_util::codec::FramedRead;
@@ -1879,7 +1901,7 @@ mod tests {
             protocol: ProtocolVersion::RESP3,
             ..mock_conn_info()
         };
-        let config = AsyncConnectionConfig::new()
+        let config = config
             .set_response_timeout(Some(Duration::from_secs(1)))
             .set_connection_timeout(None);
         let (conn, driver) =
@@ -1968,6 +1990,56 @@ mod tests {
         assert_eq!(
             unsubscribed.unwrap(),
             confirmation(PushKind::SUnsubscribe, b"a", 1)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_raw_unsubscribe_all_counts_only_the_node_connection_subscriptions() {
+        // The node connections of a cluster connection share its tracker, which holds the
+        // subscriptions of every node.
+        let cluster_subscriptions = Arc::new(Mutex::new(SubscriptionTracker::default()));
+        let node_config = || {
+            AsyncConnectionConfig::new()
+                .set_cluster_subscription_tracker_internal(cluster_subscriptions.clone())
+        };
+        let other_node = create_resp3_connection_with_config(
+            node_config(),
+            vec![(1, b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n")],
+        )
+        .await;
+        let node = create_resp3_connection_with_config(
+            node_config(),
+            vec![
+                (1, b">3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:1\r\n"),
+                (
+                    2,
+                    b">3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:0\r\n\
+                      $5\r\nvalue\r\n",
+                ),
+            ],
+        )
+        .await;
+
+        for (conn, channel) in [(&other_node, "a"), (&node, "b")] {
+            let mut subscribe = cmd("SUBSCRIBE");
+            subscribe.arg(channel);
+            conn.clone().send_packed_command(&subscribe).await.unwrap();
+        }
+        assert_eq!(
+            cluster_subscriptions
+                .lock()
+                .unwrap()
+                .unsubscribe_all_target(SubscriptionKind::Channel),
+            2
+        );
+
+        // The command is confirmed only for the subscription of the connection it's sent to.
+        let (unsubscribed, value) = send_with_get_in_flight(&node, &cmd("UNSUBSCRIBE")).await;
+        assert_eq!(
+            unsubscribed.unwrap(),
+            confirmation(PushKind::Unsubscribe, b"b", 0)
         );
         assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
     }
