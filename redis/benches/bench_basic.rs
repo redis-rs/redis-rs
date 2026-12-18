@@ -287,10 +287,10 @@ fn bench_decode(c: &mut Criterion) {
     for &(name, len) in PAYLOAD_SIZES {
         let value = Value::Array(vec![
             Value::Okay,
-            Value::SimpleString("testing".to_string()),
+            Value::SimpleString("testing".to_string().into()),
             Value::Array(vec![]),
             Value::Nil,
-            Value::BulkString(vec![b'a'; len]),
+            Value::BulkString(vec![b'a'; len].into()),
             Value::Int(7512182390),
         ]);
 

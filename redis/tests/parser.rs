@@ -27,9 +27,13 @@ impl ::quickcheck::Arbitrary for ArbitraryValue {
         match self.0 {
             Value::Nil | Value::Okay => Box::new(None.into_iter()),
             Value::Int(i) => Box::new(i.shrink().map(Value::Int).map(ArbitraryValue)),
-            Value::BulkString(ref xs) => {
-                Box::new(xs.shrink().map(Value::BulkString).map(ArbitraryValue))
-            }
+            Value::BulkString(ref bytes) => Box::new(
+                bytes
+                    .to_vec()
+                    .shrink()
+                    .map(|bytes| Value::BulkString(bytes.into()))
+                    .map(ArbitraryValue),
+            ),
             Value::Array(ref xs) | Value::Set(ref xs) => {
                 let ys = xs.iter().map(|x| Self(x.clone())).collect::<Vec<_>>();
                 Box::new(
@@ -52,7 +56,7 @@ impl ::quickcheck::Arbitrary for ArbitraryValue {
             ),
             Value::Push { ref kind, ref data } => {
                 let mut ys = data.iter().map(|x| Self(x.clone())).collect::<Vec<_>>();
-                ys.insert(0, Self(Value::SimpleString(kind.to_string())));
+                ys.insert(0, Self(Value::SimpleString(kind.to_string().into())));
                 Box::new(
                     ys.shrink()
                         .map(|xs| xs.into_iter().map(|x| x.0).collect())
@@ -60,9 +64,13 @@ impl ::quickcheck::Arbitrary for ArbitraryValue {
                         .map(ArbitraryValue),
                 )
             }
-            Value::SimpleString(ref status) => {
-                Box::new(status.shrink().map(Value::SimpleString).map(ArbitraryValue))
-            }
+            Value::SimpleString(ref status) => Box::new(
+                status
+                    .to_string()
+                    .shrink()
+                    .map(|str: String| Value::SimpleString(str.into()))
+                    .map(ArbitraryValue),
+            ),
             Value::Double(i) => Box::new(i.shrink().map(Value::Double).map(ArbitraryValue)),
             Value::Boolean(i) => Box::new(i.shrink().map(Value::Boolean).map(ArbitraryValue)),
             Value::BigNumber(ref i) => {
@@ -94,7 +102,7 @@ fn arbitrary_value(g: &mut Gen, recursive_size: usize) -> Value {
         match u8::arbitrary(g) % 6 {
             0 => Value::Nil,
             1 => Value::Int(Arbitrary::arbitrary(g)),
-            2 => Value::BulkString(Arbitrary::arbitrary(g)),
+            2 => Value::BulkString(Vec::<u8>::arbitrary(g).into()),
             3 => {
                 let size = {
                     let s = g.size();
@@ -112,7 +120,7 @@ fn arbitrary_value(g: &mut Gen, recursive_size: usize) -> Value {
                     usize::arbitrary(g) % s
                 };
 
-                let string = std::iter::repeat_with(|| char::arbitrary(g))
+                let string: String = std::iter::repeat_with(|| char::arbitrary(g))
                     .take(size)
                     .filter(|c| c.is_ascii_alphabetic())
                     .collect();
@@ -120,7 +128,7 @@ fn arbitrary_value(g: &mut Gen, recursive_size: usize) -> Value {
                 if string == "OK" {
                     Value::Okay
                 } else {
-                    Value::SimpleString(string)
+                    Value::SimpleString(string.into())
                 }
             }
             5 => Value::Okay,

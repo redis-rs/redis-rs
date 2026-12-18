@@ -8,6 +8,51 @@ use std::ops::Add;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Copies a parsed [`Value`], payloads included.
+///
+/// Parsed payloads of at least 1 KiB are reference-counted slices of the
+/// connection's read buffer (see `parser::ValueCodec`), so storing one in the
+/// LRU pins that whole buffer for as long as the entry lives. The cache is
+/// long-lived and holds up to `CacheConfig::size` entries, so its retention
+/// would be bounded by the read buffers rather than by the cached values
+/// themselves. Copying at insert time bounds it by the payload again, as it was
+/// before the zero-copy parser. Copying from a reference costs one allocation
+/// per payload, like cloning a value did before.
+fn detached(value: &Value) -> Value {
+    fn str(s: &crate::types::Str) -> crate::types::Str {
+        crate::types::Str::from(s.as_str())
+    }
+    fn pairs(pairs: &[(Value, Value)]) -> Vec<(Value, Value)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (detached(k), detached(v)))
+            .collect()
+    }
+    match value {
+        Value::BulkString(b) => Value::BulkString(bytes::Bytes::copy_from_slice(b)),
+        Value::SimpleString(s) => Value::SimpleString(str(s)),
+        Value::VerbatimString { format, text } => Value::VerbatimString {
+            format: format.clone(),
+            text: str(text),
+        },
+        #[cfg(not(feature = "num-bigint"))]
+        Value::BigNumber(b) => Value::BigNumber(bytes::Bytes::copy_from_slice(b)),
+        Value::Array(v) => Value::Array(v.iter().map(detached).collect()),
+        Value::Set(v) => Value::Set(v.iter().map(detached).collect()),
+        Value::Map(v) => Value::Map(pairs(v)),
+        Value::Attribute { data, attributes } => Value::Attribute {
+            data: Box::new(detached(data)),
+            attributes: pairs(attributes),
+        },
+        Value::Push { kind, data } => Value::Push {
+            kind: kind.clone(),
+            data: data.iter().map(detached).collect(),
+        },
+        // Scalars own no payload, and the parser copies `ServerError` payloads.
+        other => other.clone(),
+    }
+}
+
 pub(crate) enum PrepCacheItem<'a> {
     Cached(Value),
     NotCached(CacheableCommand<'a>),
@@ -65,7 +110,7 @@ impl CacheManager {
         redis_key: &[u8],
         cmd_key: &[u8],
         cmd_args: CmdArgs<'_>,
-        value: Value,
+        value: &Value,
         client_side_expire_time: Instant,
         server_side_ttl_value: &Value,
         invalidation_count: usize,
@@ -79,11 +124,13 @@ impl CacheManager {
             }
             _ => client_side_expire_time,
         };
+        // Detach the payload from the read buffer before storing it; see
+        // `detached`.
         self.lru.insert(
             redis_key,
             cmd_key,
             cmd_args,
-            value,
+            detached(value),
             expire_time,
             self.epoch,
             invalidation_count,
@@ -402,7 +449,7 @@ mod tests {
             redis_key,
             cmd_key,
             cmd_args,
-            Value::Int(1),
+            &Value::Int(1),
             secs_10,
             &Value::Int(5),
             0,
@@ -411,7 +458,7 @@ mod tests {
             redis_key_2,
             cmd_key,
             cmd_args,
-            Value::Int(2),
+            &Value::Int(2),
             ms_5,
             &Value::Int(500),
             0,
@@ -420,7 +467,7 @@ mod tests {
             redis_key_3,
             cmd_key,
             cmd_args,
-            Value::Int(3),
+            &Value::Int(3),
             ms_50,
             &Value::Int(500),
             0,
@@ -479,7 +526,7 @@ mod tests {
             scc.redis_key,
             scc.cmd_key,
             scc.cmd_args,
-            Value::Int(1),
+            &Value::Int(1),
             expire,
             &Value::Nil,
             scc.invalidation_count,
@@ -512,7 +559,7 @@ mod tests {
             scc.redis_key,
             scc.cmd_key,
             scc.cmd_args,
-            Value::Int(2),
+            &Value::Int(2),
             expire,
             &Value::Nil,
             scc.invalidation_count,
@@ -549,7 +596,7 @@ mod tests {
                     key,
                     cmd_key,
                     cmd_args,
-                    Value::Int(i as i64),
+                    &Value::Int(i as i64),
                     secs_10,
                     &Value::Int(-1),
                     0,
@@ -562,8 +609,8 @@ mod tests {
         cache_manager.handle_push_value(
             &PushKind::Invalidate,
             &[Value::Array(vec![
-                Value::BulkString(redis_key.to_vec()),
-                Value::BulkString(redis_key_2.to_vec()),
+                Value::BulkString(redis_key.to_vec().into()),
+                Value::BulkString(redis_key_2.to_vec().into()),
             ])],
         );
         assert_eq!(cache_manager.get(redis_key, cmd_key, cmd_args), None);
@@ -609,7 +656,7 @@ mod tests {
                 redis_key,
                 cmd_key,
                 cmd_args,
-                Value::Int(1),
+                &Value::Int(1),
                 secs_10,
                 &Value::Int(5),
                 0,
@@ -618,7 +665,7 @@ mod tests {
                 redis_key_2,
                 cmd_key,
                 cmd_args,
-                Value::Int(2),
+                &Value::Int(2),
                 secs_10,
                 &Value::Int(5),
                 0,
@@ -627,7 +674,7 @@ mod tests {
                 redis_key_3,
                 cmd_key,
                 cmd_args,
-                Value::Int(3),
+                &Value::Int(3),
                 secs_10,
                 &Value::Int(5),
                 0,
@@ -666,5 +713,49 @@ mod tests {
             cache_manager_3.get(redis_key_3, cmd_key, cmd_args),
             Some(Value::Int(3))
         );
+    }
+
+    /// A cached value must not keep the read buffer it was parsed out of alive.
+    ///
+    /// Long parsed payloads are slices of the connection's read buffer, so a
+    /// cached one would otherwise pin every other reply that arrived in the
+    /// same read for as long as the entry lives. The copied payload's bytes
+    /// must live outside the original frame's allocation.
+    #[test]
+    fn cached_values_do_not_pin_the_response_buffer() {
+        let mut buffer = bytes::BytesMut::with_capacity(64 * 1024);
+        buffer.extend_from_slice(b"$3\r\nfoo\r\n");
+        let frame = buffer.split_to(buffer.len()).freeze();
+        let frame_start = frame.as_ptr() as usize;
+        let frame_end = frame_start + 64 * 1024;
+        let outside = |p: usize| p < frame_start || p >= frame_end;
+
+        let sliced = Value::Array(vec![
+            Value::BulkString(frame.slice(4..7)),
+            Value::SimpleString(crate::types::Str::from("bar")),
+        ]);
+        // Sanity: the payload really does point into the frame to begin with,
+        // otherwise this test would pass for the wrong reason.
+        let Value::Array(ref pre) = sliced else {
+            unreachable!()
+        };
+        let Value::BulkString(ref pre_bytes) = pre[0] else {
+            unreachable!()
+        };
+        assert!(!outside(pre_bytes.as_ptr() as usize));
+
+        let Value::Array(items) = detached(&sliced) else {
+            panic!("expected an array");
+        };
+        let Value::BulkString(ref bytes) = items[0] else {
+            panic!("expected a bulk string");
+        };
+        assert_eq!(&bytes[..], b"foo");
+        assert!(
+            outside(bytes.as_ptr() as usize),
+            "cached payload still points into the response buffer"
+        );
+        drop(frame);
+        drop(buffer);
     }
 }

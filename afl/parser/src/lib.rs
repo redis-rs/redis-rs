@@ -24,17 +24,20 @@ pub fn check_parse(data: &[u8]) -> RedisResult<Value> {
 }
 
 /// The read sizes encoded by the first byte of a codec input: `0` is one
-/// read of everything, anything else seeds a sequence of sizes from 1 to 32.
+/// read of everything, `1..128` seeds a sequence of sizes from 1 to 32, and
+/// `128..` a sequence of sizes from 1 to 20 KiB, which reach the codec's paths
+/// for long payloads.
 fn read_sizes(seed: u8, len: usize) -> Vec<usize> {
     if seed == 0 {
         return vec![len.max(1)];
     }
+    let max = if seed < 128 { 32 } else { 20 * 1024 };
     let mut state = u32::from(seed).wrapping_mul(0x9E37_79B9) | 1;
     std::iter::repeat_with(|| {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
-        (state % 32) as usize + 1
+        (state % max) as usize + 1
     })
     .take(len.max(1))
     .collect()

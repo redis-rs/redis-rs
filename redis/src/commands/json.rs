@@ -265,7 +265,7 @@ mod tests {
     #[case::array("array", RedisJsonType::Array)]
     #[case::object("object", RedisJsonType::Object)]
     fn redis_json_type_parsing_success(#[case] input: &str, #[case] expected: RedisJsonType) {
-        let value = Value::BulkString(Vec::from(input));
+        let value = Value::BulkString(Vec::from(input).into());
 
         assert_eq!(
             RedisJsonType::from_redis_value_ref(&value).unwrap(),

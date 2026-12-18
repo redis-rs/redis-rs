@@ -1812,12 +1812,12 @@ mod tests {
             .send_packed_command(cmd("GET").arg("k1"))
             .await
             .unwrap();
-        assert_eq!(first, Value::BulkString(b"v1".to_vec()));
+        assert_eq!(first, Value::BulkString(b"v1".to_vec().into()));
         let second = conn
             .send_packed_command(cmd("GET").arg("k2"))
             .await
             .unwrap();
-        assert_eq!(second, Value::BulkString(b"v2".to_vec()));
+        assert_eq!(second, Value::BulkString(b"v2".to_vec().into()));
 
         let push = push_rx.recv().await.unwrap();
         assert_eq!(push.kind, crate::PushKind::SUnsubscribe);

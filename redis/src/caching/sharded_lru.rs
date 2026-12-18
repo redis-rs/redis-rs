@@ -55,17 +55,19 @@ enum CachedValue {
 }
 
 impl CachedValue {
-    const MAX_SMALL_LEN: usize = 1024;
-
     fn new(value: Value) -> Self {
-        let is_small = match &value {
-            Value::BulkString(bytes) => bytes.len() <= Self::MAX_SMALL_LEN,
-            Value::SimpleString(text) | Value::VerbatimString { text, .. } => {
-                text.len() <= Self::MAX_SMALL_LEN
-            }
-            Value::Nil | Value::Int(_) | Value::Okay | Value::Double(_) | Value::Boolean(_) => true,
-            _ => false,
-        };
+        // Strings are reference counted, so cloning one takes constant time whatever its length.
+        let is_small = matches!(
+            value,
+            Value::BulkString(_)
+                | Value::SimpleString(_)
+                | Value::VerbatimString { .. }
+                | Value::Nil
+                | Value::Int(_)
+                | Value::Okay
+                | Value::Double(_)
+                | Value::Boolean(_)
+        );
         if is_small {
             Self::Small(value)
         } else {
@@ -331,8 +333,7 @@ mod tests {
 
         for (value, is_small) in [
             (Value::Nil, true),
-            (Value::BulkString(vec![b'x'; 1024]), true),
-            (Value::BulkString(vec![b'x'; 1025]), false),
+            (Value::BulkString(vec![b'x'; 64 * 1024].into()), true),
             (Value::Array(vec![Value::Int(1), Value::Nil]), false),
         ] {
             assert_eq!(

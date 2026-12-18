@@ -568,7 +568,6 @@ impl RedisWrite for Cmd {
         self.args.reserve(args);
     }
 
-    #[cfg(feature = "bytes")]
     fn bufmut_for_next_arg(&mut self, capacity: usize) -> impl bytes::BufMut + '_ {
         self.data.reserve(capacity);
         struct CmdBufferedArgGuard<'a>(&'a mut Cmd);
@@ -1040,7 +1039,6 @@ pub fn pipe() -> Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "bytes")]
     use bytes::BufMut;
 
     fn args_iter_to_str(cmd: &Cmd) -> Vec<String> {
@@ -1208,7 +1206,6 @@ mod tests {
         assert_practical_equivalent(c1, c2);
     }
 
-    #[cfg(feature = "bytes")]
     /// Test that a write split across multiple calls to `write` produces the
     /// same result as a single call to `write_arg`
     #[test]
@@ -1226,7 +1223,6 @@ mod tests {
         assert_practical_equivalent(c1, c2);
     }
 
-    #[cfg(feature = "bytes")]
     /// Test that multiple writers to the same command produce the same
     /// result as the same multiple calls to `write_arg`
     #[test]
@@ -1250,7 +1246,6 @@ mod tests {
         assert_practical_equivalent(c1, c2);
     }
 
-    #[cfg(feature = "bytes")]
     /// Test that an "empty" write produces the equivalent to `write_arg(b"")`
     #[test]
     fn test_cmd_bufmut_for_next_arg_empty() {
@@ -1280,7 +1275,7 @@ mod tests {
                 self.requests += 1;
                 assert_eq!(self.requests, 1);
                 let reply = Value::Array(vec![
-                    Value::BulkString(b"0".to_vec()),
+                    Value::BulkString(b"0".to_vec().into()),
                     Value::Array(vec![Value::Int(3)]),
                 ]);
                 Box::pin(async move { Ok(reply) })
@@ -1307,7 +1302,7 @@ mod tests {
             inner: IterOrFuture::Iter(AsyncIterInner {
                 batch: i64::from_each_redis_values(vec![
                     Value::Int(1),
-                    Value::BulkString(b"not a number".to_vec()),
+                    Value::BulkString(b"not a number".to_vec().into()),
                     Value::Int(2),
                 ])
                 .into_iter(),
