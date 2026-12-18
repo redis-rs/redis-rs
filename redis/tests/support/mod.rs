@@ -153,6 +153,9 @@ pub use self::mock_cluster::*;
 
 mod util;
 
+#[allow(unused_imports)]
+pub use self::util::build_unrelated_root_ca;
+
 #[cfg(all(feature = "cluster", feature = "search"))]
 mod cluster_search;
 

@@ -1077,9 +1077,7 @@ fn test_sentinel_client_builder_insecure_mode_skips_certificates_verification() 
     );
 
     // A CA unrelated to the servers' certificates: it can't verify them.
-    let tempdir = tempfile::TempDir::new().unwrap();
-    let wrong_ca_crt = redis_test::utils::build_keys_and_certs_for_tls(&tempdir).ca_crt;
-    let wrong_ca = std::fs::read(wrong_ca_crt).unwrap();
+    let wrong_ca = build_unrelated_root_ca();
 
     let builder = |server_type, tls_mode| {
         SentinelClientBuilder::new(

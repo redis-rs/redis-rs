@@ -113,9 +113,7 @@ mod basic {
             .expect("TCP servers have a host and port");
 
         // A CA unrelated to the server's certificates: it can't verify them.
-        let tempdir = tempfile::TempDir::new().unwrap();
-        let wrong_ca_crt = redis_test::utils::build_keys_and_certs_for_tls(&tempdir).ca_crt;
-        let wrong_ca = std::fs::read(wrong_ca_crt).unwrap();
+        let wrong_ca = build_unrelated_root_ca();
         let certificates = redis::TlsCertificates::new().root_cert(wrong_ca);
 
         // In secure mode the unrelated CA fails to verify the server.
