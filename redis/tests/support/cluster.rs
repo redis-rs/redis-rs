@@ -21,6 +21,8 @@ use redis_test::utils::{build_single_client, start_tls_crypto_provider};
 use redis_test::{AvailableComponents, TestContextVersioning};
 
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+use crate::support::mtls_test::clean_node_info as secure_tls_nodes;
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 use redis_test::utils::load_certs_from_file;
 
 pub struct TestClusterContext {
@@ -110,13 +112,28 @@ impl TestClusterContext {
             .iter_servers()
             .map(RedisServer::connection_info)
             .collect();
+
+        // When the CA is passed to the cluster client, the tests expect fully verified
+        // connections. `ClusterClientBuilder::certs` no longer upgrades insecure initial
+        // nodes to `TlsMode::Secure`, so the nodes given to the builder are marked secure
+        // here, while `initial_nodes` keeps the servers' original addresses.
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        let passing_certs = (mtls_enabled || (cluster.tls_paths.is_some() && !require_secure_tls))
+            && cluster.tls_paths.is_some();
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        let builder_nodes = if passing_certs {
+            secure_tls_nodes(&initial_nodes)
+        } else {
+            initial_nodes.clone()
+        };
+        #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
+        let builder_nodes = initial_nodes.clone();
+
         let mut builder =
-            redis::cluster::ClusterClientBuilder::new(initial_nodes.clone()).use_protocol(protocol);
+            redis::cluster::ClusterClientBuilder::new(builder_nodes).use_protocol(protocol);
 
         #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-        if (mtls_enabled || (cluster.tls_paths.is_some() && !require_secure_tls))
-            && let Some(tls_file_paths) = &cluster.tls_paths
-        {
+        if passing_certs && let Some(tls_file_paths) = &cluster.tls_paths {
             builder = builder.certs(load_certs_from_file(tls_file_paths));
         }
 
@@ -138,9 +155,21 @@ impl TestClusterContext {
     where
         F: FnOnce(redis::cluster::ClusterClientBuilder) -> redis::cluster::ClusterClientBuilder,
     {
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        let builder_nodes = if self.mtls_enabled || self.cluster.tls_paths.is_some() {
+            // The CA is passed, so the connections are expected to be fully verified; mark the
+            // nodes secure since `certs` no longer upgrades insecure initial nodes.
+            secure_tls_nodes(&self.nodes)
+        } else {
+            self.nodes.clone()
+        };
+        #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
+        let builder_nodes = self.nodes.clone();
+
+        // The `mut` is only needed when the TLS certificates are passed below.
         #[allow(unused_mut)]
-        let mut builder = redis::cluster::ClusterClientBuilder::new(self.nodes.clone())
-            .use_protocol(self.protocol);
+        let mut builder =
+            redis::cluster::ClusterClientBuilder::new(builder_nodes).use_protocol(self.protocol);
 
         #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
         if (self.mtls_enabled || self.cluster.tls_paths.is_some())

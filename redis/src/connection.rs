@@ -85,14 +85,15 @@ pub(crate) fn create_native_tls_connector_builder(
             .danger_accept_invalid_certs(true)
             .danger_accept_invalid_hostnames(true)
             .use_sni(false);
-        return builder;
     }
 
     let Some(tls_params) = tls_params else {
         return builder;
     };
 
-    builder.danger_accept_invalid_hostnames(tls_params.danger_accept_invalid_hostnames);
+    if !insecure {
+        builder.danger_accept_invalid_hostnames(tls_params.danger_accept_invalid_hostnames);
+    }
 
     let Some(NativeTlsParams {
         identity,
@@ -102,11 +103,13 @@ pub(crate) fn create_native_tls_connector_builder(
         return builder;
     };
 
+    // The client certificate is still presented to the server in insecure mode - only the
+    // server's verification is skipped - matching the rustls backend.
     if let Some(identity) = identity {
         builder.identity(identity);
     }
 
-    if !root_certs.is_empty() {
+    if !insecure && !root_certs.is_empty() {
         // Supplying root certificates replaces the platform trust store rather than adding to
         // it, so that the rustls backend and this one trust the same set.
         builder.disable_built_in_roots(true);
@@ -157,15 +160,21 @@ pub fn parse_redis_url(input: &str) -> Option<url::Url> {
     }
 }
 
-/// TlsMode indicates use or do not use verification of certification.
+/// TlsMode indicates the TLS connection's certificate verification mode.
 ///
 /// Check [ConnectionAddr](ConnectionAddr::TcpTls::insecure) for more.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[non_exhaustive]
 pub enum TlsMode {
-    /// Secure verify certification.
+    /// Secure - verify the server's certificate chain and hostname.
     Secure,
-    /// Insecure do not verify certification.
+    /// Insecure - skip the server certificate verification altogether: neither the
+    /// certificate chain nor the hostname are verified, and any certificate supplied for
+    /// server verification is ignored. Client certificates are still presented to the
+    /// server, if configured.
+    ///
+    /// To disable only hostname verification while keeping certificate-chain
+    /// verification, use `danger_accept_invalid_hostnames` instead.
     Insecure,
 }
 
@@ -185,14 +194,25 @@ pub enum ConnectionAddr {
         host: String,
         /// Port
         port: u16,
-        /// Disable hostname verification when connecting.
+        /// Skip the server certificate verification altogether when connecting.
+        ///
+        /// When set, the server's certificate chain and its hostname are not verified: any
+        /// certificate presented by the server is accepted, and only the transport remains
+        /// encrypted. This is a significant vulnerability to man-in-the-middle attacks.
+        ///
+        /// Root certificates supplied through [`Client::build_with_tls`](crate::Client::build_with_tls),
+        /// [`ClusterClientBuilder::certs`](crate::cluster::ClusterClientBuilder::certs) or the
+        /// sentinel client builder are ignored in this
+        /// mode, though client certificates are still presented to the server. To disable only
+        /// hostname verification while keeping certificate-chain verification, use
+        /// [`ConnectionAddr::set_danger_accept_invalid_hostnames`] or its builder equivalents
+        /// instead.
         ///
         /// # Warning
         ///
-        /// You should think very carefully before you use this method. If hostname
-        /// verification is not used, any valid certificate for any site will be
-        /// trusted for use from any other. This introduces a significant
-        /// vulnerability to man-in-the-middle attacks.
+        /// You should think very carefully before using this. If certificate verification
+        /// is not used, any certificate presented by the server will be trusted for
+        /// use. This introduces a significant vulnerability to man-in-the-middle attacks.
         insecure: bool,
 
         /// TLS certificates and client key.
@@ -249,7 +269,11 @@ impl ConnectionAddr {
         }
     }
 
-    /// Configure this address to connect without checking certificate hostnames.
+    /// Configure this address to connect without checking certificate hostnames, while
+    /// still verifying that the server's certificate chain is signed by a trusted root.
+    ///
+    /// This differs from the [`ConnectionAddr::TcpTls::insecure`] flag, which skips the
+    /// server certificate verification altogether.
     ///
     /// # Warning
     ///
@@ -258,11 +282,11 @@ impl ConnectionAddr {
     /// trusted for use from any other. This introduces a significant
     /// vulnerability to man-in-the-middle attacks.
     #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-    pub fn set_danger_accept_invalid_hostnames(&mut self, insecure: bool) {
+    pub fn set_danger_accept_invalid_hostnames(&mut self, accept_invalid_hostnames: bool) {
         if let Self::TcpTls { tls_params, .. } = self {
             if let Some(params) = tls_params {
-                params.danger_accept_invalid_hostnames = insecure;
-            } else if insecure {
+                params.danger_accept_invalid_hostnames = accept_invalid_hostnames;
+            } else if accept_invalid_hostnames {
                 *tls_params = Some(TlsConnParams {
                     #[cfg(feature = "tls-rustls")]
                     client_tls_params: None,
@@ -274,7 +298,7 @@ impl ConnectionAddr {
                         all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
                     ))]
                     native_tls_params: None,
-                    danger_accept_invalid_hostnames: insecure,
+                    danger_accept_invalid_hostnames: accept_invalid_hostnames,
                 });
             }
         }
@@ -517,7 +541,8 @@ impl IntoConnectionInfo for ConnectionAddr {
 /// - Password only: `redis://:password@127.0.0.1:6379`
 /// - Specifying DB: `redis://127.0.0.1:6379/0`
 /// - Enabling TLS: `rediss://127.0.0.1:6379`
-/// - Enabling Insecure TLS: `rediss://127.0.0.1:6379/#insecure`
+/// - Enabling Insecure TLS: `rediss://127.0.0.1:6379/#insecure` - skips the server
+///   certificate verification altogether; see [`ConnectionAddr::TcpTls::insecure`]
 /// - Enabling RESP3: `redis://127.0.0.1:6379/?protocol=resp3`
 impl IntoConnectionInfo for &str {
     fn into_connection_info(self) -> RedisResult<ConnectionInfo> {
@@ -548,7 +573,8 @@ where
 /// - Password only: `redis://:password@127.0.0.1:6379`
 /// - Specifying DB: `redis://127.0.0.1:6379/0`
 /// - Enabling TLS: `rediss://127.0.0.1:6379`
-/// - Enabling Insecure TLS: `rediss://127.0.0.1:6379/#insecure`
+/// - Enabling Insecure TLS: `rediss://127.0.0.1:6379/#insecure` - skips the server
+///   certificate verification altogether; see [`ConnectionAddr::TcpTls::insecure`]
 /// - Enabling RESP3: `redis://127.0.0.1:6379/?protocol=resp3`
 impl IntoConnectionInfo for String {
     fn into_connection_info(self) -> RedisResult<ConnectionInfo> {

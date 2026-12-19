@@ -29,9 +29,37 @@ impl TestSentinelContext {
         server_type: redis_test::server::ServerType,
         protocol: redis::ProtocolVersion,
     ) -> Self {
+        Self::new_with_server_type_protocol_and_certs_ip_alts(
+            nodes,
+            replicas,
+            sentinels,
+            server_type,
+            protocol,
+            true,
+        )
+    }
+
+    /// Like [`TestSentinelContext::new_with_server_type_and_protocol`], with control over
+    /// whether the generated TLS certificates include the `127.0.0.1` IP subject-alternative
+    /// name. With it disabled, connections that verify certificate hostnames fail, which
+    /// allows testing hostname-verification behavior.
+    pub fn new_with_server_type_protocol_and_certs_ip_alts(
+        nodes: u16,
+        replicas: u16,
+        sentinels: u16,
+        server_type: redis_test::server::ServerType,
+        protocol: redis::ProtocolVersion,
+        certs_with_ip_alts: bool,
+    ) -> Self {
         start_tls_crypto_provider();
-        let cluster =
-            RedisSentinelCluster::new_with_server_type(nodes, replicas, sentinels, server_type);
+        let cluster = RedisSentinelCluster::with_modules_server_type_and_certs_with_ip_alts(
+            nodes,
+            replicas,
+            sentinels,
+            &[],
+            server_type,
+            certs_with_ip_alts,
+        );
         let initial_nodes: Vec<ConnectionInfo> = cluster
             .iter_sentinel_servers()
             .map(|s| s.connection_info_with_protocol(protocol))
