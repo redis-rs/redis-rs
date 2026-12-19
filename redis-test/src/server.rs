@@ -393,6 +393,22 @@ impl RedisServer {
 
         cmd_refiner(&mut redis_cmd);
 
+        // If unset, set the server's working directory to the command's current directory, falling
+        // back to the temp dir.
+        // This helps to have dumps and other output files in expected places and avoids accidental
+        // littering of repos.
+        //
+        // Checking for `--dir` is not bullet-proof. If someone used `--dir` as arg for a command
+        // (e.g.: as file name for dumps, as in `redis-server --dbfilename --dir`), the
+        // `contains_arg` would still trigger.
+        if !redis_cmd.contains_arg("--dir") {
+            let working_dir = redis_cmd
+                .get_current_dir()
+                .unwrap_or_else(|| tempdir.path())
+                .to_owned();
+            redis_cmd.arg2("--dir", &working_dir);
+        }
+
         let process = Some(redis_cmd.spawn());
         Self {
             process,
@@ -566,10 +582,22 @@ impl RedisServerCommand {
         Self { cmd }
     }
 
+    /// Check if a given argument is present
+    pub fn contains_arg<S: AsRef<OsStr>>(&self, arg: S) -> bool {
+        self.cmd
+            .get_args()
+            .any(|candidate| candidate == arg.as_ref())
+    }
+
     /// Set the directory to run the command in
     pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Self {
         self.cmd.current_dir(dir);
         self
+    }
+
+    /// Gets the directory the command is set to run in
+    pub(crate) fn get_current_dir(&self) -> Option<&Path> {
+        self.cmd.get_current_dir()
     }
 
     /// Runs the command
@@ -697,4 +725,32 @@ fn get_major_version() -> u8 {
     let (_, res) = full_string.split_once(" v=").unwrap();
     let (res, _) = res.split_once(".").unwrap();
     res.parse().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CommandMultiArgs, RedisServerCommand};
+
+    #[test]
+    fn server_command_arg_presence() {
+        let mut command = RedisServerCommand::new();
+
+        // `--foo` is not yet present
+        assert!(!command.contains_arg("--foo"));
+
+        // Add `--bar`
+        command.arg("--bar");
+
+        // `--foo` is still not present, but `--bar` is now present
+        assert!(!command.contains_arg("--foo"));
+        assert!(command.contains_arg("--bar"));
+
+        // Add more arguments
+        command.arg("--bar");
+        command.arg("--foo");
+
+        assert!(command.contains_arg("--foo"));
+        assert!(command.contains_arg("--bar")); // Occurs twice
+        assert!(!command.contains_arg("--baz"));
+    }
 }
