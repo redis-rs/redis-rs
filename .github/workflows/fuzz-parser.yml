@@ -54,14 +54,37 @@ jobs:
         with:
           key: ${{ matrix.config.target }}
 
-      - name: Install cargo-afl
-        # Keep the version in sync with the `afl` dependency in Cargo.lock.
-        #
-        # `--force`: rust-cache restores `cargo-afl` into `~/.cargo/bin` but not the extracted crate
-        # sources, and `cargo afl config --build` builds AFL++ from the sources bundled in them.
-        # Reinstalling extracts them again.
+      # cargo-afl must match the `afl` dependency in Cargo.lock, whose version also pins the bundled
+      # AFL++. The AFL++ that `cargo afl config --build` builds is specific to the rustc version.
+      - name: Find the AFL and rustc versions
+        id: versions
         run: |
-          cargo install cargo-afl --locked --version 0.18.2 --force
+          afl=$(awk '$0 == "name = \"afl\"" { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
+          if [ -z "$afl" ]; then
+            echo "::error::No afl dependency in Cargo.lock"
+            exit 1
+          fi
+          echo "afl=$afl" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc -vV | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+
+      # Restore cargo-afl and the AFL++ it built, instead of compiling both on every run. Keyed on
+      # the AFL version with no fallback, so bumping it starts from a clean cache. Runs after
+      # rust-cache, so its `cargo-afl` replaces any that rust-cache restored into `~/.cargo/bin`.
+      - name: Cache cargo-afl and AFL++
+        id: afl-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-afl
+            ~/.local/share/afl.rs
+          key: afl-${{ steps.versions.outputs.afl }}-${{ runner.os }}-rustc-${{ steps.versions.outputs.rustc }}
+
+      - name: Install cargo-afl
+        if: steps.afl-cache.outputs.cache-hit != 'true'
+        # `--force`: rust-cache may have restored another `cargo-afl` into `~/.cargo/bin`, without the
+        # extracted crate sources that `cargo afl config --build` builds AFL++ from.
+        run: |
+          cargo install cargo-afl --locked --version ${{ steps.versions.outputs.afl }} --force
           cargo afl config --build --force
 
       # Diagnostics: every seed "crashing" has only been seen when rust-cache restored `target/`
@@ -69,6 +92,7 @@ jobs:
       - name: Show the restored cache and the AFL++ runtime
         run: |
           echo "rust-cache exact match: ${{ steps.rust-cache.outputs.cache-hit }}"
+          echo "cargo-afl cache hit: ${{ steps.afl-cache.outputs.cache-hit }}"
           cargo afl --version
           echo "--- AFL++ runtime files"
           find ~/.local/share/afl.rs -type f \( -name '*.a' -o -name '*.o' -o -name '*.so' \) \
