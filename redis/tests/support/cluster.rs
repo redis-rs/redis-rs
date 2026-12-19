@@ -265,7 +265,7 @@ impl TestClusterContext {
             .map(|server| self.build_single_client_connection(server).unwrap())
             .filter_map(|mut con| {
                 let role: Vec<Value> = redis::cmd("ROLE").query(&mut con).unwrap();
-                (role.first() == Some(&Value::BulkString(b"master".to_vec()))).then_some(con)
+                (role.first() == Some(&Value::BulkString(b"master".to_vec().into()))).then_some(con)
             })
             .collect();
         let owner = primaries

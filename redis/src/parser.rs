@@ -4,7 +4,9 @@ use std::{
 };
 
 use crate::errors::{ParsingError, RedisError, Repr, ServerError, ServerErrorKind};
-use crate::types::{PushKind, RedisResult, Value, VerbatimFormat};
+use crate::types::{PushKind, RedisResult, Str, Value, VerbatimFormat};
+
+use bytes::Bytes;
 
 use combine::{
     ParseError, Parser as _, any,
@@ -52,7 +54,7 @@ fn err_parser(line: &str) -> ServerError {
     ServerError(Repr::Known { kind, detail })
 }
 
-pub fn get_push_kind(kind: String) -> PushKind {
+fn get_push_kind(kind: Str) -> PushKind {
     match kind.as_str() {
         "invalidate" => PushKind::Invalidate,
         "message" => PushKind::Message,
@@ -64,7 +66,7 @@ pub fn get_push_kind(kind: String) -> PushKind {
         "subscribe" => PushKind::Subscribe,
         "psubscribe" => PushKind::PSubscribe,
         "ssubscribe" => PushKind::SSubscribe,
-        _ => PushKind::Other(kind),
+        _ => PushKind::Other(kind.into()),
     }
 }
 
@@ -81,6 +83,80 @@ pub fn get_push_kind(kind: String) -> PushKind {
 // input, malformed input, or input `combine` would reject - it returns `None`
 // and the caller falls back to `combine`, which stays the only producer of
 // parse errors.
+
+/// Payloads shorter than this are copied even out of a frozen buffer.
+///
+/// A slice costs an atomic increment when it's made and a decrement when it's
+/// dropped, and keeps the whole buffer alive. Copying a short payload is
+/// cheaper than that, and the copy holds on to nothing else.
+const MIN_SLICED_LEN: usize = 1024;
+
+/// Buffers shorter than this aren't frozen, even for a long payload.
+///
+/// Freezing and dropping the frame cost another pair of atomic operations,
+/// which only pays off when they're shared by enough sliced bytes.
+const MIN_FROZEN_LEN: usize = 4 * 1024;
+
+/// The buffer the fast path decodes, and where the payloads of the values it
+/// builds come from.
+///
+/// When the buffer is frozen, long payloads are reference-counted slices of
+/// it. Other payloads are copied out of it.
+struct Source<'a> {
+    buf: &'a [u8],
+    frame: Option<&'a Bytes>,
+}
+
+impl<'a> Source<'a> {
+    fn copied(buf: &'a [u8]) -> Self {
+        Self { buf, frame: None }
+    }
+
+    fn frozen(frame: &'a Bytes) -> Self {
+        Self {
+            buf: frame,
+            frame: Some(frame),
+        }
+    }
+
+    /// The payload `bytes`, which must be a part of `self.buf`.
+    #[inline]
+    fn bytes(&self, bytes: &[u8]) -> Bytes {
+        match self.frame {
+            Some(frame) if bytes.len() >= MIN_SLICED_LEN => slice(frame, bytes),
+            _ => copy(bytes),
+        }
+    }
+
+    /// The payload `text`, which must be a part of `self.buf`.
+    #[inline]
+    fn str(&self, text: &str) -> Str {
+        match self.frame {
+            Some(frame) if text.len() >= MIN_SLICED_LEN => slice_str(frame, text),
+            _ => text.into(),
+        }
+    }
+}
+
+// Slicing is kept out of the decoding functions, which are measurably faster
+// when they're small.
+#[inline(never)]
+fn slice(frame: &Bytes, bytes: &[u8]) -> Bytes {
+    frame.slice_ref(bytes)
+}
+
+#[inline(never)]
+fn slice_str(frame: &Bytes, text: &str) -> Str {
+    // SAFETY: `slice_ref` returns a view of the very bytes of `text`, which is
+    // a `str`, so they're valid UTF-8.
+    unsafe { Str::from_utf8_unchecked(frame.slice_ref(text.as_bytes())) }
+}
+
+/// Copies `bytes`. This is a little faster than `Bytes::copy_from_slice`.
+#[inline]
+fn copy(bytes: &[u8]) -> Bytes {
+    Box::<[u8]>::from(bytes).into()
+}
 
 /// Finds the first `\r\n` at or after `pos`, returning the index of its `\r`.
 #[inline]
@@ -175,12 +251,13 @@ fn header(marker: u8, len: i64) -> Option<Header> {
 /// `budget` is how many more elements may be reserved up front, across the
 /// whole value being decoded.
 fn fast_values(
-    buf: &[u8],
+    src: &Source<'_>,
     pos: usize,
     len: usize,
     depth: usize,
     budget: &mut usize,
 ) -> Option<(Vec<Value>, usize)> {
+    let buf = src.buf;
     // The shortest encoded value is 3 bytes (e.g. `_\r\n`), so if fewer than
     // `3 * len` bytes are buffered the aggregate can't be complete. Checking
     // this first avoids decoding a prefix only to throw it away.
@@ -202,7 +279,7 @@ fn fast_values(
     let mut values = Vec::with_capacity(capacity);
     let mut pos = pos;
     for _ in 0..len {
-        let (value, next) = fast_parse_at(buf, pos, depth, budget)?;
+        let (value, next) = fast_parse_at(src, pos, depth, budget)?;
         values.push(value);
         pos = next;
     }
@@ -218,18 +295,28 @@ fn into_pairs(values: Vec<Value>) -> Vec<(Value, Value)> {
     pairs
 }
 
-fn fast_verbatim(payload: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(payload);
-    let (format, text) = text.split_once(':')?;
-    let format = match format {
+fn verbatim_format(format: &str) -> VerbatimFormat {
+    match format {
         "txt" => VerbatimFormat::Text,
         "mkd" => VerbatimFormat::Markdown,
         x => VerbatimFormat::Unknown(x.to_string()),
+    }
+}
+
+fn fast_verbatim(src: &Source<'_>, payload: &[u8]) -> Option<Value> {
+    let (format, text) = match str::from_utf8(payload) {
+        Ok(payload) => {
+            let (format, text) = payload.split_once(':')?;
+            (verbatim_format(format), src.str(text))
+        }
+        // Invalid UTF-8 is replaced, as `combine` does.
+        Err(_) => {
+            let payload = String::from_utf8_lossy(payload);
+            let (format, text) = payload.split_once(':')?;
+            (verbatim_format(format), text.into())
+        }
     };
-    Some(Value::VerbatimString {
-        format,
-        text: text.to_string(),
-    })
+    Some(Value::VerbatimString { format, text })
 }
 
 /// Parses one value starting at `pos`, returning it and the position after
@@ -237,7 +324,7 @@ fn fast_verbatim(payload: &[u8]) -> Option<Value> {
 /// nested too deeply are left to `combine` to reject. See `fast_values` for
 /// `budget`.
 fn fast_parse_at(
-    buf: &[u8],
+    src: &Source<'_>,
     pos: usize,
     depth: usize,
     budget: &mut usize,
@@ -245,6 +332,7 @@ fn fast_parse_at(
     if depth > MAX_RECURSE_DEPTH {
         return None;
     }
+    let buf = src.buf;
     let marker = *buf.get(pos)?;
     let pos = pos + 1;
     // Arms are ordered roughly by how often each type shows up in replies.
@@ -255,14 +343,14 @@ fn fast_parse_at(
                 return Some((Value::Nil, pos));
             };
             let (payload, pos) = fast_payload(buf, pos, len)?;
-            (Value::BulkString(payload.to_vec()), pos)
+            (Value::BulkString(src.bytes(payload)), pos)
         }
         b'*' => {
             let (len, pos) = fast_int(buf, pos)?;
             let Header::Children(len) = header(b'*', len)? else {
                 return Some((Value::Nil, pos));
             };
-            let (values, pos) = fast_values(buf, pos, len, depth + 1, budget)?;
+            let (values, pos) = fast_values(src, pos, len, depth + 1, budget)?;
             (Value::Array(values), pos)
         }
         b':' => {
@@ -274,7 +362,7 @@ fn fast_parse_at(
             let value = if line == "OK" {
                 Value::Okay
             } else {
-                Value::SimpleString(line.into())
+                Value::SimpleString(src.str(line))
             };
             (value, pos)
         }
@@ -286,7 +374,7 @@ fn fast_parse_at(
             let (_, pos) = fast_line(buf, pos)?;
             (Value::Nil, pos)
         }
-        _ => return fast_parse_resp3(buf, marker, pos, depth, budget),
+        _ => return fast_parse_resp3(src, marker, pos, depth, budget),
     };
     Some(parsed)
 }
@@ -295,12 +383,13 @@ fn fast_parse_at(
 /// function measurably speeds up the common replies.
 #[inline(never)]
 fn fast_parse_resp3(
-    buf: &[u8],
+    src: &Source<'_>,
     marker: u8,
     pos: usize,
     depth: usize,
     budget: &mut usize,
 ) -> Option<(Value, usize)> {
+    let buf = src.buf;
     let parsed = match marker {
         b'%' | b'~' | b'>' | b'|' => {
             let (len, pos) = fast_int(buf, pos)?;
@@ -317,7 +406,7 @@ fn fast_parse_resp3(
                 // Unreachable: `header` gives neither of these for `%` or `|`.
                 Header::Done | Header::Payload(_) => return None,
             };
-            let (mut values, pos) = fast_values(buf, pos, len, depth + 1, budget)?;
+            let (mut values, pos) = fast_values(src, pos, len, depth + 1, budget)?;
             let value = match marker {
                 b'%' => Value::Map(into_pairs(values)),
                 b'~' => Value::Set(values),
@@ -325,7 +414,7 @@ fn fast_parse_resp3(
                     let mut values = values.into_iter();
                     // Never `None`: a push with no elements is `Done` above.
                     let kind = match values.next()? {
-                        Value::BulkString(kind) => String::from_utf8(kind).ok()?,
+                        Value::BulkString(kind) => Str::from_utf8(kind).ok()?,
                         Value::SimpleString(kind) => kind,
                         _ => return None,
                     };
@@ -364,7 +453,7 @@ fn fast_parse_resp3(
             #[cfg(feature = "num-bigint")]
             let number = num_bigint::BigInt::parse_bytes(line.as_bytes(), 10)?;
             #[cfg(not(feature = "num-bigint"))]
-            let number = line.as_bytes().to_vec();
+            let number = src.bytes(line.as_bytes());
             (Value::BigNumber(number), pos)
         }
         b'=' | b'!' => {
@@ -374,7 +463,7 @@ fn fast_parse_resp3(
             };
             let (payload, pos) = fast_payload(buf, pos, len)?;
             let value = if marker == b'=' {
-                fast_verbatim(payload)?
+                fast_verbatim(src, payload)?
             } else {
                 Value::ServerError(err_parser(&String::from_utf8_lossy(payload)))
             };
@@ -385,11 +474,71 @@ fn fast_parse_resp3(
     Some(parsed)
 }
 
-/// Decodes one complete value from the start of `buf`. See the note above.
+/// Decodes one complete value from the start of `src`. See the note above.
 #[inline]
-fn fast_parse_value(buf: &[u8]) -> Option<(Value, usize)> {
+fn fast_parse_value(src: &Source<'_>) -> Option<(Value, usize)> {
     // `combine`'s recursion count starts at 1.
-    fast_parse_at(buf, 0, 1, &mut (buf.len() / 3))
+    fast_parse_at(src, 0, 1, &mut (src.buf.len() / 3))
+}
+
+/// How much of the buffer to freeze before decoding the value at its start.
+/// See `freeze_plan`.
+#[derive(Debug, PartialEq)]
+enum Freeze {
+    /// Nothing: payloads are copied.
+    No,
+    /// Everything buffered, once there's this much: the value ends there.
+    /// Freezing everything lets the replies after it share the frame.
+    Until(usize),
+    /// Everything buffered, since where the value ends isn't known.
+    All,
+}
+
+/// Decides whether to decode the value at the start of `buf` out of a frozen
+/// buffer, so that its payloads can be sliced instead of copied.
+///
+/// Freezing isn't free: sharing the buffer costs a pair of atomic operations,
+/// and the buffer can't be reused while any value shares it. It only pays off
+/// for long payloads, so the buffer is frozen only if the value's first
+/// payload is at least `MIN_SLICED_LEN` bytes long, and at least
+/// `MIN_FROZEN_LEN` bytes are buffered. Aggregates are assumed to hold
+/// payloads like their first one, which is looked for in the first few levels.
+#[inline(always)]
+fn freeze_plan(buf: &[u8]) -> Freeze {
+    if buf.len() < MIN_FROZEN_LEN {
+        return Freeze::No;
+    }
+    peek_payload(buf)
+}
+
+#[inline(never)]
+fn peek_payload(buf: &[u8]) -> Freeze {
+    const MAX_PEEK_DEPTH: usize = 3;
+    let mut pos = 0;
+    for depth in 0..=MAX_PEEK_DEPTH {
+        let marker = buf.get(pos);
+        // Nil and empty values have nothing to slice.
+        if !buf.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+            return Freeze::No;
+        }
+        let Some((len, start)) = fast_int(buf, pos + 1) else {
+            return Freeze::No;
+        };
+        match marker {
+            Some(b'$' | b'=') => {
+                return match usize::try_from(len) {
+                    Ok(len) if len >= MIN_SLICED_LEN && depth == 0 => {
+                        Freeze::Until(start.saturating_add(len).saturating_add(2))
+                    }
+                    Ok(len) if len >= MIN_SLICED_LEN => Freeze::All,
+                    _ => Freeze::No,
+                };
+            }
+            Some(b'*' | b'%' | b'~' | b'>' | b'|') => pos = start,
+            _ => return Freeze::No,
+        }
+    }
+    Freeze::No
 }
 
 /// Checks that a single-line value (`+ - : _ , # (`) starting at `pos` is one
@@ -400,7 +549,9 @@ fn skip_line_value(buf: &[u8], pos: usize) -> Option<usize> {
     match *buf.get(pos)? {
         b'+' | b'-' | b'_' => fast_line(buf, pos + 1).map(|(_, next)| next),
         b':' => fast_int(buf, pos + 1).map(|(_, next)| next),
-        b',' | b'#' | b'(' => fast_parse_at(buf, pos, 1, &mut 0).map(|(_, next)| next),
+        b',' | b'#' | b'(' => {
+            fast_parse_at(&Source::copied(buf), pos, 1, &mut 0).map(|(_, next)| next)
+        }
         _ => None,
     }
 }
@@ -459,7 +610,7 @@ where
                             combine::produce(|| Value::Nil).left()
                         } else {
                             take(*size as usize)
-                                .map(|bs: &[u8]| Value::BulkString(bs.to_vec()))
+                                .map(|bs: &[u8]| Value::BulkString(copy(bs)))
                                 .skip(crlf())
                                 .right()
                         }
@@ -554,7 +705,7 @@ where
                     int().then_partial(move |&mut length| {
                         if length <= 0 {
                             combine::produce(|| Value::Push {
-                                kind: PushKind::Other("".to_string()),
+                                kind: PushKind::Other(String::new()),
                                 data: vec![],
                             })
                             .left()
@@ -565,7 +716,7 @@ where
                                     let mut it = result.into_iter();
                                     let first = it.next().unwrap_or(Value::Nil);
                                     if let Value::BulkString(kind) = first {
-                                        let push_kind = String::from_utf8(kind)
+                                        let push_kind = Str::from_utf8(kind)
                                             .map_err(StreamErrorFor::<I>::other)?;
                                         Ok(Value::Push {
                                             kind: get_push_kind(push_kind),
@@ -607,14 +758,9 @@ where
                 let verbatim = || {
                     blob().and_then(|line| {
                         if let Some((format, text)) = line.split_once(':') {
-                            let format = match format {
-                                "txt" => VerbatimFormat::Text,
-                                "mkd" => VerbatimFormat::Markdown,
-                                x => VerbatimFormat::Unknown(x.to_string()),
-                            };
                             Ok(Value::VerbatimString {
-                                format,
-                                text: text.to_string(),
+                                format: verbatim_format(format),
+                                text: text.into(),
                             })
                         } else {
                             Err(StreamErrorFor::<I>::message_static_message(
@@ -627,7 +773,7 @@ where
                     line().and_then(|line| {
                         #[cfg(not(feature = "num-bigint"))]
                         return Ok::<_, StreamErrorFor<I>>(Value::BigNumber(
-                            line.as_bytes().to_vec(),
+                            Bytes::copy_from_slice(line.as_bytes()),
                         ));
                         #[cfg(feature = "num-bigint")]
                         num_bigint::BigInt::parse_bytes(line.as_bytes(), 10)
@@ -685,7 +831,7 @@ macro_rules! to_redis_err {
 mod aio_support {
     use super::*;
 
-    use bytes::{Buf, Bytes, BytesMut};
+    use bytes::{Buf, BytesMut};
     use tokio::io::AsyncRead;
     use tokio_util::codec::{Decoder, Encoder};
 
@@ -694,13 +840,30 @@ mod aio_support {
     /// Harness-visible through the `doc(hidden)` re-export in `lib.rs`, for
     /// the codec microbenchmarks and the differential fuzz targets in
     /// `afl/parser`, which also use `ValueCodec::combine_only`.
+    ///
+    /// Long payloads are sliced out of the read buffer instead of copied (see
+    /// `freeze_plan`). To do that, the codec freezes the buffered bytes into
+    /// `frame` and decodes the replies in it from there. A frozen buffer can't
+    /// take more bytes, so a reply that isn't complete is moved back to the
+    /// read buffer, which then collects the rest of it.
     #[derive(Default)]
     pub struct ValueCodec {
         state: AnySendSyncPartialState,
         pub(super) mode: Mode,
         // Never use the fast path. See `combine_only`.
         combine_only: bool,
+        // Bytes that were frozen out of the read buffer and not decoded yet.
+        // They come before the bytes left in the read buffer. Only ever
+        // non-empty in `Mode::Fast`.
+        frame: Bytes,
+        // Whether a frame was split off the read buffer since the codec last
+        // asked for more bytes. See `need_more`.
+        split: bool,
     }
+
+    /// The least spare capacity to give the read buffer before waiting for
+    /// more bytes. See `ValueCodec::need_more`.
+    const MIN_READ_CAPACITY: usize = 4 * 1024;
 
     /// Which decoder the next reply goes to.
     #[derive(Debug, Default)]
@@ -847,6 +1010,21 @@ mod aio_support {
         }
 
         fn decode_stream(&mut self, bytes: &mut BytesMut, eof: bool) -> RedisResult<Option<Value>> {
+            if !self.frame.is_empty() {
+                if let Some((value, consumed)) = fast_parse_value(&Source::frozen(&self.frame)) {
+                    self.frame.advance(consumed);
+                    if self.frame.is_empty() {
+                        // An empty frame still shares the read buffer's
+                        // allocation, which then can't be reused.
+                        self.frame = Bytes::new();
+                    }
+                    return Ok(Some(value));
+                }
+                // The frame ends with an incomplete reply, or one that only
+                // `combine` decodes.
+                self.unfreeze(bytes);
+                return self.decode_after_fast_path(bytes, eof);
+            }
             match &mut self.mode {
                 Mode::Combine => {}
                 _ if self.combine_only => {}
@@ -856,19 +1034,27 @@ mod aio_support {
                     // switch to `Mode::Combine` and push the next reply off
                     // the fast path.
                     if bytes.is_empty() {
-                        return Ok(None);
+                        return Ok(self.need_more(bytes, eof));
                     }
-                    if let Some((value, consumed)) = fast_parse_value(&bytes[..]) {
+                    match freeze_plan(bytes) {
+                        Freeze::No => {}
+                        // Wait for the rest of the reply without freezing.
+                        Freeze::Until(end) if end > bytes.len() => {
+                            return self.decode_after_fast_path(bytes, eof);
+                        }
+                        Freeze::Until(_) | Freeze::All => {
+                            // Replies after this one are decoded from the
+                            // frame too.
+                            self.frame = bytes.split().freeze();
+                            self.split = true;
+                            return self.decode_stream(bytes, eof);
+                        }
+                    }
+                    if let Some((value, consumed)) = fast_parse_value(&Source::copied(bytes)) {
                         bytes.advance(consumed);
                         return Ok(Some(value));
                     }
-                    if !eof {
-                        let mut scan = Scan::default();
-                        if scan.resume(bytes) == ScanResult::Incomplete {
-                            self.mode = Mode::Scanning(scan);
-                            return Ok(None);
-                        }
-                    }
+                    return self.decode_after_fast_path(bytes, eof);
                 }
                 Mode::Scanning(_) if eof => {
                     // `combine` alone would already have consumed the buffered
@@ -880,10 +1066,18 @@ mod aio_support {
                     }
                 }
                 Mode::Scanning(scan) => match scan.resume(bytes) {
-                    ScanResult::Incomplete => return Ok(None),
+                    ScanResult::Incomplete => return Ok(self.need_more(bytes, eof)),
                     ScanResult::Complete => {
+                        let len = scan.pos;
                         self.mode = Mode::Fast;
-                        if let Some((value, consumed)) = fast_parse_value(&bytes[..]) {
+                        if freeze_plan(bytes) != Freeze::No {
+                            // Only this reply: the bytes after it may be the
+                            // start of an incomplete one.
+                            self.frame = bytes.split_to(len).freeze();
+                            self.split = true;
+                            return self.decode_stream(bytes, eof);
+                        }
+                        if let Some((value, consumed)) = fast_parse_value(&Source::copied(bytes)) {
                             bytes.advance(consumed);
                             return Ok(Some(value));
                         }
@@ -892,6 +1086,63 @@ mod aio_support {
                 },
             }
             self.decode_combine(bytes, eof)
+        }
+
+        /// Decodes a reply that the fast path declined, because it's
+        /// incomplete, or only `combine` decodes it.
+        fn decode_after_fast_path(
+            &mut self,
+            bytes: &mut BytesMut,
+            eof: bool,
+        ) -> RedisResult<Option<Value>> {
+            if !eof {
+                let mut scan = Scan::default();
+                if scan.resume(bytes) == ScanResult::Incomplete {
+                    self.mode = Mode::Scanning(scan);
+                    return Ok(self.need_more(bytes, eof));
+                }
+            }
+            self.decode_combine(bytes, eof)
+        }
+
+        /// Moves the frame back to the front of the read buffer.
+        ///
+        /// This happens at most once per reply, when it didn't arrive in one
+        /// read: the bytes it still needs are collected in the read buffer,
+        /// which isn't frozen again until the scan finds the end of the reply.
+        #[cold]
+        fn unfreeze(&mut self, bytes: &mut BytesMut) {
+            let frame = std::mem::take(&mut self.frame);
+            if bytes.is_empty() {
+                // Let go of the buffer's spare capacity first. Then, unless a
+                // decoded value still shares it, the frame's allocation becomes
+                // the read buffer again, without a copy, spare capacity
+                // included. Otherwise the frame is copied.
+                *bytes = BytesMut::new();
+                *bytes = BytesMut::from(frame);
+            } else {
+                let mut joined = BytesMut::with_capacity(frame.len() + bytes.len());
+                joined.extend_from_slice(&frame);
+                joined.extend_from_slice(bytes);
+                *bytes = joined;
+            }
+        }
+
+        /// Returns `None`, for the caller to read more bytes into `bytes`.
+        ///
+        /// `Framed` only reserves a single byte before reading, so the next
+        /// read takes as much as the buffer's spare capacity. Splitting a
+        /// frame off the buffer may leave it with too little room for a
+        /// sensible read. Otherwise the buffer is left as it is, since
+        /// reserving can move the bytes in it.
+        fn need_more(&mut self, bytes: &mut BytesMut, eof: bool) -> Option<Value> {
+            if std::mem::take(&mut self.split)
+                && !eof
+                && bytes.capacity() - bytes.len() < MIN_READ_CAPACITY
+            {
+                bytes.reserve(MIN_READ_CAPACITY);
+            }
+            None
         }
 
         fn decode_combine(
@@ -926,7 +1177,7 @@ mod aio_support {
                 }
                 None => {
                     self.mode = Mode::Combine;
-                    Ok(None)
+                    Ok(self.need_more(bytes, eof))
                 }
             }
         }
@@ -1032,7 +1283,13 @@ impl Parser {
 /// This is the most straightforward way to parse something into a low
 /// level redis value instead of having to use a whole parser.
 pub fn parse_redis_value(bytes: &[u8]) -> RedisResult<Value> {
-    if let Some((value, _consumed)) = fast_parse_value(bytes) {
+    let parsed = if freeze_plan(bytes) != Freeze::No {
+        // Copy the input once, instead of every payload in it.
+        fast_parse_value(&Source::frozen(&Bytes::copy_from_slice(bytes)))
+    } else {
+        fast_parse_value(&Source::copied(bytes))
+    };
+    if let Some((value, _consumed)) = parsed {
         return Ok(value);
     }
     let mut parser = Parser::new();
@@ -1281,7 +1538,7 @@ mod tests {
         ];
         for input in handled {
             assert!(
-                fast_parse_value(input).is_some(),
+                fast_parse_value(&Source::copied(input)).is_some(),
                 "fast path should handle {input:?}"
             );
             assert_same_as_combine(input);
@@ -1322,7 +1579,7 @@ mod tests {
         ];
         for input in declined {
             assert!(
-                fast_parse_value(input).is_none(),
+                fast_parse_value(&Source::copied(input)).is_none(),
                 "fast path should decline {input:?}"
             );
             assert_same_as_combine(input);
@@ -1339,7 +1596,7 @@ mod tests {
             let mut input = b"*1\r\n".repeat(depth);
             input.extend_from_slice(b":1\r\n");
             assert_eq!(
-                fast_parse_value(&input).is_some(),
+                fast_parse_value(&Source::copied(&input)).is_some(),
                 depth < MAX_RECURSE_DEPTH,
                 "depth {depth}"
             );
@@ -1360,7 +1617,7 @@ mod tests {
             b"$5\r\nhello\r\n+OK\r\n:42\r\n*2\r\n:1\r\n:2\r\n_\r\n$-1\r\n-ERR boom\r\n\
             %1\r\n+k\r\n,1.5\r\n>2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\nk\r\n";
         let expected = vec![
-            Value::BulkString(b"hello".to_vec()),
+            Value::BulkString(b"hello".to_vec().into()),
             Value::Okay,
             Value::Int(42),
             Value::Array(vec![Value::Int(1), Value::Int(2)]),
@@ -1370,7 +1627,7 @@ mod tests {
             Value::Map(vec![(Value::SimpleString("k".into()), Value::Double(1.5))]),
             Value::Push {
                 kind: PushKind::Invalidate,
-                data: vec![Value::Array(vec![Value::BulkString(b"k".to_vec())])],
+                data: vec![Value::Array(vec![Value::BulkString(b"k".to_vec().into())])],
             },
         ];
 
@@ -1417,7 +1674,7 @@ mod tests {
         buf.extend_from_slice(b"lo\r\n");
         assert_eq!(
             codec.decode(&mut buf).unwrap(),
-            Some(Value::BulkString(b"hello".to_vec()))
+            Some(Value::BulkString(b"hello".to_vec().into()))
         );
         assert_matches!(codec.mode, Mode::Fast);
 
@@ -1434,7 +1691,7 @@ mod tests {
         buf.extend_from_slice(b"\n");
         assert_eq!(
             codec.decode(&mut buf).unwrap(),
-            Some(Value::SimpleString(String::from_utf8(long).unwrap()))
+            Some(Value::SimpleString(String::from_utf8(long).unwrap().into()))
         );
         assert_matches!(codec.mode, Mode::Fast);
     }
@@ -1555,6 +1812,198 @@ mod tests {
             .tests(30_000)
             .max_tests(30_000)
             .quickcheck(prop as fn(Vec<RespishBytes>, Vec<u8>) -> bool);
+    }
+
+    /// Like `codec_never_diverges_from_combine_fuzz`, with long payloads in
+    /// the stream and larger reads, so that buffers get frozen: replies are
+    /// decoded from a frame, and an incomplete one is moved back to the read
+    /// buffer.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn codec_with_frozen_buffers_never_diverges_from_combine_fuzz() {
+        fn long_bulk(len: usize) -> Vec<u8> {
+            let mut out = format!("${len}\r\n").into_bytes();
+            out.extend((0..len).map(|i| i as u8));
+            out.extend_from_slice(b"\r\n");
+            out
+        }
+        fn prop(frames: Vec<(RespishBytes, u8)>, reads: Vec<u16>) -> bool {
+            let mut wire = Vec::new();
+            for (frame, long) in frames.iter().take(6) {
+                match long % 4 {
+                    0 => wire.extend(long_bulk(MIN_FROZEN_LEN + usize::from(*long))),
+                    1 => {
+                        // An aggregate whose first payload is long.
+                        wire.extend_from_slice(b"*3\r\n");
+                        wire.extend(long_bulk(MIN_SLICED_LEN + usize::from(*long)));
+                        wire.extend(long_bulk(usize::from(*long)));
+                        wire.extend(long_bulk(MIN_FROZEN_LEN));
+                    }
+                    _ => {}
+                }
+                wire.extend_from_slice(&frame.0);
+            }
+            let reads: Vec<usize> = reads.iter().map(|&n| usize::from(n % 9000) + 1).collect();
+            let reads = if reads.is_empty() {
+                vec![wire.len()]
+            } else {
+                reads
+            };
+            let got = decode_in_reads(&wire, &reads, false);
+            let same_reads = decode_in_reads(&wire, &reads, true);
+            let one_read = decode_in_reads(&wire, &[usize::MAX], true);
+            let results = |d: &Decoded| format!("{:?}", (&d.values, d.failed));
+            assert!(
+                results(&got) == results(&same_reads) || results(&got) == results(&one_read),
+                "{wire:?} in reads of {reads:?}: codec {got:?}, combine {same_reads:?}, \
+                combine in one read {one_read:?}"
+            );
+            if !one_read.failed {
+                assert_eq!(
+                    got.calls, same_reads.calls,
+                    "{wire:?} in reads of {reads:?}: a value was delayed or early"
+                );
+            }
+            true
+        }
+        quickcheck::QuickCheck::new()
+            .tests(3_000)
+            .max_tests(3_000)
+            .quickcheck(prop as fn(Vec<(RespishBytes, u8)>, Vec<u16>) -> bool);
+    }
+
+    /// Whether `payload` points into the allocation that `buffer` points to the
+    /// start of.
+    #[cfg(feature = "aio")]
+    fn points_into(payload: &[u8], buffer: *const u8, capacity: usize) -> bool {
+        let start = buffer as usize;
+        (start..start + capacity).contains(&(payload.as_ptr() as usize))
+    }
+
+    #[cfg(feature = "aio")]
+    #[test]
+    fn codec_slices_long_payloads_and_copies_short_ones() {
+        use bytes::BytesMut;
+        use tokio_util::codec::Decoder;
+
+        let long = vec![b'l'; MIN_SLICED_LEN];
+        let short = vec![b's'; MIN_SLICED_LEN - 1];
+        let mut wire = Vec::new();
+        for _ in 0..4 {
+            wire.extend_from_slice(format!("*2\r\n${}\r\n", long.len()).as_bytes());
+            wire.extend_from_slice(&long);
+            wire.extend_from_slice(format!("\r\n${}\r\n", short.len()).as_bytes());
+            wire.extend_from_slice(&short);
+            wire.extend_from_slice(b"\r\n");
+        }
+        // Another reply with a long payload follows, but isn't complete.
+        wire.extend_from_slice(format!("${}\r\nabc", long.len()).as_bytes());
+        assert!(wire.len() >= MIN_FROZEN_LEN);
+
+        let mut codec = ValueCodec::default();
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let (start, capacity) = (buf.as_ptr(), buf.capacity());
+        buf.extend_from_slice(&wire);
+        for _ in 0..4 {
+            let Some(Value::Array(items)) = codec.decode(&mut buf).unwrap() else {
+                panic!("expected an array");
+            };
+            let [Value::BulkString(sliced), Value::BulkString(copied)] = &items[..] else {
+                panic!("expected two bulk strings, got {items:?}");
+            };
+            assert_eq!(sliced, &long);
+            assert_eq!(copied, &short);
+            assert!(points_into(sliced, start, capacity));
+            assert!(!points_into(copied, start, capacity));
+        }
+        // The incomplete reply is moved back to the read buffer, which then
+        // collects the rest of it.
+        assert_eq!(codec.decode(&mut buf).unwrap(), None);
+        assert_eq!(&buf[..], format!("${}\r\nabc", long.len()).as_bytes());
+        buf.extend_from_slice(&long[3..]);
+        buf.extend_from_slice(b"\r\n+OK\r\n");
+        let mut expected = b"abc".to_vec();
+        expected.extend_from_slice(&long[3..]);
+        assert_eq!(
+            codec.decode(&mut buf).unwrap(),
+            Some(Value::BulkString(expected.into()))
+        );
+        assert_eq!(codec.decode(&mut buf).unwrap(), Some(Value::Okay));
+        assert_eq!(codec.decode(&mut buf).unwrap(), None);
+        assert!(buf.is_empty());
+    }
+
+    /// Once the replies sliced out of the read buffer are dropped, its
+    /// allocation is reused.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn codec_reuses_the_read_buffer_after_long_replies() {
+        use bytes::BytesMut;
+        use tokio_util::codec::Decoder;
+
+        let long = vec![b'l'; MIN_FROZEN_LEN];
+        let mut wire = format!("${}\r\n", long.len()).into_bytes();
+        wire.extend_from_slice(&long);
+        wire.extend_from_slice(b"\r\n");
+
+        let mut codec = ValueCodec::default();
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let start = buf.as_ptr();
+        for _ in 0..100 {
+            buf.reserve(64 * 1024 - buf.len());
+            buf.extend_from_slice(&wire);
+            let Some(Value::BulkString(value)) = codec.decode(&mut buf).unwrap() else {
+                panic!("expected a bulk string");
+            };
+            assert_eq!(value, long);
+            assert!(points_into(&value, start, 64 * 1024));
+        }
+    }
+
+    /// Short replies leave the read buffer alone, so its allocation is reused.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn codec_does_not_freeze_short_replies() {
+        use bytes::BytesMut;
+        use tokio_util::codec::Decoder;
+
+        let mut codec = ValueCodec::default();
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let start = buf.as_ptr();
+        for _ in 0..1000 {
+            buf.extend_from_slice(b"*2\r\n$3\r\nfoo\r\n+bar\r\n");
+            let value = codec.decode(&mut buf).unwrap().unwrap();
+            assert_eq!(
+                value,
+                Value::Array(vec![
+                    Value::BulkString(Bytes::from_static(b"foo")),
+                    Value::SimpleString(Str::from_static("bar")),
+                ])
+            );
+            // Reserving reclaims the space of the decoded replies, which only
+            // works while nothing else shares the allocation.
+            buf.reserve(64 * 1024 - buf.len());
+            assert_eq!(buf.as_ptr(), start);
+        }
+    }
+
+    #[test]
+    fn parse_redis_value_slices_long_payloads_out_of_one_copy() {
+        let mut input = format!(
+            "*2\r\n${0}\r\n{1}\r\n${0}\r\n{1}\r\n",
+            3000,
+            "x".repeat(3000)
+        );
+        input.push_str("trailing");
+        let Value::Array(items) = parse_redis_value(input.as_bytes()).unwrap() else {
+            panic!("expected an array");
+        };
+        let [Value::BulkString(a), Value::BulkString(b)] = &items[..] else {
+            panic!("expected two bulk strings, got {items:?}");
+        };
+        assert_eq!(a, &"x".repeat(3000).as_bytes());
+        // Both are slices of the same copy of the input.
+        assert_eq!(b.as_ptr() as usize - a.as_ptr() as usize, 3000 + 2 + 7);
     }
 
     /// Server errors, like every other value, are returned on the same read
@@ -1757,11 +2206,17 @@ mod tests {
         let val = parse_redis_value(b"%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n").unwrap();
         let mut v = val.as_map_iter().unwrap();
         assert_eq!(
-            (&Value::SimpleString("first".to_string()), &Value::Int(1)),
+            (
+                &Value::SimpleString("first".to_string().into()),
+                &Value::Int(1)
+            ),
             v.next().unwrap()
         );
         assert_eq!(
-            (&Value::SimpleString("second".to_string()), &Value::Int(2)),
+            (
+                &Value::SimpleString("second".to_string().into()),
+                &Value::Int(2)
+            ),
             v.next().unwrap()
         );
     }
@@ -1799,7 +2254,9 @@ mod tests {
                 .unwrap(),
         );
         #[cfg(not(feature = "num-bigint"))]
-        let expected = Value::BigNumber(b"3492890328409238509324850943850943825024385".to_vec());
+        let expected = Value::BigNumber(Bytes::from_static(
+            b"3492890328409238509324850943850943825024385",
+        ));
         assert_eq!(val, expected);
     }
 
@@ -1808,8 +2265,8 @@ mod tests {
         let val = parse_redis_value(b"~5\r\n+orange\r\n+apple\r\n#t\r\n:100\r\n:999\r\n").unwrap();
         let v = val.as_sequence().unwrap();
         assert!(v.len() >= 5);
-        assert_eq!(Value::SimpleString("orange".to_string()), v[0]);
-        assert_eq!(Value::SimpleString("apple".to_string()), v[1]);
+        assert_eq!(Value::SimpleString("orange".to_string().into()), v[0]);
+        assert_eq!(Value::SimpleString("apple".to_string().into()), v[1]);
         assert_eq!(Value::Boolean(true), v[2]);
         assert_eq!(Value::Int(100), v[3]);
         assert_eq!(Value::Int(999), v[4]);
@@ -1821,9 +2278,12 @@ mod tests {
             .unwrap();
         if let Value::Push { ref kind, ref data } = val {
             assert_eq!(&PushKind::Message, kind);
-            assert_eq!(Value::SimpleString("somechannel".to_string()), data[0]);
             assert_eq!(
-                Value::SimpleString("this is the message".to_string()),
+                Value::SimpleString("somechannel".to_string().into()),
+                data[0]
+            );
+            assert_eq!(
+                Value::SimpleString("this is the message".to_string().into()),
                 data[1]
             );
         } else {

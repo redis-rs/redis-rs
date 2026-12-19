@@ -1324,14 +1324,14 @@ mod cluster {
             result,
             Value::Map(vec![
                 (
-                    Value::BulkString(format!("{name}:6381").into_bytes()),
+                    Value::BulkString(format!("{name}:6381").into_bytes().into()),
                     parse_redis_value(
                         b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
                     )
                     .unwrap()
                 ),
                 (
-                    Value::BulkString(format!("{name}:6379").into_bytes()),
+                    Value::BulkString(format!("{name}:6379").into_bytes().into()),
                     Value::Okay
                 ),
             ])
