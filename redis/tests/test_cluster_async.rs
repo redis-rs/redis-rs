@@ -1267,6 +1267,121 @@ mod cluster_async {
         assert_eq!(connection_count_clone.load(Ordering::Relaxed), 6);
     }
 
+    #[rstest]
+    #[case::command("by_address_command_miss", false)]
+    #[case::pipeline("by_address_pipeline_miss", true)]
+    fn test_async_cluster_by_address_miss_skips_seed_recovery(
+        #[case] name: &'static str,
+        #[case] pipeline: bool,
+    ) {
+        let seed_down = Arc::new(AtomicBool::new(false));
+        let seed_pings = Arc::new(AtomicU32::new(0));
+        let slot_queries = Arc::new(AtomicU32::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}:6379")]).retries(0),
+            name,
+            {
+                let seed_down = seed_down.clone();
+                let seed_pings = seed_pings.clone();
+                let slot_queries = slot_queries.clone();
+                move |command, port| {
+                    if seed_down.load(Ordering::SeqCst) {
+                        if port == 6379 && contains_slice(command, b"PING") {
+                            seed_pings.fetch_add(1, Ordering::SeqCst);
+                            return Err(Err(broken_pipe_error()));
+                        }
+                        if contains_slice(command, b"CLUSTER") && contains_slice(command, b"SLOTS")
+                        {
+                            slot_queries.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    respond_startup_two_nodes(name, command)?;
+                    assert_eq!(port, 6380);
+                    assert!(contains_slice(command, b"GET"));
+                    Err(Ok(Value::Int(123)))
+                }
+            },
+        );
+        seed_down.store(true, Ordering::SeqCst);
+
+        let route = |port| SingleNodeRoutingInfo::ByAddress {
+            host: name.into(),
+            port,
+        };
+        let mut get = cmd("GET");
+        get.arg("test");
+        let (error, healthy_reply) = runtime.block_on(async {
+            let error = if pipeline {
+                let mut payload = pipe();
+                payload.add_command(get.clone());
+                connection
+                    .route_pipeline(payload, 0, 1, route(6381))
+                    .await
+                    .unwrap_err()
+            } else {
+                connection
+                    .route_command(get.clone(), RoutingInfo::SingleNode(route(6381)))
+                    .await
+                    .unwrap_err()
+            };
+            let reply = connection
+                .route_command(get, RoutingInfo::SingleNode(route(6380)))
+                .await;
+            (error, reply)
+        });
+
+        assert_eq!(error.kind(), ErrorKind::ClusterConnectionNotFound);
+        assert_eq!(error.detail(), Some(format!("{name}:6381").as_str()));
+        assert_eq!(seed_pings.load(Ordering::SeqCst), 0);
+        assert_eq!(slot_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(healthy_reply, Ok(Value::Int(123)));
+    }
+
+    #[test]
+    fn test_async_cluster_by_address_recovers_node_in_slot_map() {
+        let name = "by_address_node_in_slot_map";
+        let node_available = Arc::new(AtomicBool::new(false));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}:6379")]).retries(1),
+            name,
+            {
+                let node_available = node_available.clone();
+                move |command, port| {
+                    if port == 6380 && !node_available.load(Ordering::SeqCst) {
+                        return Err(Err(broken_pipe_error()));
+                    }
+                    respond_startup_two_nodes(name, command)?;
+                    assert_eq!(port, 6380);
+                    assert!(contains_slice(command, b"GET"));
+                    Err(Ok(Value::Int(123)))
+                }
+            },
+        );
+        // The slot map includes 6380, but its connection failed during startup.
+        node_available.store(true, Ordering::SeqCst);
+
+        let mut get = cmd("GET");
+        get.arg("foo");
+        let reply = runtime.block_on(connection.route_command(
+            get,
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                host: name.into(),
+                port: 6380,
+            }),
+        ));
+        assert_eq!(reply, Ok(Value::Int(123)));
+    }
+
     #[test]
     fn test_async_cluster_ask_redirect() {
         let name = "test_async_cluster_ask_redirect";
