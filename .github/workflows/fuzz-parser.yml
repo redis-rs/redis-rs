@@ -50,18 +50,61 @@ jobs:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           key: ${{ matrix.config.target }}
 
-      - name: Install cargo-afl
-        # Keep the version in sync with the `afl` dependency in Cargo.lock.
-        #
-        # `--force`: rust-cache restores `cargo-afl` into `~/.cargo/bin` but not the extracted crate
-        # sources, and `cargo afl config --build` builds AFL++ from the sources bundled in them.
-        # Reinstalling extracts them again.
+      # cargo-afl must match the `afl` dependency in Cargo.lock, whose version also pins the bundled
+      # AFL++. The AFL++ that `cargo afl config --build` builds is specific to the rustc version.
+      - name: Find the AFL and rustc versions
+        id: versions
         run: |
-          cargo install cargo-afl --locked --version 0.18.2 --force
+          afl=$(awk '$0 == "name = \"afl\"" { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
+          if [ -z "$afl" ]; then
+            echo "::error::No afl dependency in Cargo.lock"
+            exit 1
+          fi
+          echo "afl=$afl" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc -vV | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+
+      # Restore cargo-afl and the AFL++ it built, instead of compiling both on every run. Keyed on
+      # the AFL version with no fallback, so bumping it starts from a clean cache. Runs after
+      # rust-cache, so its `cargo-afl` replaces any that rust-cache restored into `~/.cargo/bin`.
+      - name: Cache cargo-afl and AFL++
+        id: afl-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-afl
+            ~/.local/share/afl.rs
+          key: afl-${{ steps.versions.outputs.afl }}-${{ runner.os }}-rustc-${{ steps.versions.outputs.rustc }}
+
+      - name: Install cargo-afl
+        if: steps.afl-cache.outputs.cache-hit != 'true'
+        # `--force`: rust-cache may have restored another `cargo-afl` into `~/.cargo/bin`, without the
+        # extracted crate sources that `cargo afl config --build` builds AFL++ from.
+        run: |
+          cargo install cargo-afl --locked --version ${{ steps.versions.outputs.afl }} --force
           cargo afl config --build --force
+
+      # Diagnostics: every seed "crashing" has only been seen when rust-cache restored `target/`
+      # with an exact key match. Record what was restored and which AFL++ runtime is installed.
+      - name: Show the restored cache and the AFL++ runtime
+        run: |
+          echo "rust-cache exact match: ${{ steps.rust-cache.outputs.cache-hit }}"
+          echo "cargo-afl cache hit: ${{ steps.afl-cache.outputs.cache-hit }}"
+          cargo afl --version
+          echo "--- AFL++ runtime files"
+          find ~/.local/share/afl.rs -type f \( -name '*.a' -o -name '*.o' -o -name '*.so' \) \
+            -exec ls -l --time-style=full-iso {} \; -exec sha256sum {} \; || true
+          echo "--- afl crate build scripts restored into target/"
+          for d in target/debug/build/afl-*; do
+            [ -d "$d" ] || continue
+            ls -ld --time-style=full-iso "$d"
+            [ -f "$d/output" ] && cat "$d/output"
+          done
+          echo "--- afl crate fingerprints"
+          ls -l --time-style=full-iso target/debug/.fingerprint | grep -E ' afl-' || true
 
       - name: Generate the codec corpus
         if: matrix.config.target == 'fuzz-codec'
@@ -69,10 +112,39 @@ jobs:
 
       - name: Build ${{ matrix.config.target }}
         working-directory: afl/parser
-        run: cargo afl build --locked --bin ${{ matrix.config.target }}
+        run: cargo afl build --locked --bin ${{ matrix.config.target }} -v
+
+      # Diagnostics: run the instrumented binary on each seed, first on its own, then the way
+      # afl-fuzz does (fork server, shared memory) through afl-showmap. Prints the target's own
+      # output, so a panic or abort shows its message. Never fails the job.
+      - name: Run the seeds outside afl-fuzz
+        working-directory: afl/parser
+        run: |
+          bin=../../target/debug/${{ matrix.config.target }}
+          failed=0
+          for f in ${{ matrix.config.corpus }}/*; do
+            status=0
+            out=$("$bin" < "$f" 2>&1) || status=$?
+            if [ "$status" -ne 0 ]; then
+              failed=$((failed + 1))
+              if [ "$failed" -le 3 ]; then
+                echo "::warning::$f fails when run directly (exit $status)"
+                echo "$out" | tail -40
+              fi
+            fi
+          done
+          echo "$failed seeds fail when run directly"
+          for f in $(ls ${{ matrix.config.corpus }}/* | head -3); do
+            echo "--- afl-showmap $f"
+            AFL_DEBUG=1 cargo afl showmap -t 1000 -o /dev/null -- "$bin" < "$f" 2>&1 | tail -40 || true
+          done
+
 
       - name: Fuzz ${{ matrix.config.target }} for 15 minutes
         working-directory: afl/parser
+        env:
+          # Show the target's output, so a crash prints its panic message in the log.
+          AFL_DEBUG_CHILD: 1
         # `-t 1000`: an input taking over a second is a real hang, not runner noise.
         run: >-
           cargo afl fuzz -V 900 -t 1000
@@ -90,9 +162,15 @@ jobs:
             exit 1
           fi
 
+      # upload-artifact rejects the colons in AFL++'s file names, so upload them as an archive.
+      - name: Archive findings
+        if: failure()
+        working-directory: afl/parser
+        run: tar -czf afl-findings.tar.gz out/default || true
+
       - name: Upload findings
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: afl-${{ matrix.config.target }}
-          path: afl/parser/out/default
+          path: afl/parser/afl-findings.tar.gz
