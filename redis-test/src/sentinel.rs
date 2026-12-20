@@ -219,10 +219,10 @@ const SENTINEL_INFO_PERIOD_MS: u64 = 500;
 ///
 /// `SENTINEL DEBUG` is only available from Redis 7.0, so on older servers this logs the
 /// error and keeps the default period.
-fn reduce_sentinel_info_period(sentinels: &[RedisServer]) {
+fn reduce_sentinel_info_period(sentinels: &mut [RedisServer]) {
     for sentinel in sentinels {
         let mut conn = connect_with_retries(sentinel)
-            .unwrap_or_else(|| panic!("failed to connect to sentinel {}", sentinel.addr));
+            .unwrap_or_else(|err| panic!("failed to connect to sentinel {}: {err}", sentinel.addr));
         let result: RedisResult<()> = redis::cmd("SENTINEL")
             .arg("DEBUG")
             .arg("info-period")
@@ -234,16 +234,15 @@ fn reduce_sentinel_info_period(sentinels: &[RedisServer]) {
     }
 }
 
-/// Connects to `server`, retrying for up to 5s while the process is still starting.
-fn connect_with_retries(server: &RedisServer) -> Option<redis::Connection> {
+/// Connects to `server`, retrying while the process is still starting.
+fn connect_with_retries(server: &mut RedisServer) -> Result<redis::Connection, String> {
     let client = Client::open(server.connection_info()).unwrap();
-    for _ in 0..200 {
-        if let Ok(conn) = client.get_connection() {
-            return Some(conn);
-        }
-        sleep(Duration::from_millis(25));
-    }
-    None
+    server.wait_for_connection(
+        &client,
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        |_| true,
+    )
 }
 
 #[non_exhaustive]
@@ -362,7 +361,7 @@ fn wait_for_replicas_to_sync(cluster: &RedisSentinelCluster, masters: u16) {
 /// only from the master's periodic `INFO` reply, so a test could otherwise start while a
 /// sentinel knows only some of the replicas.
 fn wait_for_sentinels_to_discover_replicas(
-    cluster: &RedisSentinelCluster,
+    cluster: &mut RedisSentinelCluster,
     masters: u16,
     replicas_per_master: u16,
 ) {
@@ -370,9 +369,11 @@ fn wait_for_sentinels_to_discover_replicas(
     // `reduce_sentinel_info_period` has no effect.
     const TIMEOUT: Duration = Duration::from_secs(15);
 
-    for sentinel in &cluster.sentinel_servers {
+    for index in 0..cluster.sentinel_servers.len() {
+        let sentinel = &mut cluster.sentinel_servers[index];
         let mut conn = connect_with_retries(sentinel)
-            .unwrap_or_else(|| panic!("failed to connect to sentinel {}", sentinel.addr));
+            .unwrap_or_else(|err| panic!("failed to connect to sentinel {}: {err}", sentinel.addr));
+        let sentinel_addr = &cluster.sentinel_servers[index].addr;
 
         for master_index in 0..masters {
             let master_name = format!("master{master_index}");
@@ -405,10 +406,9 @@ fn wait_for_sentinels_to_discover_replicas(
                 if healthy_replicas > replicas_per_master as usize || start.elapsed() > TIMEOUT {
                     cluster.log_sentinel_state_via_cli(&master_name);
                     panic!(
-                        "sentinel {} didn't discover exactly {replicas_per_master} healthy \
+                        "sentinel {sentinel_addr} didn't discover exactly {replicas_per_master} healthy \
                          replicas of {master_name} (found {healthy_replicas}), last reply: \
-                         {result:?}",
-                        sentinel.addr
+                         {result:?}"
                     );
                 }
                 sleep(Duration::from_millis(25));
@@ -543,9 +543,9 @@ impl RedisSentinelCluster {
             folders.push(tempdir);
         }
 
-        reduce_sentinel_info_period(&sentinel_servers);
+        reduce_sentinel_info_period(&mut sentinel_servers);
 
-        let cluster = Self {
+        let mut cluster = Self {
             servers,
             sentinel_servers,
             folders,
@@ -553,7 +553,7 @@ impl RedisSentinelCluster {
 
         // Wait for replicas to sync so that the sentinels discover them on the first try
         wait_for_replicas_to_sync(&cluster, masters);
-        wait_for_sentinels_to_discover_replicas(&cluster, masters, replicas_per_master);
+        wait_for_sentinels_to_discover_replicas(&mut cluster, masters, replicas_per_master);
 
         cluster
     }
@@ -575,5 +575,38 @@ impl RedisSentinelCluster {
 impl Drop for RedisSentinelCluster {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "redis-rs-invalid-startup-test-directive")]
+    fn sentinel_startup_reports_an_exited_child() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(config.path(), "redis-rs-invalid-startup-test-directive\n").unwrap();
+        let mut sentinel = RedisServerBuilder::new()
+            .server_type(crate::server::ServerType::Tcp)
+            .config(config.path().to_owned())
+            .refine_and_build(|cmd| {
+                cmd.arg("--sentinel");
+            });
+
+        // Observe the actual exit before exercising Sentinel startup. No sleep or
+        // assertion about how quickly this particular machine starts Redis.
+        let status = sentinel.process.as_mut().unwrap().wait().unwrap();
+        assert!(!status.success());
+
+        reduce_sentinel_info_period(&mut [sentinel]);
+    }
+
+    #[test]
+    fn sentinel_startup_still_discovers_its_replica() {
+        // Construction verifies that the replica is connected and Sentinel
+        // discovered it, beyond merely opening the process's port.
+        let _cluster =
+            RedisSentinelCluster::new_with_server_type(1, 1, 1, crate::server::ServerType::Tcp);
     }
 }
