@@ -93,6 +93,10 @@ impl Client {
     /// If `ClientTlsConfig` ( cert+key pair ) is not provided, then client-side authentication is not enabled.
     /// If `root_cert` is not provided, then system root certificates are used instead.
     ///
+    /// A `root_cert` cannot be combined with an insecure URL (`rediss://...#insecure`), which skips
+    /// server certificate verification. This returns an
+    /// [`InvalidClientConfig`](crate::ErrorKind::InvalidClientConfig) error.
+    ///
     /// # Examples
     ///
     /// ```no_run
