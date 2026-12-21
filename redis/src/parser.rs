@@ -740,6 +740,15 @@ mod aio_support {
             }))
         }
 
+        /// Unchecked, so that tests and fuzzing can trim small buffers.
+        fn with_exact_threshold(threshold: NonZeroUsize) -> Self {
+            Self(Some(Trim {
+                threshold,
+                large_read: false,
+                large_write: false,
+            }))
+        }
+
         fn note_read_buffer(&mut self, buf: &BytesMut) {
             if let Some(trim) = &mut self.0 {
                 trim.large_read |= buf.len() > trim.threshold.get();
@@ -943,6 +952,17 @@ mod aio_support {
         pub(crate) fn with_trim_threshold(threshold: Option<NonZeroUsize>) -> Self {
             Self {
                 trim: TrimCheck::new(threshold),
+                ..Self::default()
+            }
+        }
+
+        /// A codec that trims every buffer that held more than `threshold`
+        /// bytes, for the differential fuzz targets. Unlike
+        /// `with_trim_threshold`, small thresholds are kept as they are.
+        #[doc(hidden)]
+        pub fn trim_above(threshold: NonZeroUsize) -> Self {
+            Self {
+                trim: TrimCheck::with_exact_threshold(threshold),
                 ..Self::default()
             }
         }
@@ -1591,17 +1611,12 @@ mod tests {
     }
 
     /// Decodes `wire` split into reads of the given sizes, finishing with
-    /// `decode_eof`. With `combine_only`, the fast path is never used.
+    /// `decode_eof`.
     #[cfg(feature = "aio")]
-    fn decode_in_reads(wire: &[u8], reads: &[usize], combine_only: bool) -> Decoded {
+    fn decode_in_reads(mut codec: ValueCodec, wire: &[u8], reads: &[usize]) -> Decoded {
         use bytes::BytesMut;
         use tokio_util::codec::Decoder;
 
-        let mut codec = if combine_only {
-            ValueCodec::combine_only()
-        } else {
-            ValueCodec::default()
-        };
         let mut buf = BytesMut::new();
         let mut out = Decoded {
             values: Vec::new(),
@@ -1657,6 +1672,8 @@ mod tests {
     #[cfg(feature = "aio")]
     #[test]
     fn codec_never_diverges_from_combine_fuzz() {
+        // Also checks that trimming the buffer whenever it drains changes
+        // nothing that is decoded.
         fn prop(frames: Vec<RespishBytes>, reads: Vec<u8>) -> bool {
             let wire: Vec<u8> = frames.iter().take(4).flat_map(|f| f.0.clone()).collect();
             let reads: Vec<usize> = reads.iter().map(|&n| usize::from(n % 32) + 1).collect();
@@ -1665,10 +1682,19 @@ mod tests {
             } else {
                 reads
             };
-            let got = decode_in_reads(&wire, &reads, false);
-            let same_reads = decode_in_reads(&wire, &reads, true);
-            let one_read = decode_in_reads(&wire, &[usize::MAX], true);
+            let got = decode_in_reads(ValueCodec::default(), &wire, &reads);
+            let same_reads = decode_in_reads(ValueCodec::combine_only(), &wire, &reads);
+            let one_read = decode_in_reads(ValueCodec::combine_only(), &wire, &[usize::MAX]);
+            let trimmed = decode_in_reads(
+                ValueCodec::trim_above(std::num::NonZeroUsize::MIN),
+                &wire,
+                &reads,
+            );
             let results = |d: &Decoded| format!("{:?}", (&d.values, d.failed));
+            assert!(
+                results(&got) == results(&trimmed) && got.calls == trimmed.calls,
+                "{wire:?} in reads of {reads:?}: codec {got:?}, trimming codec {trimmed:?}"
+            );
             assert!(
                 results(&got) == results(&same_reads) || results(&got) == results(&one_read),
                 "{wire:?} in reads of {reads:?}: codec {got:?}, combine {same_reads:?}, \
@@ -1706,8 +1732,8 @@ mod tests {
                 .chain([vec![1, 2], vec![2, 1], vec![3, 1, 4], vec![5, 2]])
                 .collect();
             for reads in splits {
-                let got = decode_in_reads(wire, &reads, false);
-                let want = decode_in_reads(wire, &reads, true);
+                let got = decode_in_reads(ValueCodec::default(), wire, &reads);
+                let want = decode_in_reads(ValueCodec::combine_only(), wire, &reads);
                 assert!(!want.failed, "{wire:?}");
                 assert_eq!(got.calls, want.calls, "{wire:?} in reads of {reads:?}");
                 assert_eq!(got.values, want.values, "{wire:?} in reads of {reads:?}");
