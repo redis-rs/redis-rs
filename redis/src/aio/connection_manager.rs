@@ -326,8 +326,10 @@ struct Internals {
 ///   or to a `RedisError`
 /// - All commands that are issued after the reconnect process has been
 ///   initiated, will have to await the connection future.
-/// - If reconnecting fails, all pending commands will be failed as well. A
-///   new reconnection attempt will be triggered if the error is an I/O error.
+/// - If reconnecting fails, all pending commands fail with that error. When a
+///   command observes a failed connection future (whatever the kind of error),
+///   it triggers a new reconnection attempt in the background and returns the
+///   existing error.
 /// - If the connection manager uses RESP3 connection,it actively listens to updates from the
 ///   server, and so it will cause the manager to reconnect after a disconnection, even if the manager was unused at
 ///   the time of the disconnect.
@@ -359,14 +361,12 @@ macro_rules! reconnect_if_dropped {
     };
 }
 
-/// Handle a connection result. If there's an I/O error, reconnect.
-/// Propagate any error.
-macro_rules! reconnect_if_io_error {
+/// Handle a connection result. Any error means there is no connection, so reconnect.
+/// Propagate the error.
+macro_rules! reconnect_if_connection_failed {
     ($self:expr, $result:expr, $current:expr) => {
         if let Err(e) = $result {
-            if e.is_io_error() {
-                Self::reconnect(Arc::downgrade(&$self.0), $current);
-            }
+            Self::reconnect(Arc::downgrade(&$self.0), $current);
             return Err(e);
         }
     };
@@ -648,7 +648,7 @@ impl ConnectionManager {
         // Clone connection to avoid having to lock the ArcSwap in write mode
         let guard = self.0.connection.load();
         let connection_result = (**guard).clone().await;
-        reconnect_if_io_error!(self, connection_result, guard);
+        reconnect_if_connection_failed!(self, connection_result, guard);
         let result = connection_result?.send_packed_command(cmd).await;
         reconnect_if_dropped!(self, &result, guard);
         result
@@ -666,7 +666,7 @@ impl ConnectionManager {
         // Clone shared connection future to avoid having to lock the ArcSwap in write mode
         let guard = self.0.connection.load();
         let connection_result = (**guard).clone().await;
-        reconnect_if_io_error!(self, connection_result, guard);
+        reconnect_if_connection_failed!(self, connection_result, guard);
         let result = connection_result?
             .send_packed_commands(cmd, offset, count)
             .await;

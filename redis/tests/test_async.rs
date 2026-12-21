@@ -2551,6 +2551,43 @@ mod basic_async {
         }
 
         #[async_test]
+        async fn test_lazy_connection_manager_reconnects_after_non_io_connection_error() {
+            let ctx = TestContext::default();
+
+            // The user doesn't exist yet, so connecting fails with a non-I/O error.
+            let connection_info = ctx.server.connection_info().set_redis_settings(
+                redis_settings()
+                    .set_username("manager_user")
+                    .set_password("password"),
+            );
+            let client = redis::Client::open(connection_info).unwrap();
+            let config = redis::aio::ConnectionManagerConfig::new().set_number_of_retries(0);
+            let mut manager = client.get_connection_manager_lazy(config).unwrap();
+
+            let err = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+            assert!(!err.is_io_error(), "{err}");
+
+            let mut admin = ctx.async_connection().await.unwrap();
+            cmd("ACL")
+                .arg("SETUSER")
+                .arg("manager_user")
+                .arg("on")
+                .arg(">password")
+                .arg("+@all")
+                .exec_async(&mut admin)
+                .await
+                .unwrap();
+
+            for _ in 0..5 {
+                if cmd("PING").exec_async(&mut manager).await.is_ok() {
+                    return;
+                }
+                sleep(Duration::from_millis(10).into()).await;
+            }
+            panic!("Failed to reconnect after a non-I/O connection error");
+        }
+
+        #[async_test]
         async fn test_lazy_connection_manager_can_be_cloned_before_sending() {
             let ctx = TestContext::default();
 
