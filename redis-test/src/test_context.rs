@@ -182,8 +182,8 @@ impl TestContext {
 
         let millisecond = Duration::from_millis(1);
         let mut con = server
-            .wait_for_connection(&client, Duration::from_secs(100), millisecond, |err| {
-                err.is_connection_refusal()
+            .wait_for_connection(&client, Duration::from_secs(100), |err| {
+                err.is_connection_refusal().then_some(millisecond)
             })
             .unwrap_or_else(|err| panic!("{err}"));
 

@@ -540,25 +540,30 @@ impl RedisServer {
         self.stop_internal(true)
     }
 
-    /// Waits for a client connection using the caller's existing retry policy.
+    /// Waits for a client connection to the server.
+    ///
+    /// See [`Self::wait_until_ready`] for how `retry_after` and `timeout` are used.
     pub(crate) fn wait_for_connection(
         &mut self,
         client: &redis::Client,
         timeout: Duration,
-        interval: Duration,
-        should_retry: impl Fn(&redis::RedisError) -> bool,
+        retry_after: impl Fn(&redis::RedisError) -> Option<Duration>,
     ) -> Result<redis::Connection, String> {
-        self.wait_until_ready(timeout, interval, || client.get_connection(), should_retry)
+        self.wait_until_ready(timeout, || client.get_connection(), retry_after)
     }
 
-    /// Polls a caller-defined startup check while the spawned process is alive.
+    /// Polls `probe` until it succeeds, for as long as the spawned process is alive.
+    ///
+    /// When `probe` fails, `retry_after` decides what happens next: `Some(interval)` sleeps for
+    /// `interval` and probes again, `None` gives up. Probing also stops once `timeout` has passed
+    /// or the process has exited.
+    ///
     /// A failed wait stops the process and includes its diagnostics in the error.
     pub(crate) fn wait_until_ready<T, E: std::fmt::Display>(
         &mut self,
         timeout: Duration,
-        interval: Duration,
         mut probe: impl FnMut() -> Result<T, E>,
-        should_retry: impl Fn(&E) -> bool,
+        retry_after: impl Fn(&E) -> Option<Duration>,
     ) -> Result<T, String> {
         let started = Instant::now();
         let reason = loop {
@@ -573,13 +578,15 @@ impl RedisServer {
                     }
                     break "Redis process exited before it was ready".to_owned();
                 }
-                Err(err) if !should_retry(&err) => {
-                    break format!("Redis readiness check failed: {err}");
-                }
-                Err(err) if started.elapsed() >= timeout => {
-                    break format!("Timed out waiting for Redis to become ready: {err}");
-                }
-                Err(_) => sleep(interval.min(timeout.saturating_sub(started.elapsed()))),
+                Err(err) => match retry_after(&err) {
+                    None => break format!("Redis readiness check failed: {err}"),
+                    Some(_) if started.elapsed() >= timeout => {
+                        break format!("Timed out waiting for Redis to become ready: {err}");
+                    }
+                    Some(interval) => {
+                        sleep(interval.min(timeout.saturating_sub(started.elapsed())));
+                    }
+                },
             }
         };
         let process_info = self.stop_with_info();

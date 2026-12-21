@@ -178,13 +178,12 @@ fn wait_for_node_port(server: &mut RedisServer) -> Result<(), String> {
     let addr = server.addr.to_string();
     server.wait_until_ready(
         Duration::from_secs(10),
-        Duration::from_millis(50),
         || {
             port_in_use(&addr)
                 .then_some(())
                 .ok_or("node port is not listening")
         },
-        |_| true,
+        |_| Some(Duration::from_millis(50)),
     )
 }
 
