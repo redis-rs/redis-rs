@@ -38,14 +38,14 @@ implements the `FromRedisValue` trait.
 ```rust
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> redis::RedisResult<Option<isize>> {
+fn fetch_an_integer() -> redis::RedisResult<isize> {
     // connect to redis
     let client = redis::Client::open("redis://127.0.0.1/")?;
     let mut con = client.get_connection()?;
     // `set` returns a `()`, so we don't need to specify the return type manually unlike in the next example.
     con.set("my_key", 42)?;
-    // `get_int` returns Option<isize>, as the key may not be found.
-    con.get_int("my_key")
+    // `get_int` returns Result<Option<isize>>, as the key may not be found, or some error may occur.
+    Ok(con.get_int("my_key").unwrap().unwrap())
 }
 ```
 
@@ -214,12 +214,13 @@ you can specify multiple.
 use redis::cluster::ClusterClient;
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> Option<String> {
+fn fetch_an_integer() -> String {
     let nodes = vec!["redis://127.0.0.1/"];
     let client = ClusterClient::new(nodes).unwrap();
     let mut connection = client.get_connection().unwrap();
     connection.set("test", "test_data").unwrap();
-    return connection.get("test").unwrap();
+    let rv = connection.get("test").unwrap().unwrap();
+    return rv;
 }
 ```
 
@@ -232,12 +233,13 @@ with your preferred async runtime, e.g.:
 use redis::cluster::ClusterClient;
 use redis::AsyncTypedCommands;
 
-async fn fetch_an_integer() -> Option<String> {
+async fn fetch_an_integer() -> String {
     let nodes = vec!["redis://127.0.0.1/"];
     let client = ClusterClient::new(nodes).unwrap();
     let mut connection = client.get_async_connection().await.unwrap();
     connection.set("test", "test_data").await.unwrap();
-    return connection.get("test").await.unwrap();
+    let rv = connection.get("test").await.unwrap().unwrap();
+    return rv;
 }
 ```
 
@@ -247,7 +249,7 @@ Support for the RedisJSON Module can be enabled by specifying "json" as a featur
 
 `redis = { version = "2", features = ["json"] }`
 
-Then the `json` commands are part of the `Commands` and `TypedCommands` traits (and their async variants), like the default commands
+Then the `json` commands are part of the `Commands` and `TypedCommands` traits (and their async variants), like the default commands.
 
 ```rust
 use redis::Client;
@@ -268,8 +270,9 @@ fn set_json_bool<P: ToSingleRedisArg>(key: P, path: P, b: bool) -> RedisResult<b
 ```
 
 To parse the results, you'll need to use `serde_json` (or some other json lib) to deserialize
-the results from the bytes. It will always be a `Vec`, if no results were found at the path it'll
-be an empty `Vec`. If you want to handle deserialization and `Vec` unwrapping automatically,
+the results from the bytes. With a JSONPath path (one starting with `$`), the result is a JSON array, so
+deserialize it into a `Vec`; it is an empty `Vec` if nothing matched the path. A legacy path (like `.`)
+returns the single value instead. If you want to handle deserialization and `Vec` unwrapping automatically,
 you can use the `Json` wrapper from the
 [redis-macros](https://github.com/daniel7grant/redis-macros/#json-wrapper-with-redisjson) crate.
 
