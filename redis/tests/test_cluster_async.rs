@@ -2553,7 +2553,7 @@ mod cluster_async {
 
     #[test]
     fn test_async_cluster_fan_out_and_return_nil_if_no_other_value_was_received() {
-        let name = "test_async_cluster_fan_out_and_return_one_succeeded_response";
+        let name = "test_async_cluster_fan_out_and_return_nil_if_no_other_value_was_received";
         let mut cmd = Cmd::new();
         cmd.arg("RANDOMKEY");
         let MockEnv {
