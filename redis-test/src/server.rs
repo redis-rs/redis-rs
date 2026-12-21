@@ -3,7 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Formatter};
 use std::io::Write;
 use std::path::Path;
-use std::{env, fs, path::PathBuf, process};
+use std::time::{Duration, Instant};
+use std::{env, fs, path::PathBuf, process, thread::sleep};
 
 use crate::utils::{
     CommandMultiArgs, TlsFilePaths, build_keys_and_certs_for_tls, get_random_available_port,
@@ -537,6 +538,59 @@ impl RedisServer {
     /// process information (exit code, ...), which is useful to build error messages.
     pub fn stop_with_info(&mut self) -> String {
         self.stop_internal(true)
+    }
+
+    /// Waits for a client connection to the server.
+    ///
+    /// See [`Self::wait_until_ready`] for how `retry_after` and `timeout` are used.
+    pub(crate) fn wait_for_connection(
+        &mut self,
+        client: &redis::Client,
+        timeout: Duration,
+        retry_after: impl Fn(&redis::RedisError) -> Option<Duration>,
+    ) -> Result<redis::Connection, String> {
+        self.wait_until_ready(timeout, || client.get_connection(), retry_after)
+    }
+
+    /// Polls `probe` until it succeeds, for as long as the spawned process is alive.
+    ///
+    /// When `probe` fails, `retry_after` decides what happens next: `Some(interval)` sleeps for
+    /// `interval` and probes again, `None` gives up. Probing also stops once `timeout` has passed
+    /// or the process has exited.
+    ///
+    /// A failed wait stops the process and includes its diagnostics in the error.
+    pub(crate) fn wait_until_ready<T, E: std::fmt::Display>(
+        &mut self,
+        timeout: Duration,
+        mut probe: impl FnMut() -> Result<T, E>,
+        retry_after: impl Fn(&E) -> Option<Duration>,
+    ) -> Result<T, String> {
+        let started = Instant::now();
+        let reason = loop {
+            if !self.is_alive() {
+                break "Redis process exited before it was ready".to_owned();
+            }
+
+            match probe() {
+                Ok(value) => {
+                    if self.is_alive() {
+                        return Ok(value);
+                    }
+                    break "Redis process exited before it was ready".to_owned();
+                }
+                Err(err) => match retry_after(&err) {
+                    None => break format!("Redis readiness check failed: {err}"),
+                    Some(_) if started.elapsed() >= timeout => {
+                        break format!("Timed out waiting for Redis to become ready: {err}");
+                    }
+                    Some(interval) => {
+                        sleep(interval.min(timeout.saturating_sub(started.elapsed())));
+                    }
+                },
+            }
+        };
+        let process_info = self.stop_with_info();
+        Err(format!("{reason}\n{process_info}"))
     }
 
     /// Check if the server is still running
