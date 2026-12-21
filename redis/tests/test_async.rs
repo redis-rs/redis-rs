@@ -2588,6 +2588,40 @@ mod basic_async {
         }
 
         #[async_test]
+        async fn test_connection_manager_does_not_retry_config_errors() {
+            let ctx = TestContext::default();
+            let config = redis::aio::ConnectionManagerConfig::new()
+                .set_concurrency_limit(0)
+                .set_min_delay(Duration::from_secs(10))
+                .set_number_of_retries(3);
+
+            let start = std::time::Instant::now();
+            let err = ctx
+                .client
+                .get_connection_manager_with_config(config.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "config error should fail immediately without backoff retries (took {:?})",
+                start.elapsed()
+            );
+
+            let mut manager = ctx.client.get_connection_manager_lazy(config).unwrap();
+            let start = std::time::Instant::now();
+            let err1 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+            let err2 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+            assert_eq!(err1.kind(), redis::ErrorKind::InvalidClientConfig);
+            assert_eq!(err2.kind(), redis::ErrorKind::InvalidClientConfig);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "lazy manager should not retry config errors (took {:?})",
+                start.elapsed()
+            );
+        }
+
+        #[async_test]
         async fn test_lazy_connection_manager_can_be_cloned_before_sending() {
             let ctx = TestContext::default();
 
