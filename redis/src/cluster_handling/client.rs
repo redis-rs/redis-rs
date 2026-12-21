@@ -77,7 +77,7 @@ struct BuilderParams {
     #[cfg(feature = "cluster-async")]
     connection_concurrency_limit: Option<usize>,
     #[cfg(feature = "cluster-async")]
-    codec_buffer_trim_threshold: Option<Option<NonZeroUsize>>,
+    codec_buffer_trim_threshold: Option<NonZeroUsize>,
     #[cfg(feature = "cluster-async")]
     write_backpressure_boundary: Option<usize>,
     node_address_map: Option<HashMap<NodeAddress, NodeAddress>>,
@@ -258,7 +258,7 @@ pub(crate) struct ClusterParams {
     #[cfg(feature = "cluster-async")]
     pub(crate) connection_concurrency_limit: Option<usize>,
     #[cfg(feature = "cluster-async")]
-    pub(crate) codec_buffer_trim_threshold: Option<Option<NonZeroUsize>>,
+    pub(crate) codec_buffer_trim_threshold: Option<NonZeroUsize>,
     #[cfg(feature = "cluster-async")]
     pub(crate) write_backpressure_boundary: Option<usize>,
     pub(crate) node_address_map: Option<HashMap<NodeAddress, NodeAddress>>,
@@ -950,7 +950,7 @@ impl ClusterClientBuilder {
     /// See [`crate::AsyncConnectionConfig::set_codec_buffer_trim_threshold`] for details.
     #[cfg(feature = "cluster-async")]
     pub fn codec_buffer_trim_threshold(mut self, threshold: Option<NonZeroUsize>) -> Self {
-        self.builder_params.codec_buffer_trim_threshold = Some(threshold);
+        self.builder_params.codec_buffer_trim_threshold = threshold;
         self
     }
 
@@ -1469,10 +1469,7 @@ mod tests {
             .codec_buffer_trim_threshold(None)
             .build()
             .unwrap();
-        assert_eq!(
-            client.cluster_params.codec_buffer_trim_threshold,
-            Some(None)
-        );
+        assert_eq!(client.cluster_params.codec_buffer_trim_threshold, None);
 
         let client = ClusterClient::builder(["redis://127.0.0.1:6379"])
             .codec_buffer_trim_threshold(std::num::NonZeroUsize::new(128 * 1024))
@@ -1480,7 +1477,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             client.cluster_params.codec_buffer_trim_threshold,
-            Some(std::num::NonZeroUsize::new(128 * 1024))
+            std::num::NonZeroUsize::new(128 * 1024)
         );
     }
 

@@ -195,7 +195,7 @@ pub struct AsyncConnectionConfig {
     pub(crate) dns_resolver: Option<std::sync::Arc<dyn AsyncDNSResolver>>,
     pub(crate) pipeline_buffer_size: Option<usize>,
     pub(crate) concurrency_limit: Option<usize>,
-    /// Buffered read or write size above which a drained codec buffer is replaced.
+    /// See [`AsyncConnectionConfig::set_codec_buffer_trim_threshold`].
     pub(crate) codec_buffer_trim_threshold: Option<NonZeroUsize>,
     /// Flush threshold for the outbound write buffer; see [`AsyncConnectionConfig::set_write_backpressure_boundary`].
     pub(crate) write_backpressure_boundary: Option<usize>,
@@ -259,7 +259,7 @@ impl Default for AsyncConnectionConfig {
             dns_resolver: Default::default(),
             pipeline_buffer_size: None,
             concurrency_limit: None,
-            codec_buffer_trim_threshold: crate::parser::DEFAULT_CODEC_BUFFER_TRIM_THRESHOLD,
+            codec_buffer_trim_threshold: None,
             write_backpressure_boundary: None,
             subscription_tracker: None,
             #[cfg(feature = "token-based-authentication")]
@@ -389,11 +389,14 @@ impl AsyncConnectionConfig {
         self
     }
 
-    /// Sets the size in bytes above which a drained read or write codec buffer is replaced.
+    /// Sets a size in bytes such that a read or write buffer that held more than it is
+    /// replaced once it drains, releasing the old allocation.
     ///
-    /// Trimming is disabled by default (`None`). Pass `Some(threshold)` to enable it.
-    /// A threshold below the 8 KiB replacement capacity is raised to that size.
-    /// The replacement buffer has the same 8 KiB capacity as a new `Framed` connection.
+    /// Without a threshold, a buffer can keep the largest allocation it has needed for as
+    /// long as the connection lives. Replacing it costs an allocation, and growing a buffer
+    /// again for later large commands and replies. A threshold below 8 KiB is raised to 8 KiB.
+    ///
+    /// Disabled (`None`) by default.
     pub fn set_codec_buffer_trim_threshold(mut self, threshold: Option<NonZeroUsize>) -> Self {
         self.codec_buffer_trim_threshold = threshold;
         self

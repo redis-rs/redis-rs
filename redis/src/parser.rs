@@ -713,23 +713,87 @@ mod aio_support {
     use tokio::io::AsyncRead;
     use tokio_util::codec::{Decoder, Encoder};
 
-    /// Buffer trimming is opt-in; retain allocations for reuse unless configured.
-    pub(crate) const DEFAULT_CODEC_BUFFER_TRIM_THRESHOLD: Option<NonZeroUsize> = None;
+    /// The capacity `Framed` starts its buffers with, given to a buffer that replaces a trimmed one.
     pub(crate) const REPLACEMENT_CODEC_BUFFER: usize = 8 * 1024;
+
+    #[derive(Debug, Default)]
+    pub(crate) struct TrimCheck(Option<Trim>);
+
+    #[derive(Debug)]
+    struct Trim {
+        threshold: NonZeroUsize,
+        // The read buffer held more than `threshold` bytes.
+        large_read: bool,
+        // The write buffer held more than `threshold` bytes; `Framed` advances past written bytes,
+        // which hides the allocation from `capacity()`, so this is the only record of it.
+        large_write: bool,
+    }
+
+    impl TrimCheck {
+        /// A threshold below `REPLACEMENT_CODEC_BUFFER` is raised to it, since
+        /// replacing a buffer that small would gain nothing.
+        pub(crate) fn new(threshold: Option<NonZeroUsize>) -> Self {
+            Self(threshold.map(|threshold| Trim {
+                threshold: threshold.max(NonZeroUsize::new(REPLACEMENT_CODEC_BUFFER).unwrap()),
+                large_read: false,
+                large_write: false,
+            }))
+        }
+
+        fn note_read_buffer(&mut self, buf: &BytesMut) {
+            if let Some(trim) = &mut self.0 {
+                trim.large_read |= buf.len() > trim.threshold.get();
+            }
+        }
+
+        fn trim_read_buffer(&mut self, buf: &mut BytesMut) {
+            if let Some(trim) = &mut self.0
+                && trim.large_read
+                && buf.is_empty()
+            {
+                trim.large_read = false;
+                *buf = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            }
+        }
+
+        fn note_write_buffer(&mut self, buf: &BytesMut) {
+            if let Some(trim) = &mut self.0 {
+                trim.large_write |= buf.len() > trim.threshold.get();
+            }
+        }
+
+        /// The write buffer was replaced with a new allocation by other means.
+        fn forget_write_buffer(&mut self) {
+            if let Some(trim) = &mut self.0 {
+                trim.large_write = false;
+            }
+        }
+
+        /// Takes a flag rather than the buffer because `Framed` lends out its codec and its write
+        /// buffer separately.
+        pub(crate) fn replace_drained_write(&mut self, drained: bool) -> Option<BytesMut> {
+            match &mut self.0 {
+                Some(trim) if drained && trim.large_write => {
+                    trim.large_write = false;
+                    Some(BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER))
+                }
+                _ => None,
+            }
+        }
+    }
 
     /// Decodes Redis replies out of an async byte stream.
     ///
     /// Harness-visible through the `doc(hidden)` re-export in `lib.rs`, for
     /// the codec microbenchmarks and the differential fuzz targets in
     /// `afl/parser`, which also use `ValueCodec::combine_only`.
+    #[derive(Default)]
     pub struct ValueCodec {
         state: AnySendSyncPartialState,
         pub(super) mode: Mode,
         // Never use the fast path. See `combine_only`.
         combine_only: bool,
-        trim_threshold: Option<NonZeroUsize>,
-        large_read_buffer: bool,
-        large_write_buffer: bool,
+        pub(crate) trim: TrimCheck,
     }
 
     /// Which decoder the next reply goes to.
@@ -865,12 +929,6 @@ mod aio_support {
         }
     }
 
-    impl Default for ValueCodec {
-        fn default() -> Self {
-            Self::with_trim_threshold(DEFAULT_CODEC_BUFFER_TRIM_THRESHOLD)
-        }
-    }
-
     impl ValueCodec {
         /// A codec that decodes everything with `combine`, as the reference
         /// for differential fuzzing of the fast path.
@@ -883,16 +941,9 @@ mod aio_support {
         }
 
         pub(crate) fn with_trim_threshold(threshold: Option<NonZeroUsize>) -> Self {
-            let trim_threshold = threshold.map(|threshold| {
-                NonZeroUsize::new(threshold.get().max(REPLACEMENT_CODEC_BUFFER)).unwrap()
-            });
             Self {
-                state: AnySendSyncPartialState::default(),
-                mode: Mode::default(),
-                combine_only: false,
-                trim_threshold,
-                large_read_buffer: false,
-                large_write_buffer: false,
+                trim: TrimCheck::new(threshold),
+                ..Self::default()
             }
         }
 
@@ -986,20 +1037,10 @@ mod aio_support {
             bytes: &mut BytesMut,
             eof: bool,
         ) -> RedisResult<Option<Value>> {
-            if let Some(threshold) = self.trim_threshold {
-                self.large_read_buffer |= bytes.len() > threshold.get();
-            }
+            self.trim.note_read_buffer(bytes);
             let result = self.decode_stream(bytes, eof);
-            if bytes.is_empty() && self.large_read_buffer {
-                *bytes = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
-                self.large_read_buffer = false;
-            }
+            self.trim.trim_read_buffer(bytes);
             result
-        }
-
-        /// Called before encoding a new request into a drained write buffer.
-        pub(crate) fn take_large_write_buffer(&mut self) -> bool {
-            std::mem::take(&mut self.large_write_buffer)
         }
     }
 
@@ -1012,20 +1053,17 @@ mod aio_support {
     impl Encoder<Vec<u8>> for ValueCodec {
         type Error = RedisError;
         fn encode(&mut self, item: Vec<u8>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-            // Framed may have consumed the buffer with `advance`, making its
-            // reported capacity small while it still owns the large allocation.
-            if let Some(threshold) = self.trim_threshold {
-                if dst.is_empty() && self.take_large_write_buffer() {
-                    *dst = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
-                }
-                self.large_write_buffer |= dst.len().saturating_add(item.len()) > threshold.get();
-            }
             if dst.is_empty() && item.len() >= MIN_LEN_TO_REUSE {
                 // This takes over the allocation of `item`, without copying it.
                 *dst = Bytes::from(item).into();
+                self.trim.forget_write_buffer();
             } else {
+                if let Some(fresh) = self.trim.replace_drained_write(dst.is_empty()) {
+                    *dst = fresh;
+                }
                 dst.extend_from_slice(&item);
             }
+            self.trim.note_write_buffer(dst);
             Ok(())
         }
     }
@@ -1743,187 +1781,129 @@ mod tests {
     }
 
     #[cfg(feature = "aio")]
-    #[test]
-    fn codec_releases_large_drained_read_buffer() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Decoder;
+    mod trim {
+        use super::*;
+        use bytes::{Buf, BytesMut};
+        use rstest::rstest;
+        use std::num::NonZeroUsize;
+        use tokio_util::codec::{Decoder, Encoder};
 
-        let mut codec = ValueCodec::with_trim_threshold(std::num::NonZeroUsize::new(64 * 1024));
-        let payload = vec![b'x'; 512 * 1024];
-        let mut bytes = BytesMut::from(format!("${}\r\n", payload.len()).as_bytes());
-        bytes.extend_from_slice(&payload[..payload.len() / 2]);
-        assert_eq!(codec.decode(&mut bytes).unwrap(), None);
-        bytes.extend_from_slice(&payload[payload.len() / 2..]);
-        bytes.extend_from_slice(b"\r\n");
-        bytes.extend_from_slice(b"+OK\r\n");
+        const THRESHOLD: usize = 64 * 1024;
+        const LARGE: usize = 512 * 1024;
 
-        assert_eq!(
-            codec.decode(&mut bytes).unwrap(),
-            Some(Value::BulkString(payload))
-        );
-        assert_eq!(&bytes[..], b"+OK\r\n");
-        assert_eq!(codec.decode(&mut bytes).unwrap(), Some(Value::Okay));
-        assert!(bytes.is_empty());
-        bytes.reserve(8 * 1024); // what Framed does before the next socket read
-        assert!(
-            bytes.capacity() <= 64 * 1024,
-            "read buffer retained {} bytes",
-            bytes.capacity()
-        );
-    }
-
-    #[cfg(feature = "aio")]
-    #[test]
-    fn codec_releases_large_drained_write_buffer_before_reuse() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Encoder;
-
-        let mut codec = ValueCodec::with_trim_threshold(std::num::NonZeroUsize::new(64 * 1024));
-        let mut bytes = BytesMut::new();
-        codec.encode(vec![b'x'; 512 * 1024], &mut bytes).unwrap();
-        bytes.clear(); // a completed transport flush
-        codec.encode(b"PING".to_vec(), &mut bytes).unwrap();
-
-        assert_eq!(&bytes[..], b"PING");
-        assert!(
-            bytes.capacity() <= 64 * 1024,
-            "write buffer retained {} bytes",
-            bytes.capacity()
-        );
-    }
-
-    #[cfg(feature = "aio")]
-    #[test]
-    fn codec_can_disable_buffer_trimming() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Encoder;
-
-        for mut codec in [ValueCodec::default(), ValueCodec::with_trim_threshold(None)] {
-            let mut bytes = BytesMut::with_capacity(128 * 1024);
-            codec.encode(vec![b'x'; 100 * 1024], &mut bytes).unwrap();
-            bytes.clear();
-            let retained = bytes.capacity();
-            assert!(retained >= 100 * 1024);
-            codec.encode(b"PING".to_vec(), &mut bytes).unwrap();
-
-            assert_eq!(bytes.capacity(), retained);
-            assert_eq!(&bytes[..], b"PING");
+        fn trimming() -> ValueCodec {
+            ValueCodec::with_trim_threshold(NonZeroUsize::new(THRESHOLD))
         }
-    }
 
-    #[cfg(feature = "aio")]
-    #[test]
-    fn codec_can_disable_read_buffer_trimming() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Decoder;
-
-        for mut codec in [ValueCodec::default(), ValueCodec::with_trim_threshold(None)] {
-            let payload = vec![b'x'; 100 * 1024];
-            let mut bytes = BytesMut::with_capacity(128 * 1024);
-            bytes.extend_from_slice(format!("${}\r\n", payload.len()).as_bytes());
-            bytes.extend_from_slice(&payload);
-            bytes.extend_from_slice(b"\r\n");
-            let allocation_start = bytes.as_ptr();
-            let consumed = bytes.len();
-            assert_eq!(
-                codec.decode(&mut bytes).unwrap(),
-                Some(Value::BulkString(payload))
-            );
-            assert!(bytes.is_empty());
-            assert_eq!(bytes.as_ptr(), allocation_start.wrapping_add(consumed));
+        fn bulk(len: usize) -> (Vec<u8>, Vec<u8>) {
+            let payload = vec![b'x'; len];
+            let mut wire = format!("${len}\r\n").into_bytes();
+            wire.extend_from_slice(&payload);
+            wire.extend_from_slice(b"\r\n");
+            (wire, payload)
         }
-    }
 
-    #[cfg(feature = "aio")]
-    #[test]
-    fn codec_clamps_small_nonzero_trim_threshold() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Encoder;
-
-        let mut codec = ValueCodec::with_trim_threshold(std::num::NonZeroUsize::new(1));
-        let mut bytes = BytesMut::with_capacity(16 * 1024);
-        codec.encode(vec![b'x'; 4 * 1024], &mut bytes).unwrap();
-        bytes.clear();
-        codec.encode(b"PING".to_vec(), &mut bytes).unwrap();
-
-        assert_eq!(bytes.capacity(), 16 * 1024);
-        assert_eq!(&bytes[..], b"PING");
-
-        bytes.clear();
-        codec.encode(vec![b'x'; 16 * 1024], &mut bytes).unwrap();
-        bytes.clear();
-        codec.encode(Vec::new(), &mut bytes).unwrap();
-        assert_eq!(bytes.capacity(), REPLACEMENT_CODEC_BUFFER);
-    }
-
-    #[cfg(feature = "aio")]
-    #[test]
-    fn codec_trims_at_configured_threshold() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Encoder;
-
-        let mut codec = ValueCodec::with_trim_threshold(std::num::NonZeroUsize::new(256 * 1024));
-        let mut bytes = BytesMut::with_capacity(128 * 1024);
-        codec.encode(vec![b'x'; 100 * 1024], &mut bytes).unwrap();
-        bytes.clear();
-        let retained = bytes.capacity();
-        assert!(retained >= 100 * 1024);
-        codec.encode(b"PING".to_vec(), &mut bytes).unwrap();
-        assert_eq!(bytes.capacity(), retained);
-
-        bytes.clear();
-        codec.encode(vec![b'x'; 300 * 1024], &mut bytes).unwrap();
-        bytes.clear();
-        codec.encode(b"PING".to_vec(), &mut bytes).unwrap();
-        assert!(bytes.capacity() <= REPLACEMENT_CODEC_BUFFER + 4);
-        assert_eq!(&bytes[..], b"PING");
-    }
-
-    #[cfg(feature = "aio")]
-    #[test]
-    fn codec_replacement_read_buffer_keeps_initial_capacity_across_frames() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Decoder;
-
-        let mut codec = ValueCodec::with_trim_threshold(std::num::NonZeroUsize::new(64 * 1024));
-        let mut bytes = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
-        let payload = vec![b'x'; 128 * 1024];
-        let header = format!("${}\r\n", payload.len());
-
-        for _ in 0..3 {
-            bytes.extend_from_slice(b"+OK\r\n");
-            assert_eq!(codec.decode(&mut bytes).unwrap(), Some(Value::Okay));
-            bytes.extend_from_slice(header.as_bytes());
-            bytes.extend_from_slice(&payload[..payload.len() / 2]);
-            assert_eq!(codec.decode(&mut bytes).unwrap(), None);
-            bytes.extend_from_slice(&payload[payload.len() / 2..]);
-            bytes.extend_from_slice(b"\r\n");
-            assert_eq!(
-                codec.decode(&mut bytes).unwrap(),
-                Some(Value::BulkString(payload.clone()))
-            );
-            assert!(bytes.is_empty());
-            assert_eq!(bytes.capacity(), REPLACEMENT_CODEC_BUFFER);
+        /// Decodes a large reply that arrives in two reads, then a small one.
+        /// Returns the read buffer's capacity after the first read.
+        fn decode_large_then_small(codec: &mut ValueCodec, buf: &mut BytesMut) -> usize {
+            let (wire, payload) = bulk(LARGE);
+            buf.extend_from_slice(&wire[..wire.len() / 2]);
+            let grown = buf.capacity();
+            assert_eq!(codec.decode(buf).unwrap(), None);
+            buf.extend_from_slice(&wire[wire.len() / 2..]);
+            buf.extend_from_slice(b"+OK\r\n");
+            assert_eq!(codec.decode(buf).unwrap(), Some(Value::BulkString(payload)));
+            assert_eq!(codec.decode(buf).unwrap(), Some(Value::Okay));
+            assert!(buf.is_empty());
+            grown
         }
-    }
 
-    #[cfg(feature = "aio")]
-    #[test]
-    fn codec_replacement_write_buffer_keeps_initial_capacity_across_frames() {
-        use bytes::BytesMut;
-        use tokio_util::codec::Encoder;
+        /// Encodes `len` bytes and drains them with `advance`, as `Framed` does.
+        fn encode_and_drain(codec: &mut ValueCodec, buf: &mut BytesMut, len: usize) -> usize {
+            codec.encode(vec![b'x'; len], buf).unwrap();
+            let grown = buf.capacity();
+            buf.advance(buf.len());
+            grown
+        }
 
-        let mut codec = ValueCodec::with_trim_threshold(std::num::NonZeroUsize::new(64 * 1024));
-        let mut bytes = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+        #[test]
+        fn drained_read_buffer_is_replaced() {
+            let mut codec = trimming();
+            let mut buf = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            assert!(decode_large_then_small(&mut codec, &mut buf) >= LARGE / 2);
+            assert_eq!(buf.capacity(), REPLACEMENT_CODEC_BUFFER);
+        }
 
-        for _ in 0..3 {
-            codec.encode(b"PING".to_vec(), &mut bytes).unwrap();
-            bytes.clear();
-            codec.encode(vec![b'x'; 128 * 1024], &mut bytes).unwrap();
-            bytes.clear();
-            codec.encode(Vec::new(), &mut bytes).unwrap();
-            assert!(bytes.is_empty());
-            assert_eq!(bytes.capacity(), REPLACEMENT_CODEC_BUFFER);
+        #[rstest]
+        #[case::default(ValueCodec::default())]
+        #[case::none(ValueCodec::with_trim_threshold(None))]
+        fn disabled_trimming_keeps_read_buffer(#[case] mut codec: ValueCodec) {
+            let mut buf = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            let grown = decode_large_then_small(&mut codec, &mut buf);
+            assert!(grown >= LARGE / 2);
+            // What `Framed` does before the next read: an empty buffer is
+            // reset to the start of its allocation.
+            buf.reserve(1);
+            assert!(buf.capacity() >= grown);
+        }
+
+        #[test]
+        fn drained_write_buffer_is_replaced_before_next_command() {
+            let mut codec = trimming();
+            let mut buf = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            assert!(encode_and_drain(&mut codec, &mut buf, LARGE) >= LARGE);
+            codec.encode(b"PING".to_vec(), &mut buf).unwrap();
+            assert_eq!(&buf[..], b"PING");
+            assert_eq!(buf.capacity(), REPLACEMENT_CODEC_BUFFER);
+        }
+
+        #[rstest]
+        #[case::default(ValueCodec::default())]
+        #[case::none(ValueCodec::with_trim_threshold(None))]
+        fn disabled_trimming_keeps_write_buffer(#[case] mut codec: ValueCodec) {
+            let mut buf = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            let grown = encode_and_drain(&mut codec, &mut buf, LARGE);
+            assert!(grown >= LARGE);
+            codec.encode(b"PING".to_vec(), &mut buf).unwrap();
+            assert_eq!(&buf[..], b"PING");
+            assert!(buf.capacity() >= grown - 4);
+        }
+
+        #[test]
+        fn write_buffer_at_or_below_threshold_is_kept() {
+            let mut codec = trimming();
+            let mut buf = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            let grown = encode_and_drain(&mut codec, &mut buf, THRESHOLD);
+            codec.encode(b"PING".to_vec(), &mut buf).unwrap();
+            assert!(buf.capacity() >= grown - 4);
+        }
+
+        #[test]
+        fn small_threshold_is_raised_to_replacement_size() {
+            let mut codec = ValueCodec::with_trim_threshold(NonZeroUsize::new(1));
+            let mut buf = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            encode_and_drain(&mut codec, &mut buf, REPLACEMENT_CODEC_BUFFER);
+            assert!(codec.trim.replace_drained_write(true).is_none());
+            encode_and_drain(&mut codec, &mut buf, REPLACEMENT_CODEC_BUFFER + 1);
+            assert!(codec.trim.replace_drained_write(true).is_some());
+        }
+
+        #[test]
+        fn replaced_buffers_keep_initial_capacity_across_frames() {
+            let mut codec = trimming();
+            let mut read = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            let mut write = BytesMut::with_capacity(REPLACEMENT_CODEC_BUFFER);
+            for _ in 0..5 {
+                decode_large_then_small(&mut codec, &mut read);
+                assert_eq!(read.capacity(), REPLACEMENT_CODEC_BUFFER);
+                read.extend_from_slice(b"+OK\r\n");
+                assert_eq!(codec.decode(&mut read).unwrap(), Some(Value::Okay));
+
+                encode_and_drain(&mut codec, &mut write, LARGE);
+                codec.encode(b"PING".to_vec(), &mut write).unwrap();
+                assert_eq!(write.capacity(), REPLACEMENT_CODEC_BUFFER);
+                write.advance(write.len());
+            }
         }
     }
 
