@@ -172,9 +172,8 @@ impl SubscriptionTracker {
             "SUBSCRIBE",
             self.subscriptions.iter().map(Vec::as_slice),
         );
-        append_subscription_command(
+        append_shard_subscription_commands(
             &mut pipeline,
-            "SSUBSCRIBE",
             self.s_subscriptions.iter().map(Vec::as_slice),
         );
         append_subscription_command(
@@ -220,7 +219,7 @@ impl SubscriptionTracker {
 
         let mut pipeline = crate::pipe();
         append_subscription_command(&mut pipeline, "SUBSCRIBE", channels);
-        append_subscription_command(&mut pipeline, "SSUBSCRIBE", shard_channels);
+        append_shard_subscription_commands(&mut pipeline, shard_channels);
         append_subscription_command(&mut pipeline, "PSUBSCRIBE", patterns);
         pipeline
     }
@@ -259,7 +258,7 @@ impl SubscriptionTracker {
             .map(|(owner, [channels, shard_channels, patterns])| {
                 let mut pipeline = crate::pipe();
                 append_subscription_command(&mut pipeline, "SUBSCRIBE", channels);
-                append_subscription_command(&mut pipeline, "SSUBSCRIBE", shard_channels);
+                append_shard_subscription_commands(&mut pipeline, shard_channels);
                 append_subscription_command(&mut pipeline, "PSUBSCRIBE", patterns);
                 (owner, pipeline)
             })
@@ -281,6 +280,18 @@ fn append_subscription_command<'a>(
     let cmd = pipeline.cmd(command);
     for subscription in subscriptions {
         cmd.arg(subscription);
+    }
+}
+
+/// Appends one `SSUBSCRIBE` for each shard channel. A cluster refuses an `SSUBSCRIBE` whose
+/// channels hash to different slots with `CROSSSLOT`, and a node's shard channels usually do.
+#[cfg(any(feature = "connection-manager", feature = "cluster-async", test))]
+fn append_shard_subscription_commands<'a>(
+    pipeline: &mut Pipeline,
+    shard_channels: impl IntoIterator<Item = &'a [u8]>,
+) {
+    for channel in shard_channels {
+        pipeline.cmd("SSUBSCRIBE").arg(channel);
     }
 }
 
@@ -368,6 +379,43 @@ mod tests {
             "{}",
             String::from_utf8(result.get_packed_pipeline()).unwrap()
         );
+    }
+
+    #[test]
+    fn test_resubscribe_each_shard_channel_on_its_own() {
+        let mut tracker = SubscriptionTracker::default();
+
+        tracker.update_with_cmd(cmd("SSUBSCRIBE").arg("{a}sfoo"));
+        tracker.update_with_cmd(cmd("SSUBSCRIBE").arg("{b}sbar"));
+
+        // The tracker holds its channels in a set, so they come back in either order.
+        let mut expected = pipe();
+        expected
+            .cmd("SSUBSCRIBE")
+            .arg("{a}sfoo")
+            .cmd("SSUBSCRIBE")
+            .arg("{b}sbar");
+        let mut expected_reversed = pipe();
+        expected_reversed
+            .cmd("SSUBSCRIBE")
+            .arg("{b}sbar")
+            .cmd("SSUBSCRIBE")
+            .arg("{a}sfoo");
+        let expected = [
+            expected.get_packed_pipeline(),
+            expected_reversed.get_packed_pipeline(),
+        ];
+
+        let result = tracker.get_subscription_pipeline();
+        assert!(
+            expected.contains(&result.get_packed_pipeline()),
+            "{}",
+            String::from_utf8(result.get_packed_pipeline()).unwrap()
+        );
+        let result = tracker.get_subscription_pipeline_for_owner(&(), |_| Some(()));
+        assert!(expected.contains(&result.get_packed_pipeline()));
+        let result = tracker.get_subscription_pipelines_by(|_| Some(()));
+        assert!(expected.contains(&result[&()].get_packed_pipeline()));
     }
 
     #[test]
