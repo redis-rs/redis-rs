@@ -1007,8 +1007,8 @@ impl ActualConnection {
                                 fail!(e);
                             }
                             (None, None) => {
-                                fail!((
-                                    ErrorKind::InvalidClientConfig,
+                                fail!(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
                                     "could not resolve to any addresses"
                                 ));
                             }
@@ -1065,8 +1065,8 @@ impl ActualConnection {
                                 fail!(e);
                             }
                             (None, None) => {
-                                fail!((
-                                    ErrorKind::InvalidClientConfig,
+                                fail!(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
                                     "could not resolve to any addresses"
                                 ));
                             }
@@ -1116,8 +1116,8 @@ impl ActualConnection {
                                 fail!(e);
                             }
                             (None, None) => {
-                                fail!((
-                                    ErrorKind::InvalidClientConfig,
+                                fail!(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
                                     "could not resolve to any addresses"
                                 ));
                             }
@@ -1558,18 +1558,17 @@ fn check_db_select(value: &Value) -> RedisResult<()> {
         return Ok(());
     };
 
+    // Keep the server's error kind, so callers can tell a database that doesn't exist apart from
+    // other failures.
+    let kind = err.kind().unwrap_or(ServerErrorKind::ResponseError).into();
     match err.details() {
         Some(err_msg) => Err((
-            ServerErrorKind::ResponseError.into(),
+            kind,
             "Redis server refused to switch database",
             err_msg.to_string(),
         )
             .into()),
-        None => Err((
-            ServerErrorKind::ResponseError.into(),
-            "Redis server refused to switch database",
-        )
-            .into()),
+        None => Err((kind, "Redis server refused to switch database").into()),
     }
 }
 

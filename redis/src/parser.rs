@@ -24,9 +24,18 @@ use combine::{
 
 const MAX_RECURSE_DEPTH: usize = 100;
 
+/// The detail of the `ERR` reply to `SELECT` with an index the server doesn't have. Redis and
+/// Valkey use the same text.
+const DB_INDEX_OUT_OF_RANGE: &str = "DB index is out of range";
+
 fn err_parser(line: &str) -> ServerError {
     let mut pieces = line.splitn(2, ' ');
-    let kind = match pieces.next().unwrap() {
+    let code = pieces.next().unwrap();
+    let detail = pieces.next();
+    let kind = match code {
+        "ERR" if detail.is_some_and(|detail| detail.starts_with(DB_INDEX_OUT_OF_RANGE)) => {
+            ServerErrorKind::DbIndexOutOfRange
+        }
         "ERR" => ServerErrorKind::ResponseError,
         "EXECABORT" => ServerErrorKind::ExecAbort,
         "LOADING" => ServerErrorKind::BusyLoading,
@@ -44,11 +53,11 @@ fn err_parser(line: &str) -> ServerError {
         code => {
             return ServerError(Repr::Extension {
                 code: code.into(),
-                detail: pieces.next().map(|str| str.into()),
+                detail: detail.map(|str| str.into()),
             });
         }
     };
-    let detail = pieces.next().map(|str| str.into());
+    let detail = detail.map(|str| str.into());
     ServerError(Repr::Known { kind, detail })
 }
 
@@ -1178,6 +1187,20 @@ mod tests {
         codec.encode(small.clone(), &mut dst).unwrap();
         assert_eq!(dst.as_ptr(), allocation);
         assert_eq!(dst, small);
+    }
+
+    #[test]
+    fn test_err_parser_recognizes_db_index_out_of_range() {
+        let err = err_parser("ERR DB index is out of range");
+        assert_eq!(err.kind(), Some(ServerErrorKind::DbIndexOutOfRange));
+        assert_eq!(err.code(), "ERR");
+        assert_eq!(err.details(), Some("DB index is out of range"));
+
+        // Other `ERR` replies stay generic response errors.
+        let err = err_parser("ERR value is not an integer or out of range");
+        assert_eq!(err.kind(), Some(ServerErrorKind::ResponseError));
+        let err = err_parser("ERR");
+        assert_eq!(err.kind(), Some(ServerErrorKind::ResponseError));
     }
 
     #[test]
