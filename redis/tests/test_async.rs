@@ -2288,6 +2288,26 @@ mod basic_async {
     }
 
     #[async_test]
+    async fn test_select_db_out_of_range() {
+        let ctx = TestContext::default();
+        let redis = redis_settings().set_db(100_000);
+        let connection_info = ctx.server.connection_info().set_redis_settings(redis);
+        let client = redis::Client::open(connection_info).unwrap();
+
+        let err = client
+            .get_multiplexed_async_connection()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.kind(),
+            ServerErrorKind::DbIndexOutOfRange.into(),
+            "{err}"
+        );
+        assert_eq!(err.code(), Some("ERR"));
+    }
+
+    #[async_test]
     async fn test_multiplexed_connection_send_single_disconnect_on_connection_failure() {
         let mut ctx = TestContext::default();
         if !ctx.protocol.supports_resp3() {

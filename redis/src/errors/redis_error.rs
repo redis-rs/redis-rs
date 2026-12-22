@@ -330,6 +330,7 @@ impl RedisError {
                 "Server declined unsubscribe related command in non-subscribed mode"
             }
             ErrorKind::Server(ServerErrorKind::NoPerm) => "",
+            ErrorKind::Server(ServerErrorKind::DbIndexOutOfRange) => "database index out of range",
         }
     }
 

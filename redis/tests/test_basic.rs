@@ -5904,6 +5904,22 @@ mod basic {
     }
 
     #[test]
+    fn test_select_db_out_of_range() {
+        let ctx = TestContext::default();
+        let redis = redis_settings().set_db(100_000);
+        let connection_info = ctx.server.connection_info().set_redis_settings(redis);
+
+        let client = redis::Client::open(connection_info).unwrap();
+        let err = client.get_connection().err().unwrap();
+        assert_eq!(
+            err.kind(),
+            ServerErrorKind::DbIndexOutOfRange.into(),
+            "{err}"
+        );
+        assert_eq!(err.code(), Some("ERR"));
+    }
+
+    #[test]
     fn test_client_getname() {
         let ctx = TestContext::default();
         let mut con = ctx.connection();
