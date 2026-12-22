@@ -201,7 +201,9 @@ pub(crate) fn get_connection_info(
             password: cluster_params.password.clone(),
             username: cluster_params.username.clone(),
             protocol: cluster_params.protocol.unwrap_or_default(),
-            ..Default::default()
+            skip_set_lib_name: cluster_params.skip_set_lib_name,
+            lib_name: cluster_params.lib_name.clone(),
+            lib_ver: cluster_params.lib_ver.clone(),
         },
         tcp_settings: cluster_params.tcp_settings.clone(),
     }
@@ -327,5 +329,32 @@ mod tests {
             }
             _ => panic!("expected Tcp connection addr"),
         }
+    }
+
+    #[test]
+    fn get_connection_info_forwards_lib_info_fields() {
+        let node = NodeAddress::new("10.0.0.1", 6379);
+        let params = ClusterParams {
+            skip_set_lib_name: true,
+            lib_name: Some("my-app".into()),
+            lib_ver: Some("1.2.3".into()),
+            ..Default::default()
+        };
+
+        let info = get_connection_info(&node, &params);
+        assert!(info.redis.skip_set_lib_name());
+        assert_eq!(info.redis.lib_name(), Some("my-app"));
+        assert_eq!(info.redis.lib_ver(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn get_connection_info_defaults_lib_info_fields() {
+        let node = NodeAddress::new("10.0.0.1", 6379);
+        let params = ClusterParams::default();
+
+        let info = get_connection_info(&node, &params);
+        assert!(!info.redis.skip_set_lib_name());
+        assert_eq!(info.redis.lib_name(), None);
+        assert_eq!(info.redis.lib_ver(), None);
     }
 }
