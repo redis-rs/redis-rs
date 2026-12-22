@@ -665,7 +665,7 @@ impl Value {
     }
 
     /// Returns the first server error in the value, including in nested values.
-    fn first_error(&self) -> Option<&ServerError> {
+    pub(crate) fn first_error(&self) -> Option<&ServerError> {
         fn in_pairs(pairs: &[(Value, Value)]) -> Option<&ServerError> {
             pairs
                 .iter()
