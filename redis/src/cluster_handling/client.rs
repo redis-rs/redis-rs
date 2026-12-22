@@ -227,6 +227,9 @@ pub(crate) struct ClusterParams {
     /// database in cluster mode requires a server that supports multiple databases
     /// in cluster mode; otherwise the connection handshake will fail.
     pub(crate) database_id: Option<i64>,
+    pub(crate) skip_set_lib_name: bool,
+    pub(crate) lib_name: Option<ArcStr>,
+    pub(crate) lib_ver: Option<ArcStr>,
     #[cfg(feature = "cluster-async")]
     pub(crate) async_push_sender: Option<Arc<dyn AsyncPushSender>>,
     pub(crate) tcp_settings: TcpSettings,
@@ -260,6 +263,9 @@ impl std::fmt::Debug for ClusterParams {
             response_timeout,
             protocol,
             database_id,
+            skip_set_lib_name,
+            lib_name,
+            lib_ver,
             #[cfg(feature = "cluster-async")]
             async_push_sender,
             tcp_settings,
@@ -290,6 +296,9 @@ impl std::fmt::Debug for ClusterParams {
             .field("response_timeout", response_timeout)
             .field("protocol", protocol)
             .field("database_id", database_id)
+            .field("skip_set_lib_name", skip_set_lib_name)
+            .field("lib_name", lib_name)
+            .field("lib_ver", lib_ver)
             .field("tcp_settings", tcp_settings)
             .field("node_address_map", node_address_map)
             .field("read_routing_factory", &set_or_unset(read_routing_factory));
@@ -364,6 +373,9 @@ impl ClusterParams {
             response_timeout: value.response_timeout,
             protocol: value.protocol,
             database_id: value.database_id,
+            skip_set_lib_name: false,
+            lib_name: None,
+            lib_ver: None,
             #[cfg(feature = "cluster-async")]
             async_push_sender: value.async_push_sender,
             tcp_settings: value.tcp_settings,
@@ -500,6 +512,11 @@ impl ClusterClientBuilder {
             None => first_node.redis.db,
         };
         cluster_params.database_id = Some(database_id);
+        cluster_params.skip_set_lib_name = first_node.redis.skip_set_lib_name;
+        cluster_params
+            .lib_name
+            .clone_from(&first_node.redis.lib_name);
+        cluster_params.lib_ver.clone_from(&first_node.redis.lib_ver);
 
         // Verify that the initial nodes match the cluster client's configuration.
         for node in &initial_nodes {
@@ -1399,5 +1416,43 @@ mod tests {
             factor: 10,
         };
         let _ = p.wait_time_for_retry(0);
+    }
+
+    #[test]
+    fn lib_info_defaults_when_unset_on_initial_nodes() {
+        let client = ClusterClient::new(get_connection_data()).unwrap();
+        assert!(!client.cluster_params.skip_set_lib_name);
+        assert_eq!(client.cluster_params.lib_name, None);
+        assert_eq!(client.cluster_params.lib_ver, None);
+    }
+
+    #[test]
+    fn lib_name_and_ver_inherited_from_initial_nodes() {
+        let nodes: Vec<ConnectionInfo> = get_connection_data()
+            .into_iter()
+            .map(|ci| {
+                let redis = ci.redis_settings().clone().set_lib_name("my-app", "1.2.3");
+                ci.set_redis_settings(redis)
+            })
+            .collect();
+        let client = ClusterClient::new(nodes).unwrap();
+        assert!(!client.cluster_params.skip_set_lib_name);
+        assert_eq!(client.cluster_params.lib_name.as_deref(), Some("my-app"));
+        assert_eq!(client.cluster_params.lib_ver.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn skip_set_lib_name_inherited_from_initial_nodes() {
+        let nodes: Vec<ConnectionInfo> = get_connection_data()
+            .into_iter()
+            .map(|ci| {
+                let redis = ci.redis_settings().clone().set_skip_set_lib_name();
+                ci.set_redis_settings(redis)
+            })
+            .collect();
+        let client = ClusterClient::new(nodes).unwrap();
+        assert!(client.cluster_params.skip_set_lib_name);
+        assert_eq!(client.cluster_params.lib_name, None);
+        assert_eq!(client.cluster_params.lib_ver, None);
     }
 }
