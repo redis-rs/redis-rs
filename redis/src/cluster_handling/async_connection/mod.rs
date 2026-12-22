@@ -1152,11 +1152,18 @@ where
         connections: &mut ConnectionMap<C>,
         nodes: HashSet<NodeAddress>,
     ) {
+        // `connections` lacks a node's current connection when the refresh started from the
+        // initial connections, or when the connection was made after the refresh started. Then the
+        // current map's connection is checked instead, and reused if it still answers.
+        let mut current_connections = self.conn_lock.lock().unwrap().0.clone();
         let nodes_len = nodes.len();
         let addresses_and_connections_iter = nodes
             .into_iter()
             .map(|addr| {
-                let connection = connections.remove(&addr).and_then(ConnState::into_conn);
+                let connection = connections
+                    .remove(&addr)
+                    .or_else(|| current_connections.remove(&addr))
+                    .and_then(ConnState::into_conn);
                 async move {
                     let res = get_or_create_conn(
                         &addr,
@@ -1443,8 +1450,10 @@ where
         inner
     }
 
+    /// Connects to the initial nodes, or keeps a node's current connection if it still answers.
     async fn create_initial_connections(
         initial_nodes: &[ConnectionInfo],
+        current_connections: &ConnectionMap<C>,
         params: &ClusterParams,
         push_sender: &UnboundedSender<(NodeAddress, PushInfo)>,
         subscription_tracker: &SharedSubscriptionTracker,
@@ -1452,9 +1461,18 @@ where
         let (connections, error) = stream::iter(initial_nodes.iter().cloned())
             .map(async move |info| {
                 let addr = NodeAddress::try_from(&info.addr)?;
-                let result =
-                    connect_and_check(&addr, params, push_sender, subscription_tracker.clone())
-                        .await;
+                let current = current_connections
+                    .get(&addr)
+                    .cloned()
+                    .and_then(ConnState::into_conn);
+                let result = get_or_create_conn(
+                    &addr,
+                    current,
+                    params,
+                    push_sender,
+                    subscription_tracker.clone(),
+                )
+                .await;
                 match result {
                     Ok(conn) => Ok((addr, conn)),
                     Err(e) => {
@@ -1502,8 +1520,10 @@ where
         debug!("Received request to reconnect to initial nodes");
         let inner = self.inner.clone();
         async move {
+            let current_connections = inner.conn_lock.lock().unwrap().0.clone();
             let connection_map = Self::create_initial_connections(
                 &inner.initial_nodes,
+                &current_connections,
                 &inner.cluster_params,
                 &inner.push_sender,
                 &inner.subscription_tracker,
