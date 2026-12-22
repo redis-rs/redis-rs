@@ -975,8 +975,8 @@ impl ActualConnection {
                                 fail!(e);
                             }
                             (None, None) => {
-                                fail!((
-                                    ErrorKind::InvalidClientConfig,
+                                fail!(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
                                     "could not resolve to any addresses"
                                 ));
                             }
@@ -1033,8 +1033,8 @@ impl ActualConnection {
                                 fail!(e);
                             }
                             (None, None) => {
-                                fail!((
-                                    ErrorKind::InvalidClientConfig,
+                                fail!(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
                                     "could not resolve to any addresses"
                                 ));
                             }
@@ -1084,8 +1084,8 @@ impl ActualConnection {
                                 fail!(e);
                             }
                             (None, None) => {
-                                fail!((
-                                    ErrorKind::InvalidClientConfig,
+                                fail!(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
                                     "could not resolve to any addresses"
                                 ));
                             }

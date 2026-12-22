@@ -7,7 +7,7 @@ use crate::connection::{
 use crate::io::AsyncDNSResolver;
 use crate::pipeline::ExpectedConfirmations;
 use crate::types::{RedisFuture, RedisResult, Value};
-use crate::{ErrorKind, PushInfo, RedisError, ToRedisArgs, errors::closed_connection_error};
+use crate::{PushInfo, RedisError, ToRedisArgs, errors::closed_connection_error};
 use ::tokio::io::{AsyncRead, AsyncWrite};
 use futures_util::{
     future::{Future, FutureExt},
@@ -330,8 +330,10 @@ impl AsyncDNSResolver for DefaultAsyncDNSResolver {
     }
 }
 
+// An empty result is not an error here: `resolve_socket_addrs` reports it as an I/O error for
+// every resolver, so callers that retry on I/O errors also retry on it.
 async fn get_socket_addrs(host: &str, port: u16) -> RedisResult<Vec<SocketAddr>> {
-    let socket_addrs: Vec<_> = match Runtime::locate() {
+    match Runtime::locate() {
         #[cfg(feature = "tokio-comp")]
         Runtime::Tokio => ::tokio::net::lookup_host((host, port))
             .await
@@ -342,14 +344,5 @@ async fn get_socket_addrs(host: &str, port: u16) -> RedisResult<Vec<SocketAddr>>
         Runtime::Smol => ::smol::net::resolve((host, port))
             .await
             .map_err(RedisError::from),
-    }?;
-
-    if socket_addrs.is_empty() {
-        Err(RedisError::from((
-            ErrorKind::InvalidClientConfig,
-            "No address found for host",
-        )))
-    } else {
-        Ok(socket_addrs)
     }
 }
