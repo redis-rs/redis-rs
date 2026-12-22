@@ -1055,6 +1055,8 @@ where
         let slots = &mut SlotMap::new();
         let mut found = false;
         let mut last_err = None;
+        // Any error except an I/O error is an answer from the node.
+        let mut node_answered = false;
 
         // First pass is to query previously-known good connections for the new slots.
         for (addr, state) in &mut *connections {
@@ -1066,7 +1068,10 @@ where
                     found = true;
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => {
+                    node_answered |= !err.is_io_error();
+                    last_err = Some(err);
+                }
             }
         }
 
@@ -1086,6 +1091,7 @@ where
                 .await
                 {
                     Ok(mut conn) => {
+                        node_answered = true;
                         let res = Self::query_slots(&mut conn, addr, slots).await;
                         *state = ConnState::Connected(conn);
                         match res {
@@ -1096,15 +1102,25 @@ where
                             Err(err) => last_err = Some(err),
                         }
                     }
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        node_answered |= !err.is_io_error();
+                        last_err = Some(err);
+                    }
                 }
             }
         }
 
         if !found {
-            return Err(last_err.unwrap_or_else(|| {
-                (ErrorKind::ClusterConnectionNotFound, "No connections found").into()
-            }));
+            return Err(match last_err {
+                Some(err) if node_answered => err,
+                Some(err) => (
+                    ErrorKind::ClusterConnectionNotFound,
+                    "No known node can be reached",
+                    err.to_string(),
+                )
+                    .into(),
+                None => (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+            });
         }
         // Bumped before the connections are repaired, which can take a while: a reply to a request
         // sent after this read may show a topology change the read missed.
@@ -1552,8 +1568,8 @@ where
                 Err(err) => {
                     error!("async cluster client recovery: slot refresh failed: `{err}`");
                     if err.kind() == ErrorKind::ClusterConnectionNotFound {
-                        // With no connections left to refresh from, retrying the refresh fails
-                        // at once, forever. Rediscover the topology through the initial nodes.
+                        // No known node can be reached, so retrying the refresh would fail forever.
+                        // Rediscover the topology through the initial nodes.
                         self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
                             Box::pin(self.reconnect_to_initial_nodes()),
                         ));
