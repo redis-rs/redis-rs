@@ -201,7 +201,7 @@ pub(crate) fn get_connection_info(
             password: cluster_params.password.clone(),
             username: cluster_params.username.clone(),
             protocol: cluster_params.protocol.unwrap_or_default(),
-            skip_set_lib_name: cluster_params.skip_set_lib_name,
+            skip_set_lib_name: cluster_params.skip_set_lib_name.unwrap_or(false),
             lib_name: cluster_params.lib_name.clone(),
             lib_ver: cluster_params.lib_ver.clone(),
         },
@@ -335,7 +335,7 @@ mod tests {
     fn get_connection_info_forwards_lib_info_fields() {
         let node = NodeAddress::new("10.0.0.1", 6379);
         let params = ClusterParams {
-            skip_set_lib_name: true,
+            skip_set_lib_name: Some(true),
             lib_name: Some("my-app".into()),
             lib_ver: Some("1.2.3".into()),
             ..Default::default()

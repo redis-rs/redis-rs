@@ -60,6 +60,9 @@ struct BuilderParams {
     response_timeout: Option<Duration>,
     protocol: Option<ProtocolVersion>,
     database_id: Option<i64>,
+    skip_set_lib_name: Option<bool>,
+    lib_name: Option<ArcStr>,
+    lib_ver: Option<ArcStr>,
     #[cfg(feature = "cluster-async")]
     async_push_sender: Option<Arc<dyn AsyncPushSender>>,
     pub(crate) tcp_settings: TcpSettings,
@@ -96,6 +99,9 @@ impl std::fmt::Debug for BuilderParams {
             response_timeout,
             protocol,
             database_id,
+            skip_set_lib_name,
+            lib_name,
+            lib_ver,
             #[cfg(feature = "cluster-async")]
             async_push_sender,
             tcp_settings,
@@ -125,6 +131,9 @@ impl std::fmt::Debug for BuilderParams {
             .field("response_timeout", response_timeout)
             .field("protocol", protocol)
             .field("database_id", database_id)
+            .field("skip_set_lib_name", skip_set_lib_name)
+            .field("lib_name", lib_name)
+            .field("lib_ver", lib_ver)
             .field("tcp_settings", tcp_settings)
             .field("node_address_map", node_address_map)
             .field("read_routing_factory", &set_or_unset(read_routing_factory));
@@ -227,7 +236,7 @@ pub(crate) struct ClusterParams {
     /// database in cluster mode requires a server that supports multiple databases
     /// in cluster mode; otherwise the connection handshake will fail.
     pub(crate) database_id: Option<i64>,
-    pub(crate) skip_set_lib_name: bool,
+    pub(crate) skip_set_lib_name: Option<bool>,
     pub(crate) lib_name: Option<ArcStr>,
     pub(crate) lib_ver: Option<ArcStr>,
     #[cfg(feature = "cluster-async")]
@@ -362,9 +371,9 @@ impl ClusterParams {
             response_timeout: value.response_timeout,
             protocol: value.protocol,
             database_id: value.database_id,
-            skip_set_lib_name: false,
-            lib_name: None,
-            lib_ver: None,
+            skip_set_lib_name: value.skip_set_lib_name,
+            lib_name: value.lib_name,
+            lib_ver: value.lib_ver,
             #[cfg(feature = "cluster-async")]
             async_push_sender: value.async_push_sender,
             tcp_settings: value.tcp_settings,
@@ -501,9 +510,26 @@ impl ClusterClientBuilder {
             None => first_node.redis.db,
         };
         cluster_params.database_id = Some(database_id);
-        cluster_params.skip_set_lib_name = first_node.redis.skip_set_lib_name;
-        cluster_params.lib_name.clone_from(&first_node.redis.lib_name);
-        cluster_params.lib_ver.clone_from(&first_node.redis.lib_ver);
+        let skip_set_lib_name = if cluster_params.skip_set_lib_name.is_none() {
+            cluster_params.skip_set_lib_name = Some(first_node.redis.skip_set_lib_name);
+            cluster_params.skip_set_lib_name
+        } else {
+            None
+        };
+        let lib_name = if cluster_params.lib_name.is_none() {
+            cluster_params
+                .lib_name
+                .clone_from(&first_node.redis.lib_name);
+            &cluster_params.lib_name
+        } else {
+            &None
+        };
+        let lib_ver = if cluster_params.lib_ver.is_none() {
+            cluster_params.lib_ver.clone_from(&first_node.redis.lib_ver);
+            &cluster_params.lib_ver
+        } else {
+            &None
+        };
 
         // Verify that the initial nodes match the cluster client's configuration.
         for node in &initial_nodes {
@@ -546,6 +572,24 @@ impl ClusterClientBuilder {
                     "Cannot use different TLS modes among initial nodes.",
                 )));
             }
+            if skip_set_lib_name.is_some_and(|v| node.redis.skip_set_lib_name != v) {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "Cannot use different skip_set_lib_name among initial nodes.",
+                )));
+            }
+            if lib_name.is_some() && node.redis.lib_name.as_deref() != lib_name.as_deref() {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "Cannot use different lib_name among initial nodes.",
+                )));
+            }
+            if lib_ver.is_some() && node.redis.lib_ver.as_deref() != lib_ver.as_deref() {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "Cannot use different lib_ver among initial nodes.",
+                )));
+            }
         }
 
         Ok(ClusterClient {
@@ -563,6 +607,25 @@ impl ClusterClientBuilder {
     /// Sets username for the new ClusterClient.
     pub fn username(mut self, username: impl AsRef<str>) -> Self {
         self.builder_params.username = Some(username.as_ref().into());
+        self
+    }
+
+    /// Removes the pipelined `CLIENT SETINFO` call from cluster node connection creation.
+    ///
+    /// This method makes previously set [`lib_name`](Self::lib_name) ineffective.
+    pub fn skip_set_lib_name(mut self) -> Self {
+        self.builder_params.skip_set_lib_name = Some(true);
+        self
+    }
+
+    /// Sets the library information and enables sending it via `CLIENT SETINFO` when
+    /// connecting to cluster nodes.
+    ///
+    /// This method clears [`skip_set_lib_name`](Self::skip_set_lib_name).
+    pub fn lib_name(mut self, lib_name: impl AsRef<str>, lib_ver: impl AsRef<str>) -> Self {
+        self.builder_params.lib_name = Some(lib_name.as_ref().into());
+        self.builder_params.lib_ver = Some(lib_ver.as_ref().into());
+        self.builder_params.skip_set_lib_name = Some(false);
         self
     }
 
@@ -1408,7 +1471,7 @@ mod tests {
     #[test]
     fn lib_info_defaults_when_unset_on_initial_nodes() {
         let client = ClusterClient::new(get_connection_data()).unwrap();
-        assert!(!client.cluster_params.skip_set_lib_name);
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(false));
         assert_eq!(client.cluster_params.lib_name, None);
         assert_eq!(client.cluster_params.lib_ver, None);
     }
@@ -1423,7 +1486,7 @@ mod tests {
             })
             .collect();
         let client = ClusterClient::new(nodes).unwrap();
-        assert!(!client.cluster_params.skip_set_lib_name);
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(false));
         assert_eq!(client.cluster_params.lib_name.as_deref(), Some("my-app"));
         assert_eq!(client.cluster_params.lib_ver.as_deref(), Some("1.2.3"));
     }
@@ -1438,8 +1501,129 @@ mod tests {
             })
             .collect();
         let client = ClusterClient::new(nodes).unwrap();
-        assert!(client.cluster_params.skip_set_lib_name);
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(true));
         assert_eq!(client.cluster_params.lib_name, None);
         assert_eq!(client.cluster_params.lib_ver, None);
+    }
+
+    #[test]
+    fn give_lib_name_by_method() {
+        let client = ClusterClientBuilder::new(get_connection_data())
+            .lib_name("my-app", "1.2.3")
+            .build()
+            .unwrap();
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(false));
+        assert_eq!(client.cluster_params.lib_name.as_deref(), Some("my-app"));
+        assert_eq!(client.cluster_params.lib_ver.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn give_skip_set_lib_name_by_method() {
+        let client = ClusterClientBuilder::new(get_connection_data())
+            .skip_set_lib_name()
+            .build()
+            .unwrap();
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(true));
+        assert_eq!(client.cluster_params.lib_name, None);
+        assert_eq!(client.cluster_params.lib_ver, None);
+    }
+
+    #[test]
+    fn lib_name_and_skip_set_lib_name_precedence() {
+        let client = ClusterClientBuilder::new(get_connection_data())
+            .skip_set_lib_name()
+            .lib_name("my-app", "1.2.3")
+            .build()
+            .unwrap();
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(false));
+        assert_eq!(client.cluster_params.lib_name.as_deref(), Some("my-app"));
+        assert_eq!(client.cluster_params.lib_ver.as_deref(), Some("1.2.3"));
+
+        let client = ClusterClientBuilder::new(get_connection_data())
+            .lib_name("my-app", "1.2.3")
+            .skip_set_lib_name()
+            .build()
+            .unwrap();
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(true));
+    }
+
+    #[test]
+    fn lib_name_method_overrides_mismatched_initial_nodes() {
+        let mut nodes = get_connection_data();
+        let r0 = nodes[0]
+            .redis_settings()
+            .clone()
+            .set_lib_name("node-a", "1.0.0");
+        nodes[0] = nodes[0].clone().set_redis_settings(r0);
+        let r1 = nodes[1]
+            .redis_settings()
+            .clone()
+            .set_lib_name("node-b", "2.0.0");
+        nodes[1] = nodes[1].clone().set_redis_settings(r1);
+        let r2 = nodes[2].redis_settings().clone().set_skip_set_lib_name();
+        nodes[2] = nodes[2].clone().set_redis_settings(r2);
+
+        let client = ClusterClientBuilder::new(nodes)
+            .lib_name("override", "9.9.9")
+            .build()
+            .unwrap();
+        assert_eq!(client.cluster_params.skip_set_lib_name, Some(false));
+        assert_eq!(client.cluster_params.lib_name.as_deref(), Some("override"));
+        assert_eq!(client.cluster_params.lib_ver.as_deref(), Some("9.9.9"));
+    }
+
+    #[test]
+    fn fail_if_received_different_skip_set_lib_name_between_initial_nodes() {
+        let mut nodes = get_connection_data();
+        let r1 = nodes[1].redis_settings().clone().set_skip_set_lib_name();
+        nodes[1] = nodes[1].clone().set_redis_settings(r1);
+
+        let result = ClusterClient::new(nodes);
+        assert_invalid_client_config_error(
+            result.unwrap_err(),
+            "Cannot use different skip_set_lib_name among initial nodes.",
+        );
+    }
+
+    #[test]
+    fn fail_if_received_different_lib_name_between_initial_nodes() {
+        let mut nodes = get_connection_data();
+        let r0 = nodes[0]
+            .redis_settings()
+            .clone()
+            .set_lib_name("app-a", "1.0.0");
+        nodes[0] = nodes[0].clone().set_redis_settings(r0);
+        let r1 = nodes[1]
+            .redis_settings()
+            .clone()
+            .set_lib_name("app-b", "1.0.0");
+        nodes[1] = nodes[1].clone().set_redis_settings(r1);
+
+        let result = ClusterClient::new(nodes);
+        assert_invalid_client_config_error(
+            result.unwrap_err(),
+            "Cannot use different lib_name among initial nodes.",
+        );
+    }
+
+    #[test]
+    fn fail_if_received_different_lib_ver_between_initial_nodes() {
+        let mut nodes = get_connection_data();
+        let r0 = nodes[0]
+            .redis_settings()
+            .clone()
+            .set_lib_name("app", "1.0.0");
+        nodes[0] = nodes[0].clone().set_redis_settings(r0);
+        let r1 = nodes[1]
+            .redis_settings()
+            .clone()
+            .set_lib_name("app", "2.0.0");
+        nodes[1] = nodes[1].clone().set_redis_settings(r1);
+
+        let result = ClusterClient::new(nodes);
+        assert_invalid_client_config_error(
+            result.unwrap_err(),
+            "Cannot use different lib_ver among initial nodes.",
+        );
     }
 }
