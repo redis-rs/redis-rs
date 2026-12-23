@@ -470,6 +470,7 @@ type ConnectionMap<C> = HashMap<NodeAddress, ConnState<C>>;
 /// nodes are tracked in one place.
 type SharedSubscriptionTracker = Option<Arc<Mutex<SubscriptionTracker>>>;
 
+#[derive(Clone, Copy)]
 enum RefreshMode {
     /// Connecting through the initial nodes: every node of the topology is checked.
     Initial,
@@ -1190,7 +1191,7 @@ where
             }
         };
 
-        let checked = self.refresh_connections(to_check).await;
+        let checked = self.refresh_connections(to_check, mode).await;
 
         if let Some(ref strategy) = self.routing_strategy {
             strategy.on_topology_changed(slots.topology());
@@ -1241,22 +1242,33 @@ where
         Ok(reconnect_addrs)
     }
 
+    /// Checks each node's connection, and dials a node that has none. A node whose connection fails
+    /// the check is redialed here only in `RefreshMode::Initial`: requests wait for a runtime
+    /// refresh, so it leaves the redial to `reconnect_loop`.
     async fn refresh_connections(
         &self,
         nodes: Vec<(NodeAddress, Option<C>)>,
+        mode: RefreshMode,
     ) -> Vec<(NodeAddress, RedisResult<C>)> {
         let nodes_len = nodes.len();
         let addresses_and_connections_iter = nodes
             .into_iter()
             .map(|(addr, connection)| async move {
-                let res = get_or_create_conn(
-                    &addr,
-                    connection,
-                    &self.cluster_params,
-                    &self.push_sender,
-                    self.subscription_tracker.clone(),
-                )
-                .await;
+                let res = match (mode, connection) {
+                    (RefreshMode::Runtime, Some(mut conn)) => {
+                        check_connection(&mut conn).await.map(|()| conn)
+                    }
+                    (_, connection) => {
+                        get_or_create_conn(
+                            &addr,
+                            connection,
+                            &self.cluster_params,
+                            &self.push_sender,
+                            self.subscription_tracker.clone(),
+                        )
+                        .await
+                    }
+                };
                 (addr, res)
             })
             .collect::<Vec<_>>();

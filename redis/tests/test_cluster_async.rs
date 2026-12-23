@@ -5363,6 +5363,61 @@ mod cluster_async {
     }
 
     #[test]
+    fn test_async_cluster_runtime_refresh_does_not_redial_a_dead_primary() {
+        let name = "test_async_cluster_runtime_refresh_does_not_redial_a_dead_primary";
+        // Never released, so a refresh that dials 6380 never finishes.
+        let (_release_dial, dial_held) = watch::channel(false);
+        let started = Arc::new(AtomicBool::new(false));
+        let refreshed = AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(1)
+                .read_routing_strategy(RandomReplicaStrategy::new()),
+            name,
+            {
+                let started = started.clone();
+                move |cmd: &[u8], port| {
+                    let started = started.load(Ordering::SeqCst);
+                    if started && port == 6380 {
+                        return Err(Err(broken_pipe_error()));
+                    }
+                    respond_startup_two_nodes(name, cmd)?;
+                    if started && !refreshed.swap(true, Ordering::SeqCst) {
+                        return Err(parse_redis_value(
+                            b"-READONLY You can't write against a read only replica.\r\n",
+                        ));
+                    }
+                    Err(Ok(Value::Okay))
+                }
+            },
+        );
+        started.store(true, Ordering::SeqCst);
+        // With read routing, new connections send READONLY, and checks send PING.
+        add_mock_hold(name, move |cmd, port| {
+            (port == 6380 && contains_slice(cmd, b"READONLY")).then(|| dial_held.clone())
+        });
+
+        // 6379 serves {bar}. Its READONLY reply starts a refresh, which the retry waits for.
+        let set = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                cmd("SET")
+                    .arg("{bar}")
+                    .arg("v")
+                    .query_async::<Value>(&mut connection),
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(set, Ok(Value::Okay));
+    }
+
+    #[test]
     fn test_async_cluster_refresh_keeps_the_connection_reconnect_loop_installed() {
         let name = "test_async_cluster_refresh_keeps_the_connection_reconnect_loop_installed";
         // The replies to connection checks are held, so that the refresh starts while
