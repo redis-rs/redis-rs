@@ -1261,6 +1261,12 @@ mod types {
             assert_num_of_args_matches_written(&expiry);
         }
 
+        let copy_options = redis::CopyOptions::default();
+        assert_num_of_args_matches_written(&copy_options);
+        assert_num_of_args_matches_written(&copy_options.replace(true));
+        assert_num_of_args_matches_written(&copy_options.db(1));
+        assert_num_of_args_matches_written(&copy_options.db(1).replace(true));
+
         #[cfg(feature = "streams")]
         {
             use redis::streams::{

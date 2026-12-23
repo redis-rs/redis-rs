@@ -3885,9 +3885,11 @@ impl<Db: ToString> ToRedisArgs for CopyOptions<Db> {
             out.write_arg(b"REPLACE");
         }
     }
-}
 
-impl<Db: ToString> ToSingleRedisArg for CopyOptions<Db> {}
+    fn num_of_args(&self) -> usize {
+        self.db.as_ref().map_or(0, |_| 2) + usize::from(self.replace)
+    }
+}
 
 /// Options for the [SET](https://redis.io/commands/set) command
 ///
