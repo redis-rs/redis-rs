@@ -980,6 +980,14 @@ where
         (self.topology_epoch.load(Ordering::Relaxed), connection)
     }
 
+    fn has_connected_node(&self) -> bool {
+        let guard = self.conn_lock.lock().unwrap();
+        guard
+            .0
+            .values()
+            .any(|state| matches!(state, ConnState::Connected(_)))
+    }
+
     async fn get_redirected_connection(&self, redirect: Redirect) -> RedisResult<(NodeAddress, C)> {
         let asking = matches!(redirect, Redirect::Ask(_));
         let addr = match redirect {
@@ -1256,6 +1264,13 @@ struct ClusterConnInner<C> {
     refresh_error: Option<RedisError>,
 }
 
+/// How long to wait before trying to reconnect again: 50ms, doubled for each attempt after the first
+/// one, up to 1s. The retries that a request has used count as attempts.
+fn reconnect_backoff(attempts: u32) -> Duration {
+    let backoff = Duration::from_millis(50) * 2u32.saturating_pow(attempts.saturating_sub(1));
+    backoff.min(Duration::from_secs(1))
+}
+
 // Keep trying to repair `addr` until it is re-connected, or the node
 // has left the topology.
 // This is a continuous attempt to reconnect rather than one-shot.
@@ -1274,7 +1289,6 @@ where
         mark_reconnecting(&mut guard.0, addr.clone());
     }
 
-    let mut backoff = Duration::from_millis(50);
     let mut attempts = 0;
     loop {
         attempts += 1;
@@ -1338,8 +1352,7 @@ where
             }
         }
 
-        boxed_sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(1));
+        boxed_sleep(reconnect_backoff(attempts as u32)).await;
     }
     addr
 }
@@ -1384,6 +1397,9 @@ enum RecoverFuture {
 enum ConnectionState {
     PollComplete,
     Recover(RecoverFuture),
+    // The reconnect to the initial nodes left no node connected, and requests are pending. Another
+    // reconnect starts after this sleep, unless a node gets connected first.
+    BackOff(BoxFuture<'static, ()>),
 }
 
 impl fmt::Debug for ConnectionState {
@@ -1394,6 +1410,7 @@ impl fmt::Debug for ConnectionState {
             match self {
                 Self::PollComplete => "PollComplete",
                 Self::Recover(_) => "Recover",
+                Self::BackOff(_) => "BackOff",
             }
         )
     }
@@ -1577,6 +1594,13 @@ where
         let recover_future = match &mut self.state {
             ConnectionState::PollComplete => return Poll::Ready(Ok(())),
             ConnectionState::Recover(future) => future,
+            ConnectionState::BackOff(sleep) => {
+                ready!(sleep.as_mut().poll(cx));
+                self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(Box::pin(
+                    self.reconnect_to_initial_nodes(),
+                )));
+                return self.poll_recover(cx);
+            }
         };
         let res = match recover_future {
             RecoverFuture::RecoverSlots(future) => match ready!(future.as_mut().poll(cx)) {
@@ -1609,6 +1633,16 @@ where
                             "async cluster client recovery: reconnect to initial nodes failed: `{err}`"
                         );
                     }
+                }
+                // First let a `reconnect_loop` that is ready mark its node as connected.
+                self.poll_reconnects(cx);
+                // Without a connected node, the requests that have retries left need another reconnect.
+                // The wait before it grows with the retries they have used.
+                if !self.inner.has_connected_node()
+                    && let Some(retries) = self.use_up_one_retry()
+                {
+                    self.state = ConnectionState::BackOff(boxed_sleep(reconnect_backoff(retries)));
+                    return self.poll_recover(cx);
                 }
                 self.state = ConnectionState::PollComplete;
                 Ok(())
@@ -1647,6 +1681,42 @@ where
             }
             None => {}
         }
+    }
+
+    /// Handles every pending request as if it had been dispatched and found no connection: it uses
+    /// up a retry and stays pending, or fails if it has none left. Returns the most retries used by
+    /// a request that stays pending, or `None` if none does.
+    ///
+    /// Dispatching them would reach at most the first 128, because tokio limits how much a task does
+    /// in one poll. It would also split a multi-node request again on each retry, to send its parts
+    /// to connections that are under repair.
+    fn use_up_one_retry(&mut self) -> Option<u32> {
+        let requests: Vec<_> =
+            std::iter::from_fn(|| self.pending_requests_rx.try_recv().ok()).collect();
+        let mut most_retries = None;
+        for request in requests {
+            if request.sender.is_closed() {
+                continue;
+            }
+            let (retry, action) = request::choose_response(
+                (
+                    OperationTarget::NotFound,
+                    self.inner.topology_epoch.load(Ordering::Relaxed),
+                    Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into()),
+                ),
+                request,
+                &self.inner.cluster_params.retry_params,
+            );
+            // A notice that a node disconnected is pending like a request, but isn't retried.
+            if let PollFlushAction::Reconnect(addrs) = action {
+                self.register_reconnect_futures(addrs);
+            }
+            if let Some(Retry::MoveToPending { request }) = &retry {
+                most_retries = most_retries.max(Some(request.retry));
+            }
+            self.handle_retries(retry);
+        }
+        most_retries
     }
 
     fn dispatch_pending(&mut self, cx: &mut task::Context<'_>) {
@@ -1865,6 +1935,13 @@ where
                 // dispatched until the recovery completes.
                 self.poll_reconnects(cx);
                 let _ = self.poll_in_flight(cx);
+                if matches!(self.state, ConnectionState::BackOff(_))
+                    && self.inner.has_connected_node()
+                {
+                    // One of these connected a node, so the requests needn't wait any longer.
+                    self.state = ConnectionState::PollComplete;
+                    continue;
+                }
                 return Poll::Pending;
             };
             if let Err(err) = recovered {
@@ -2390,5 +2467,63 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(pending_requests_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_up_to_a_second() {
+        assert_eq!(
+            [1, 2, 3, 5, 6, u32::MAX].map(reconnect_backoff),
+            [50, 100, 200, 800, 1000, 1000].map(Duration::from_millis)
+        );
+    }
+
+    #[test]
+    fn use_up_one_retry_goes_through_every_pending_request() {
+        let push_sender = futures_channel::mpsc::unbounded().0;
+        let mut connection = ClusterConnInner::<PongConnection>::new(
+            &[],
+            ClusterParams::default(),
+            push_sender,
+            false,
+        );
+        let pending = connection.inner.pending_requests_tx.clone();
+        let request = |retry| {
+            let (sender, receiver) = oneshot::channel();
+            let _ = pending.send(PendingRequest {
+                retry,
+                sender: ResultExpectation::External(sender),
+                cmd: CmdArg::Cmd {
+                    cmd: Arc::new(crate::cmd("GET")),
+                    routing: InternalSingleNodeRouting::Random.into(),
+                },
+            });
+            receiver
+        };
+        let _receivers = [request(3), request(1)];
+        let retries = connection
+            .inner
+            .cluster_params
+            .retry_params
+            .number_of_retries;
+        let mut out_of_retries = request(retries);
+        // Nobody waits for the response to this one.
+        drop(request(5));
+        let _ = pending.send(PendingRequest {
+            retry: 0,
+            sender: ResultExpectation::Internal,
+            cmd: CmdArg::Reconnect(addr("node:6379")),
+        });
+
+        assert_eq!(connection.use_up_one_retry(), Some(4));
+        let still_pending: Vec<_> =
+            std::iter::from_fn(|| connection.pending_requests_rx.try_recv().ok())
+                .map(|request| request.retry)
+                .collect();
+        assert_eq!(still_pending, [4, 2]);
+        assert_eq!(
+            out_of_retries.try_recv().unwrap().unwrap_err().kind(),
+            ErrorKind::ClusterConnectionNotFound
+        );
+        assert_eq!(connection.reconnect_futures.len(), 1);
     }
 }

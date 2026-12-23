@@ -2587,6 +2587,190 @@ mod cluster_async {
         assert_eq!(after[&6381], before[&6381]);
     }
 
+    /// Responds like a cluster whose only node is 6380. 6379 is just the initial node.
+    fn respond_startup_one_node(name: &str, cmd: &[u8]) -> Result<(), RedisResult<Value>> {
+        respond_startup_with_replica_using_config(
+            name,
+            cmd,
+            Some(vec![MockSlotRange {
+                primary_port: 6380,
+                replica_ports: vec![],
+                slot_range: (0..16383),
+            }]),
+        )
+    }
+
+    // 6380 can't be reached for 2 seconds, and the initial node is either down too or only leads back
+    // to 6380. The request must have retries left after that, and the client must have waited between
+    // its reconnects to the initial node.
+    #[rstest]
+    #[case::that_is_down("outage_with_the_initial_node_down", false)]
+    #[case::that_names_an_unreachable_node("outage_with_the_initial_node_up", true)]
+    fn test_async_cluster_request_outlasts_reconnects_to_an_initial_node(
+        #[case] name: &'static str,
+        #[case] initial_node_is_up: bool,
+    ) {
+        let down = Arc::new(AtomicBool::new(false));
+        let down_clone = down.clone();
+        let reconnects = Arc::new(atomic::AtomicUsize::new(0));
+        let reconnects_clone = reconnects.clone();
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]),
+            name,
+            move |cmd: &[u8], port| {
+                if down_clone.load(Ordering::SeqCst) {
+                    if port == 6379 && is_connection_check(cmd) {
+                        reconnects_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if port == 6380 || !initial_node_is_up {
+                        return Err(Err(broken_pipe_error()));
+                    }
+                }
+                respond_startup_one_node(name, cmd)?;
+                Err(Ok(redis_value!("123")))
+            },
+        );
+        down.store(true, Ordering::SeqCst);
+
+        let value = runtime.block_on(async {
+            tokio::time::pause();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                down.store(false, Ordering::SeqCst);
+            });
+            cmd("GET")
+                .arg("test")
+                .query_async::<Option<i32>>(&mut connection)
+                .await
+        });
+        assert_eq!(value, Ok(Some(123)));
+        assert!(reconnects.load(Ordering::SeqCst) <= 6, "{reconnects:?}");
+    }
+
+    // No node comes back, and more requests are pending than the client can dispatch in one poll. A
+    // failed reconnect must use up a retry of every one of them, so that they all fail after a few
+    // reconnects, and the client must stop then.
+    #[test]
+    fn test_async_cluster_failed_reconnect_to_initial_nodes_counts_for_every_request() {
+        let name = "test_async_cluster_failed_reconnect_to_initial_nodes_counts_for_every_request";
+        let down = Arc::new(AtomicBool::new(false));
+        let down_clone = down.clone();
+        let reconnects = Arc::new(atomic::AtomicUsize::new(0));
+        let reconnects_clone = reconnects.clone();
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(2),
+            name,
+            move |cmd: &[u8], port| {
+                if down_clone.load(Ordering::SeqCst) {
+                    if port == 6379 {
+                        reconnects_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Err(Err(broken_pipe_error()));
+                }
+                respond_startup_one_node(name, cmd)?;
+                Err(Ok(Value::Okay))
+            },
+        );
+        down.store(true, Ordering::SeqCst);
+
+        let requests = std::iter::repeat_n(&connection, 1000).map(async |connection| {
+            cmd("GET")
+                .arg("test")
+                .query_async::<Value>(&mut connection.clone())
+                .await
+        });
+        runtime.block_on(async {
+            tokio::time::pause();
+            for result in future::join_all(requests).await {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::ClusterConnectionNotFound
+                );
+            }
+            let reconnects_needed = reconnects.load(Ordering::SeqCst);
+            assert!(reconnects_needed <= 10, "{reconnects_needed}");
+            tokio::time::sleep(Duration::from_mins(1)).await;
+            assert_eq!(reconnects.load(Ordering::SeqCst), reconnects_needed);
+        });
+    }
+
+    // The initial node is gone for good. 6380, the only node the client knows, answers again when the
+    // reconnect to the initial node fails, or while the client waits before the next one. The request
+    // must be served as soon as `reconnect_loop` has connected 6380, without that next reconnect.
+    #[rstest]
+    // The request has used both of its retries by then, so it would fail if it had to use another.
+    #[case::in_the_same_poll("node_connected_when_the_reconnect_fails", true, 2)]
+    #[case::while_it_waits("node_connected_while_the_request_waits", false, 3)]
+    fn test_async_cluster_request_is_served_once_a_node_is_connected(
+        #[case] name: &'static str,
+        #[case] in_the_same_poll: bool,
+        #[case] retries: u32,
+    ) {
+        let down = AtomicBool::new(false);
+        let (answer, answers) = tokio::sync::watch::channel(true);
+        let answer = Arc::new(answer);
+        let answer_clone = answer.clone();
+        let refused = Arc::new(tokio::sync::Notify::new());
+        let refused_clone = refused.clone();
+        let reconnects = Arc::new(atomic::AtomicUsize::new(0));
+        let reconnects_clone = reconnects.clone();
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(retries),
+            name,
+            move |cmd: &[u8], port| {
+                if port == 6379 && down.load(Ordering::SeqCst) {
+                    reconnects_clone.fetch_add(1, Ordering::SeqCst);
+                    if in_the_same_poll {
+                        answer_clone.send(true).unwrap();
+                    }
+                    refused_clone.notify_one();
+                    return Err(Err(broken_pipe_error()));
+                }
+                respond_startup_one_node(name, cmd)?;
+                if !down.swap(true, Ordering::SeqCst) {
+                    answer_clone.send(false).unwrap();
+                    return Err(Err(broken_pipe_error()));
+                }
+                Err(Ok(redis_value!("123")))
+            },
+        );
+        add_mock_hold(name, move |cmd, port| {
+            (port == 6380 && is_connection_check(cmd)).then(|| answers.clone())
+        });
+
+        let value = runtime.block_on(async {
+            tokio::time::pause();
+            tokio::spawn(async move {
+                refused.notified().await;
+                answer.send(true).unwrap();
+            });
+            cmd("GET")
+                .arg("test")
+                .query_async::<Option<i32>>(&mut connection)
+                .await
+        });
+        assert_eq!(value, Ok(Some(123)));
+        assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+    }
+
     fn test_async_cluster_fan_out(
         name: &'static str,
         command: &'static str,
