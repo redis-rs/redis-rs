@@ -11,7 +11,7 @@ mod cluster {
     use std::collections::HashMap;
     use std::sync::{
         Arc,
-        atomic::{self, AtomicI32, Ordering},
+        atomic::{self, AtomicBool, AtomicI32, Ordering},
     };
 
     use crate::support::*;
@@ -1217,6 +1217,48 @@ mod cluster {
                 },
             ]),
         );
+    }
+
+    #[test]
+    fn test_cluster_fan_out_to_a_demoted_primary_refreshes_the_slots() {
+        let name = "test_cluster_fan_out_to_a_demoted_primary_refreshes_the_slots";
+        let failed_over = Arc::new(AtomicBool::new(false));
+        let failed_over_clone = failed_over.clone();
+        let MockEnv {
+            mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |cmd: &[u8], port| {
+            let (primary_port, replica_port) = if failed_over_clone.load(Ordering::SeqCst) {
+                (6380, 6379)
+            } else {
+                (6379, 6380)
+            };
+            respond_startup_with_replica_using_config(
+                name,
+                cmd,
+                Some(vec![MockSlotRange {
+                    primary_port,
+                    replica_ports: vec![replica_port],
+                    slot_range: (0..16383),
+                }]),
+            )?;
+            if port == primary_port {
+                Err(Ok(redis_value!(simple:"OK")))
+            } else {
+                Err(parse_redis_value(
+                    b"-READONLY You can't write against a read only replica.\r\n",
+                ))
+            }
+        });
+        let flush = cmd("FLUSHALL");
+        assert_eq!(flush.query(&mut connection), Ok("OK".to_string()));
+
+        failed_over.store(true, Ordering::SeqCst);
+
+        let err = flush.query::<String>(&mut connection).unwrap_err();
+        assert_eq!(err.kind(), ServerErrorKind::ReadOnly.into());
+        assert_eq!(flush.query(&mut connection), Ok("OK".to_string()));
     }
 
     #[test]

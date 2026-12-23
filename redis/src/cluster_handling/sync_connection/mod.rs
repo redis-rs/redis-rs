@@ -663,11 +663,11 @@ where
         Ok(result)
     }
 
-    fn execute_on_all<'a>(
-        &'a self,
+    fn execute_on_all(
+        &self,
         input: Input,
-        addresses: HashSet<&'a NodeAddress>,
-    ) -> Vec<RedisResult<(&'a NodeAddress, Value)>> {
+        addresses: HashSet<NodeAddress>,
+    ) -> Vec<RedisResult<(NodeAddress, Value)>> {
         addresses
             .into_iter()
             .map(|addr| {
@@ -687,43 +687,24 @@ where
             .collect()
     }
 
-    fn execute_on_all_nodes<'a>(
-        &'a self,
+    fn execute_multi_slot(
+        &self,
         input: Input,
-        slots: &'a mut SlotMap,
-    ) -> Vec<RedisResult<(&'a NodeAddress, Value)>> {
-        self.execute_on_all(input, slots.addresses_for_all_nodes())
-    }
-
-    fn execute_on_all_primaries<'a>(
-        &'a self,
-        input: Input,
-        slots: &'a mut SlotMap,
-    ) -> Vec<RedisResult<(&'a NodeAddress, Value)>> {
-        self.execute_on_all(input, slots.addresses_for_all_primaries())
-    }
-
-    fn execute_multi_slot<'a, 'b>(
-        &'a self,
-        input: Input,
-        slots: &'a mut SlotMap,
-        connections: &'a mut HashMap<NodeAddress, C>,
-        routes: &'b [(Route, Vec<usize>)],
-    ) -> Vec<RedisResult<(&'a NodeAddress, Value)>>
-    where
-        'b: 'a,
-    {
-        slots
+        routes: &[(Route, Vec<usize>)],
+    ) -> Vec<RedisResult<(NodeAddress, Value)>> {
+        let mut connections = self.connections.borrow_mut();
+        self.slots
+            .borrow()
             .addresses_for_multi_slot(routes, self.routing_strategy.as_deref())
             .enumerate()
             .map(|(index, addr)| {
                 let addr = addr
                     .ok_or_else(|| RedisError::from((ErrorKind::Io, "Couldn't find connection")))?;
-                let connection = self.get_connection_by_addr(connections, addr)?;
+                let connection = self.get_connection_by_addr(&mut connections, addr)?;
                 let (_, indices) = routes.get(index).unwrap();
                 let cmd =
                     crate::cluster_routing::command_for_multi_slot_indices(&input, indices.iter());
-                connection.req_command(&cmd).map(|res| (addr, res))
+                connection.req_command(&cmd).map(|res| (addr.clone(), res))
             })
             .collect()
     }
@@ -734,20 +715,19 @@ where
         routing: MultipleNodeRoutingInfo,
         response_policy: Option<ResponsePolicy>,
     ) -> RedisResult<Value> {
-        let mut connections = self.connections.borrow_mut();
-        let mut slots = self.slots.borrow_mut();
-
+        // A request to one of the nodes can refresh the slots, so they must not stay borrowed.
+        let cloned = |addresses: HashSet<&NodeAddress>| addresses.into_iter().cloned().collect();
         let results = match &routing {
             MultipleNodeRoutingInfo::MultiSlot((routes, _)) => {
-                self.execute_multi_slot(input, &mut slots, &mut connections, routes)
+                self.execute_multi_slot(input, routes)
             }
             MultipleNodeRoutingInfo::AllMasters => {
-                drop(connections);
-                self.execute_on_all_primaries(input, &mut slots)
+                let addresses = cloned(self.slots.borrow().addresses_for_all_primaries());
+                self.execute_on_all(input, addresses)
             }
             MultipleNodeRoutingInfo::AllNodes => {
-                drop(connections);
-                self.execute_on_all_nodes(input, &mut slots)
+                let addresses = cloned(self.slots.borrow().addresses_for_all_nodes());
+                self.execute_on_all(input, addresses)
             }
         };
 
@@ -984,6 +964,17 @@ where
                                 .retry_params
                                 .wait_time_for_retry(retries);
                             thread::sleep(sleep_time);
+                        }
+                        RetryMethod::RefreshSlotsAndRetry
+                            if matches!(
+                                single_node_routing,
+                                SingleNodeRoutingInfo::ByAddress { .. }
+                            ) =>
+                        {
+                            // A retry would go to the same node, so only the next request can
+                            // use the refreshed slots.
+                            self.refresh_slots()?;
+                            return Err(err);
                         }
                         RetryMethod::RefreshSlotsAndRetry => {
                             // Stale slot map (e.g. READONLY after failover). Sleep first to give
