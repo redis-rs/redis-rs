@@ -1,8 +1,9 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{
         Arc, LazyLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -67,6 +68,19 @@ pub struct MockConnection {
     pub id: String,
     /// Set once the handler fails a request with an IO error, like a real connection does.
     closed: Arc<AtomicBool>,
+    connection_id: usize,
+}
+
+static NEXT_CONNECTION_ID: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static CURRENT_CONNECTION_ID: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The id of the connection that the handler is replying on. Connections made later have greater
+/// ids.
+pub fn current_mock_connection_id() -> usize {
+    CURRENT_CONNECTION_ID.get()
 }
 
 impl MockConnection {
@@ -78,6 +92,7 @@ impl MockConnection {
         let cmd_str = String::from_utf8_lossy(cmd);
         let port = self.port;
         println!("Cmd: `{cmd_str}` port: `{port}`");
+        CURRENT_CONNECTION_ID.set(self.connection_id);
         let result =
             (self.handler)(cmd, self.port).expect_err("Handler did not specify a response");
         if matches!(&result, Err(err) if err.is_io_error()) {
@@ -112,6 +127,7 @@ impl cluster_async::Connect for MockConnection {
             port,
             id: name.clone(),
             closed: Arc::default(),
+            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::SeqCst),
         }))
     }
 }
@@ -137,6 +153,7 @@ impl cluster::Connect for MockConnection {
             port,
             id: name.clone(),
             closed: Arc::default(),
+            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::SeqCst),
         })
     }
 

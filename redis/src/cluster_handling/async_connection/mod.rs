@@ -1055,6 +1055,8 @@ where
         let slots = &mut SlotMap::new();
         let mut found = false;
         let mut last_err = None;
+        // Any error except an I/O error is an answer from the node.
+        let mut node_answered = false;
 
         // First pass is to query previously-known good connections for the new slots.
         for (addr, state) in &mut *connections {
@@ -1066,7 +1068,10 @@ where
                     found = true;
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => {
+                    node_answered |= !err.is_io_error();
+                    last_err = Some(err);
+                }
             }
         }
 
@@ -1086,6 +1091,7 @@ where
                 .await
                 {
                     Ok(mut conn) => {
+                        node_answered = true;
                         let res = Self::query_slots(&mut conn, addr, slots).await;
                         *state = ConnState::Connected(conn);
                         match res {
@@ -1096,15 +1102,25 @@ where
                             Err(err) => last_err = Some(err),
                         }
                     }
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        node_answered |= !err.is_io_error();
+                        last_err = Some(err);
+                    }
                 }
             }
         }
 
         if !found {
-            return Err(last_err.unwrap_or_else(|| {
-                (ErrorKind::ClusterConnectionNotFound, "No connections found").into()
-            }));
+            return Err(match last_err {
+                Some(err) if node_answered => err,
+                Some(err) => (
+                    ErrorKind::ClusterConnectionNotFound,
+                    "No known node can be reached",
+                    err.to_string(),
+                )
+                    .into(),
+                None => (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+            });
         }
         // Bumped before the connections are repaired, which can take a while: a reply to a request
         // sent after this read may show a topology change the read missed.
@@ -1136,11 +1152,18 @@ where
         connections: &mut ConnectionMap<C>,
         nodes: HashSet<NodeAddress>,
     ) {
+        // `connections` lacks a node's current connection when the refresh started from the
+        // initial connections, or when the connection was made after the refresh started. Then the
+        // current map's connection is checked instead, and reused if it still answers.
+        let mut current_connections = self.conn_lock.lock().unwrap().0.clone();
         let nodes_len = nodes.len();
         let addresses_and_connections_iter = nodes
             .into_iter()
             .map(|addr| {
-                let connection = connections.remove(&addr).and_then(ConnState::into_conn);
+                let connection = connections
+                    .remove(&addr)
+                    .or_else(|| current_connections.remove(&addr))
+                    .and_then(ConnState::into_conn);
                 async move {
                     let res = get_or_create_conn(
                         &addr,
@@ -1427,8 +1450,10 @@ where
         inner
     }
 
+    /// Connects to the initial nodes, or keeps a node's current connection if it still answers.
     async fn create_initial_connections(
         initial_nodes: &[ConnectionInfo],
+        current_connections: &ConnectionMap<C>,
         params: &ClusterParams,
         push_sender: &UnboundedSender<(NodeAddress, PushInfo)>,
         subscription_tracker: &SharedSubscriptionTracker,
@@ -1436,9 +1461,18 @@ where
         let (connections, error) = stream::iter(initial_nodes.iter().cloned())
             .map(async move |info| {
                 let addr = NodeAddress::try_from(&info.addr)?;
-                let result =
-                    connect_and_check(&addr, params, push_sender, subscription_tracker.clone())
-                        .await;
+                let current = current_connections
+                    .get(&addr)
+                    .cloned()
+                    .and_then(ConnState::into_conn);
+                let result = get_or_create_conn(
+                    &addr,
+                    current,
+                    params,
+                    push_sender,
+                    subscription_tracker.clone(),
+                )
+                .await;
                 match result {
                     Ok(conn) => Ok((addr, conn)),
                     Err(e) => {
@@ -1486,8 +1520,10 @@ where
         debug!("Received request to reconnect to initial nodes");
         let inner = self.inner.clone();
         async move {
+            let current_connections = inner.conn_lock.lock().unwrap().0.clone();
             let connection_map = Self::create_initial_connections(
                 &inner.initial_nodes,
+                &current_connections,
                 &inner.cluster_params,
                 &inner.push_sender,
                 &inner.subscription_tracker,
@@ -1552,8 +1588,8 @@ where
                 Err(err) => {
                     error!("async cluster client recovery: slot refresh failed: `{err}`");
                     if err.kind() == ErrorKind::ClusterConnectionNotFound {
-                        // With no connections left to refresh from, retrying the refresh fails
-                        // at once, forever. Rediscover the topology through the initial nodes.
+                        // No known node can be reached, so retrying the refresh would fail forever.
+                        // Rediscover the topology through the initial nodes.
                         self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
                             Box::pin(self.reconnect_to_initial_nodes()),
                         ));
