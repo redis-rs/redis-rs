@@ -1000,6 +1000,31 @@ mod types {
     }
 
     #[test]
+    fn test_expire_option_none_generates_no_args() {
+        use redis::ExpireOption;
+
+        // `NONE` writes no argument, so it must not be counted as one:
+        // containers that sum `num_of_args` (tuples, slices) would
+        // otherwise report more arguments than are actually sent.
+        assert_eq!(ExpireOption::NONE.to_redis_args().len(), 0);
+        assert_eq!(ExpireOption::NONE.num_of_args(), 0);
+
+        let tuple = ("key1", ExpireOption::NONE);
+        assert_eq!(tuple.num_of_args(), 1);
+        assert_eq!(tuple.to_redis_args().len(), 1);
+
+        for option in [
+            ExpireOption::NX,
+            ExpireOption::XX,
+            ExpireOption::GT,
+            ExpireOption::LT,
+        ] {
+            assert_eq!(option.to_redis_args().len(), 1);
+            assert_eq!(option.num_of_args(), 1);
+        }
+    }
+
+    #[test]
     fn test_large_usize_array_to_redis_args_and_back() {
         use crate::support::encode_value;
 
