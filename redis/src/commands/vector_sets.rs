@@ -170,6 +170,15 @@ impl ToRedisArgs for EmbeddingInput<'_> {
             }
         }
     }
+
+    fn num_of_args(&self) -> usize {
+        // The number of elements, followed by the elements.
+        1 + match self {
+            EmbeddingInput::Float32(vector) => vector.len(),
+            EmbeddingInput::Float64(vector) => vector.len(),
+            EmbeddingInput::String(vector) => vector.len(),
+        }
+    }
 }
 
 /// Represents different ways to input data for vector add commands
@@ -200,6 +209,13 @@ impl ToRedisArgs for VectorAddInput<'_> {
                 out.write_arg(b"VALUES");
                 embedding_input.write_redis_args(out);
             }
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            VectorAddInput::Fp32(_) => 2,
+            VectorAddInput::Values(embedding_input) => 1 + embedding_input.num_of_args(),
         }
     }
 }
@@ -404,6 +420,15 @@ impl ToRedisArgs for VectorSimilaritySearchInput<'_> {
             VectorSimilaritySearchInput::Element(element) => {
                 out.write_arg(b"ELE");
                 element.write_redis_args(out);
+            }
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            VectorSimilaritySearchInput::Fp32(_) | VectorSimilaritySearchInput::Element(_) => 2,
+            VectorSimilaritySearchInput::Values(embedding_input) => {
+                1 + embedding_input.num_of_args()
             }
         }
     }

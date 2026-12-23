@@ -1241,6 +1241,76 @@ mod types {
         assert_eq!(items.to_redis_args().len(), 3);
     }
 
+    fn assert_num_of_args_matches_written<T: ToRedisArgs + std::fmt::Debug>(value: &T) {
+        assert_eq!(
+            value.num_of_args(),
+            value.to_redis_args().len(),
+            "num_of_args for {value:?}"
+        );
+    }
+
+    #[test]
+    fn test_enum_num_of_args_matches_written_args() {
+        for expiry in [
+            redis::Expiry::EX(1),
+            redis::Expiry::PX(1),
+            redis::Expiry::EXAT(1),
+            redis::Expiry::PXAT(1),
+            redis::Expiry::PERSIST,
+        ] {
+            assert_num_of_args_matches_written(&expiry);
+        }
+
+        #[cfg(feature = "streams")]
+        {
+            use redis::streams::{
+                StreamIdempotencyMode, StreamMaxlen, StreamTrimStrategy, StreamTrimmingMode,
+            };
+            assert_num_of_args_matches_written(&StreamMaxlen::Equals(10));
+            assert_num_of_args_matches_written(&StreamMaxlen::Approx(10));
+            assert_num_of_args_matches_written(&StreamTrimStrategy::maxlen(
+                StreamTrimmingMode::Exact,
+                10,
+            ));
+            assert_num_of_args_matches_written(
+                &StreamTrimStrategy::minid(StreamTrimmingMode::Approx, "0-1").limit(5),
+            );
+            assert_num_of_args_matches_written(&StreamIdempotencyMode::Manual {
+                producer_id: "p".to_string(),
+                idempotent_id: "i".to_string(),
+            });
+            assert_num_of_args_matches_written(&StreamIdempotencyMode::Automatic {
+                producer_id: "p".to_string(),
+            });
+        }
+
+        #[cfg(feature = "search")]
+        for sortable in [redis::search::Sortable::Yes, redis::search::Sortable::Unf] {
+            assert_num_of_args_matches_written(&sortable);
+        }
+
+        #[cfg(feature = "vector-sets")]
+        {
+            use redis::vector_sets::{EmbeddingInput, VectorAddInput, VectorSimilaritySearchInput};
+            let floats = [1.0_f32, 2.0, 3.0];
+            let doubles = [1.0_f64, 2.0];
+            let strings = ["1", "2", "3", "4"];
+            for embedding in [
+                EmbeddingInput::Float32(&floats),
+                EmbeddingInput::Float64(&doubles),
+                EmbeddingInput::String(&strings),
+                EmbeddingInput::Float32(&[]),
+            ] {
+                assert_num_of_args_matches_written(&embedding);
+                assert_num_of_args_matches_written(&VectorAddInput::Values(embedding.clone()));
+                assert_num_of_args_matches_written(&VectorSimilaritySearchInput::Values(embedding));
+            }
+            assert_num_of_args_matches_written(&VectorAddInput::Fp32(&floats));
+            assert_num_of_args_matches_written(&VectorSimilaritySearchInput::Fp32(&floats));
+            assert_num_of_args_matches_written(&VectorSimilaritySearchInput::Element("e"));
+        }
+    }
+
     #[test]
     fn test_expire_option_none_generates_no_args() {
         use redis::ExpireOption;

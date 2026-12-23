@@ -4125,6 +4125,14 @@ impl ToRedisArgs for Expiry {
             }
         }
     }
+
+    #[inline]
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::EX(_) | Self::PX(_) | Self::EXAT(_) | Self::PXAT(_) => 2,
+            Self::PERSIST => 1,
+        }
+    }
 }
 
 /// Options for the [INCREX](https://redis.io/commands/increx) command.
