@@ -734,6 +734,34 @@ where
         routing: MultipleNodeRoutingInfo,
         response_policy: Option<ResponsePolicy>,
     ) -> RedisResult<Value> {
+        if let MultipleNodeRoutingInfo::MultiSlot((routes, pattern)) = &routing
+            && response_policy == Some(ResponsePolicy::CombineArrays)
+            && input
+                .command()
+                .is_some_and(|cmd| crate::commands::is_readonly_cmd(&cmd))
+        {
+            // Retry each split read independently so a redirect never replays the other slots.
+            let results = routes
+                .iter()
+                .map(|(route, indices)| {
+                    let cmd = crate::cluster_routing::command_for_multi_slot_indices(
+                        &input,
+                        indices.iter(),
+                    );
+                    self.request(
+                        Input::Cmd(&cmd),
+                        Some(RoutingInfo::SingleNode(
+                            SingleNodeRoutingInfo::SpecificNode(*route),
+                        )),
+                    )
+                    .map(Value::from)
+                })
+                .collect::<RedisResult<_>>()?;
+            return crate::cluster_routing::combine_and_sort_array_results(
+                results, routes, pattern,
+            );
+        }
+
         let mut connections = self.connections.borrow_mut();
         let mut slots = self.slots.borrow_mut();
 

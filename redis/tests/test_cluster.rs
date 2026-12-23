@@ -56,6 +56,45 @@ mod cluster {
     }
 
     #[test]
+    fn test_multi_slot_mget_follows_moved_slot() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        con.set::<_, _, ()>("bar", "present").unwrap();
+
+        // Leave the client's slot map stale for foo, but not for bar.
+        cluster.move_key_slot("foo");
+        let values: Vec<Option<String>> = cmd("MGET")
+            .arg(&["bar", "foo", "bar"])
+            .query(&mut con)
+            .unwrap();
+        assert_eq!(
+            values,
+            [Some("present".into()), None, Some("present".into())]
+        );
+
+        // There are two requested slots, hence exactly two accepted MGETs.
+        // Redis counts MOVED rejections separately from executed commands.
+        let calls: usize = cluster
+            .cluster
+            .iter_servers()
+            .map(|server| {
+                let mut con = cluster.build_single_client_connection(server).unwrap();
+                let info: redis::InfoDict =
+                    cmd("INFO").arg("commandstats").query(&mut con).unwrap();
+                info.get::<String>("cmdstat_mget").map_or(0, |stats| {
+                    let (calls, _) = stats.split_once(',').unwrap();
+                    calls
+                        .strip_prefix("calls=")
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap()
+                })
+            })
+            .sum();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
     fn test_cluster_transaction_follows_moved_slot() {
         let cluster = TestClusterContext::new();
         let mut con = cluster.connection();
