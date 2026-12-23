@@ -227,7 +227,7 @@ impl ToRedisArgs for RadiusOptions {
         match self.order {
             RadiusOrder::Asc => out.write_arg(b"ASC"),
             RadiusOrder::Desc => out.write_arg(b"DESC"),
-            _ => (),
+            RadiusOrder::Unsorted => (),
         }
 
         if let Some(ref store) = self.store {
@@ -261,7 +261,7 @@ impl ToRedisArgs for RadiusOptions {
         }
         match self.order {
             RadiusOrder::Asc | RadiusOrder::Desc => n += 1,
-            _ => {}
+            RadiusOrder::Unsorted => {}
         }
         n += 1 + self.store.as_ref().map(|v| v.len()).unwrap_or(0);
         n += 1 + self.store_dist.as_ref().map(|v| v.len()).unwrap_or(0);

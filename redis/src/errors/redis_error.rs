@@ -91,8 +91,18 @@ impl PartialEq for RedisError {
             }
             (ErrorRepr::Parsing(a), ErrorRepr::Parsing(b)) => *a == *b,
             (ErrorRepr::Server(a), ErrorRepr::Server(b)) => *a == *b,
-            (ErrorRepr::Pipeline(a), ErrorRepr::Pipeline(b)) => *a == *b,
-            _ => false,
+            (ErrorRepr::Pipeline(a), ErrorRepr::Pipeline(b))
+            | (ErrorRepr::TransactionAborted(a), ErrorRepr::TransactionAborted(b)) => *a == *b,
+            // Internal errors hold a `dyn Error`, which can't be compared.
+            (
+                ErrorRepr::General(..)
+                | ErrorRepr::Internal { .. }
+                | ErrorRepr::Parsing(_)
+                | ErrorRepr::Server(_)
+                | ErrorRepr::Pipeline(_)
+                | ErrorRepr::TransactionAborted(_),
+                _,
+            ) => false,
         }
     }
 }
@@ -154,7 +164,9 @@ impl error::Error for RedisError {
             ErrorRepr::Internal { err, .. } => Some(err.as_ref()),
             ErrorRepr::Server(err) => Some(err),
             ErrorRepr::Parsing(err) => Some(err),
-            _ => None,
+            ErrorRepr::General(..) | ErrorRepr::Pipeline(_) | ErrorRepr::TransactionAborted(_) => {
+                None
+            }
         }
     }
 }
@@ -265,7 +277,11 @@ impl RedisError {
             ErrorRepr::General(_, _, detail) => detail.as_ref().map(|detail| detail.as_str()),
             ErrorRepr::Parsing(err) => Some(&err.description),
             ErrorRepr::Server(err) => err.details(),
-            _ => self.as_server_error().and_then(ServerError::details),
+            ErrorRepr::Internal { .. }
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => {
+                self.as_server_error().and_then(ServerError::details)
+            }
         }
     }
 
@@ -275,7 +291,11 @@ impl RedisError {
             ErrorKind::Server(kind) => Some(kind.code()),
             _ => match &self.repr {
                 ErrorRepr::Server(err) => Some(err.code()),
-                _ => self.as_server_error().map(ServerError::code),
+                ErrorRepr::General(..)
+                | ErrorRepr::Internal { .. }
+                | ErrorRepr::Parsing(_)
+                | ErrorRepr::Pipeline(_)
+                | ErrorRepr::TransactionAborted(_) => self.as_server_error().map(ServerError::code),
             },
         }
     }
@@ -293,7 +313,11 @@ impl RedisError {
     fn as_server_error(&self) -> Option<&ServerError> {
         match &self.repr {
             ErrorRepr::Internal { err, .. } => err.downcast_ref(),
-            _ => None,
+            ErrorRepr::General(..)
+            | ErrorRepr::Parsing(_)
+            | ErrorRepr::Server(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => None,
         }
     }
 
@@ -342,7 +366,11 @@ impl RedisError {
     pub(crate) fn as_io_error(&self) -> Option<&io::Error> {
         match &self.repr {
             ErrorRepr::Internal { err, .. } => err.downcast_ref(),
-            _ => None,
+            ErrorRepr::General(..)
+            | ErrorRepr::Parsing(_)
+            | ErrorRepr::Server(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => None,
         }
     }
 
@@ -403,7 +431,10 @@ impl RedisError {
                 )
             }),
 
-            _ => false,
+            ErrorRepr::Parsing(_)
+            | ErrorRepr::Server(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => false,
         }
     }
 
@@ -488,7 +519,7 @@ impl RedisError {
             ErrorRepr::Pipeline(items) => Some(items),
             ErrorRepr::TransactionAborted(errs) => Some(errs),
             ErrorRepr::Server(err) => Some(Arc::from([(0, err)])),
-            _ => None,
+            ErrorRepr::General(..) | ErrorRepr::Internal { .. } | ErrorRepr::Parsing(_) => None,
         }
     }
 
@@ -600,7 +631,11 @@ impl TryFrom<RedisError> for ServerError {
     fn try_from(err: RedisError) -> Result<Self, RedisError> {
         match err.repr {
             ErrorRepr::Server(err) => Ok(err),
-            _ => Err(err),
+            ErrorRepr::General(..)
+            | ErrorRepr::Internal { .. }
+            | ErrorRepr::Parsing(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => Err(err),
         }
     }
 }
@@ -615,6 +650,31 @@ mod tests {
             unreachable!("not an error reply");
         };
         RedisError::authentication_failed(err)
+    }
+
+    #[test]
+    fn aborted_transactions_compare_their_server_errors() {
+        let errors = |index, reply: &[u8]| {
+            let Value::ServerError(err) = parse_redis_value(reply).unwrap() else {
+                unreachable!("not an error reply");
+            };
+            vec![(index, err)]
+        };
+        let aborted = RedisError::make_aborted_transaction(errors(0, b"-ERR a\r\n"));
+
+        assert_eq!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(0, b"-ERR a\r\n"))
+        );
+        assert_ne!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(1, b"-ERR a\r\n"))
+        );
+        assert_ne!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(0, b"-ERR b\r\n"))
+        );
+        assert_ne!(aborted, RedisError::pipeline(errors(0, b"-ERR a\r\n")));
     }
 
     #[cfg(feature = "cluster")]

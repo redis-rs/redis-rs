@@ -1011,12 +1011,12 @@ impl Cmd {
         } else {
             match self.args[idx - 1] {
                 Arg::Simple(n) => n,
-                _ => 0,
+                Arg::Cursor => 0,
             }
         };
         let end = match self.args[idx] {
             Arg::Simple(n) => n,
-            _ => 0,
+            Arg::Cursor => 0,
         };
         if start == 0 && end == 0 {
             return None;

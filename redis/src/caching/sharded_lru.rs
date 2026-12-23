@@ -64,7 +64,13 @@ impl CachedValue {
                 text.len() <= Self::MAX_SMALL_LEN
             }
             Value::Nil | Value::Int(_) | Value::Okay | Value::Double(_) | Value::Boolean(_) => true,
-            _ => false,
+            Value::Array(_)
+            | Value::Map(_)
+            | Value::Attribute { .. }
+            | Value::Set(_)
+            | Value::BigNumber(_)
+            | Value::Push { .. }
+            | Value::ServerError(_) => false,
         };
         if is_small {
             Self::Small(value)
