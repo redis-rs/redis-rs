@@ -2969,13 +2969,17 @@ impl ToRedisArgs for ExpireOption {
 
     #[inline]
     fn num_of_args(&self) -> usize {
-        1
+        match self {
+            // `NONE` writes no argument at all.
+            Self::NONE => 0,
+            Self::NX | Self::XX | Self::GT | Self::LT => 1,
+        }
     }
 
     #[inline]
     fn args_size(&self) -> usize {
         match self {
-            Self::NONE => b"NONE".len(),
+            Self::NONE => 0,
             Self::NX | Self::XX | Self::GT | Self::LT => 2,
         }
     }
