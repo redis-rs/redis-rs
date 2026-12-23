@@ -1456,13 +1456,17 @@ ryu_based_to_redis_impl!(f64, NumericBehavior::NumberIsFloat);
     feature = "num-bigint"
 ))]
 macro_rules! bignum_to_redis_impl {
-    ($t:ty) => {
+    ($t:ty, $numeric:expr) => {
         impl ToRedisArgs for $t {
             fn write_redis_args<W>(&self, out: &mut W)
             where
                 W: ?Sized + RedisWrite,
             {
                 out.write_arg(&self.to_string().into_bytes())
+            }
+
+            fn describe_numeric_behavior(&self) -> NumericBehavior {
+                $numeric
             }
         }
 
@@ -1471,13 +1475,13 @@ macro_rules! bignum_to_redis_impl {
 }
 
 #[cfg(feature = "rust_decimal")]
-bignum_to_redis_impl!(rust_decimal::Decimal);
+bignum_to_redis_impl!(rust_decimal::Decimal, NumericBehavior::NumberIsFloat);
 #[cfg(feature = "bigdecimal")]
-bignum_to_redis_impl!(bigdecimal::BigDecimal);
+bignum_to_redis_impl!(bigdecimal::BigDecimal, NumericBehavior::NumberIsFloat);
 #[cfg(feature = "num-bigint")]
-bignum_to_redis_impl!(num_bigint::BigInt);
+bignum_to_redis_impl!(num_bigint::BigInt, NumericBehavior::NumberIsInteger);
 #[cfg(feature = "num-bigint")]
-bignum_to_redis_impl!(num_bigint::BigUint);
+bignum_to_redis_impl!(num_bigint::BigUint, NumericBehavior::NumberIsInteger);
 
 impl ToRedisArgs for bool {
     fn write_redis_args<W>(&self, out: &mut W)
