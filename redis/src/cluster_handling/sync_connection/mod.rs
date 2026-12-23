@@ -1051,7 +1051,11 @@ where
         for retry_idx in to_retry {
             let cmd = &cmds[retry_idx];
             let routing = RoutingInfo::for_routable(cmd);
-            results[retry_idx] = self.request(Input::Cmd(cmd), routing)?.into();
+            results[retry_idx] = match self.request(Input::Cmd(cmd), routing) {
+                Ok(output) => output.into(),
+                // The other commands still run, as they do when nothing needs a retry.
+                Err(err) => Value::ServerError(err.try_into()?),
+            };
         }
         Ok(results)
     }
@@ -1118,8 +1122,8 @@ where
                     break;
                 }
                 match conn.recv_response() {
+                    Ok(Value::ServerError(err)) if err.requires_action() => to_retry.push(*cmd_idx),
                     Ok(item) => results[*cmd_idx] = item,
-                    Err(err) if err.is_cluster_error() => to_retry.push(*cmd_idx),
                     Err(err) => first_err = first_err.or(Some(err)),
                 }
             }

@@ -400,6 +400,61 @@ mod cluster {
     }
 
     #[test]
+    fn test_cluster_pipeline_follows_moved_slot() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        // `bar` stays on its node, so only a part of the pipeline is redirected.
+        cluster.move_key_slot("foo");
+
+        let result = cluster_pipe()
+            .set("foo", 1)
+            .ignore()
+            .set("bar", 2)
+            .ignore()
+            .get("foo")
+            .get("bar")
+            .query(&mut con);
+
+        assert_eq!(result, Ok((1, 2)));
+    }
+
+    #[test]
+    fn test_cluster_pipeline_follows_ask_redirect() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        cluster.start_key_slot_migration("foo");
+
+        let result = cluster_pipe()
+            .set("foo", 1)
+            .ignore()
+            .set("bar", 2)
+            .ignore()
+            .get("foo")
+            .get("bar")
+            .query(&mut con);
+
+        assert_eq!(result, Ok((1, 2)));
+    }
+
+    #[test]
+    fn test_cluster_pipeline_runs_all_commands_after_a_redirected_one_fails() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        cluster.move_key_slot("foo");
+
+        let err = cluster_pipe()
+            .set("foo", 1)
+            .lpush("foo", 2)
+            .incr("foo", 2)
+            .exec(&mut con)
+            .unwrap_err();
+
+        let errors = err.into_server_errors().unwrap();
+        assert_matches!(&*errors, [(1, error)] if error.code() == "WRONGTYPE");
+        assert_eq!(con.get("foo"), Ok(3));
+    }
+
+    #[test]
     fn test_cluster_pipeline_does_not_read_replies_from_a_new_connection() {
         use redis::cluster_routing::{Route, SlotAddr};
         use std::time::{Duration, Instant};
