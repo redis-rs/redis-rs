@@ -11,12 +11,12 @@ mod cluster {
     use std::collections::HashMap;
     use std::sync::{
         Arc,
-        atomic::{self, AtomicI32, Ordering},
+        atomic::{self, AtomicBool, AtomicI32, Ordering},
     };
 
     use crate::support::*;
     use redis::{
-        Commands, ConnectionLike, ErrorKind, RedisError, ServerErrorKind, Value,
+        Commands, ConnectionLike, ErrorKind, RedisError, RedisResult, ServerErrorKind, Value,
         cluster::{ClusterClient, ClusterConnection, cluster_pipe},
         cluster_read_routing::{RandomReplicaStrategy, RoundRobinReplicaStrategy},
         cluster_routing::{
@@ -1081,6 +1081,72 @@ mod cluster {
         let value = cmd("GET").arg("test").query::<Option<i32>>(&mut connection);
 
         assert_eq!(value, Ok(Some(123)));
+    }
+
+    /// The slots move from one node to the other, and the old one answers `CLUSTER SLOTS` with
+    /// `reply`.
+    fn test_slot_refresh_asks_the_next_node(name: &'static str, reply: fn() -> RedisResult<Value>) {
+        let moved = Arc::new(AtomicBool::new(false));
+        let moved_clone = moved.clone();
+        let env = MockEnv::new(name, move |cmd: &[u8], port| {
+            let moved = moved_clone.load(Ordering::SeqCst);
+            if moved && port == 6379 {
+                return Err(if contains_slice(cmd, b"CLUSTER") {
+                    reply()
+                } else {
+                    parse_redis_value(format!("-MOVED 6918 {name}:6380\r\n").as_bytes())
+                });
+            }
+            let primary_port = if moved { 6380 } else { 6379 };
+            respond_startup_with_replica_using_config(
+                name,
+                cmd,
+                Some(vec![
+                    MockSlotRange {
+                        primary_port,
+                        replica_ports: vec![],
+                        slot_range: (0..8191),
+                    },
+                    MockSlotRange {
+                        primary_port: 6380,
+                        replica_ports: vec![],
+                        slot_range: (8192..16383),
+                    },
+                ]),
+            )?;
+            Err(Ok(Value::Int(port.into())))
+        });
+
+        // Which node is asked first differs between connections.
+        for _ in 0..10 {
+            moved.store(false, Ordering::SeqCst);
+            let mut connection = env
+                .client
+                .get_generic_connection::<MockConnection>()
+                .unwrap();
+            assert_eq!(connection.get("test"), Ok(6379));
+
+            moved.store(true, Ordering::SeqCst);
+            assert_eq!(connection.get("test"), Ok(6380));
+            // Sent to all primaries.
+            assert_eq!(cmd("DBSIZE").query(&mut connection), Ok(6380));
+        }
+    }
+
+    #[test]
+    fn test_cluster_slot_refresh_asks_the_next_node_after_an_io_error() {
+        test_slot_refresh_asks_the_next_node(
+            "test_cluster_slot_refresh_asks_the_next_node_after_an_io_error",
+            || Err(broken_pipe_error()),
+        );
+    }
+
+    #[test]
+    fn test_cluster_slot_refresh_asks_the_next_node_after_an_error_reply() {
+        test_slot_refresh_asks_the_next_node(
+            "test_cluster_slot_refresh_asks_the_next_node_after_an_error_reply",
+            || parse_redis_value(b"-BUSY Redis is busy running a script.\r\n"),
+        );
     }
 
     #[test]
