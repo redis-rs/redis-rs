@@ -884,14 +884,6 @@ where
         route: InternalSingleNodeRouting<C>,
     ) -> RedisResult<(NodeAddress, C)> {
         let route = match route {
-            InternalSingleNodeRouting::Redirect {
-                try_previous: true,
-                previous_routing,
-                ..
-            } => *previous_routing,
-            route => route,
-        };
-        let route = match route {
             InternalSingleNodeRouting::Random => {
                 let guard = self.conn_lock.lock().unwrap();
                 return match get_random_connection(&guard.0) {
@@ -1565,17 +1557,23 @@ where
             Some(Retry::MoveToPending { request }) => {
                 let _ = self.inner.pending_requests_tx.send(request);
             }
-            Some(Retry::Immediately { mut request }) => {
+            Some(Retry::Immediately { request }) => {
                 let future = self.inner.clone().try_request(request.cmd.clone());
-                // Only this attempt uses the previous route, even if it also fails.
-                request.cmd.set_ask_fallback(false);
-                self.in_flight_requests.push(Box::pin(Request {
-                    retry_params: self.inner.cluster_params.retry_params.clone(),
-                    request: Some(request),
-                    future: RequestState::Future {
-                        future: Box::pin(future),
-                    },
-                }));
+                self.push_request(request, future.boxed());
+            }
+            Some(Retry::AskFallback {
+                request,
+                sleep_duration,
+            }) => {
+                // Keep the ASK on the pending request if the previous route also fails.
+                let mut cmd = request.cmd.clone();
+                cmd.pop_ask();
+                let core = self.inner.clone();
+                let future = async move {
+                    Runtime::locate_and_sleep(sleep_duration).await;
+                    core.try_request(cmd).await
+                };
+                self.push_request(request, future.boxed());
             }
             Some(Retry::AfterSleep {
                 request,
@@ -1594,6 +1592,18 @@ where
         }
     }
 
+    fn push_request(
+        &mut self,
+        request: PendingRequest<C>,
+        future: BoxFuture<'static, OperationResult>,
+    ) {
+        self.in_flight_requests.push(Box::pin(Request {
+            retry_params: self.inner.cluster_params.retry_params.clone(),
+            request: Some(request),
+            future: RequestState::Future { future },
+        }));
+    }
+
     fn dispatch_pending(&mut self, cx: &mut task::Context<'_>) {
         // `poll_recv` registers the waker when the queue is empty, so that requests queued later
         // wake the task instead of being stranded.
@@ -1606,11 +1616,7 @@ where
             }
 
             let future = self.inner.clone().try_request(request.cmd.clone()).boxed();
-            self.in_flight_requests.push(Box::pin(Request {
-                retry_params: self.inner.cluster_params.retry_params.clone(),
-                request: Some(request),
-                future: RequestState::Future { future },
-            }));
+            self.push_request(request, future);
         }
     }
 

@@ -50,6 +50,10 @@ pub(super) enum Retry<C> {
         request: PendingRequest<C>,
         sleep_duration: Duration,
     },
+    AskFallback {
+        request: PendingRequest<C>,
+        sleep_duration: Duration,
+    },
 }
 
 impl<C> CmdArg<C> {
@@ -61,7 +65,6 @@ impl<C> CmdArg<C> {
                     InternalRoutingInfo::SingleNode(route) => {
                         let redirect = InternalSingleNodeRouting::Redirect {
                             redirect,
-                            try_previous: false,
                             previous_routing: Box::new(std::mem::take(route)),
                         }
                         .into();
@@ -75,7 +78,6 @@ impl<C> CmdArg<C> {
                 Self::Pipeline { route, .. } => {
                     let redirect = InternalSingleNodeRouting::Redirect {
                         redirect,
-                        try_previous: false,
                         previous_routing: Box::new(std::mem::take(route)),
                     };
                     *route = redirect;
@@ -84,7 +86,25 @@ impl<C> CmdArg<C> {
         }
     }
 
-    pub(super) fn set_ask_fallback(&mut self, enabled: bool) {
+    fn redirect(&self) -> Option<&Redirect> {
+        match self {
+            Self::Cmd {
+                routing:
+                    InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Redirect {
+                        redirect,
+                        ..
+                    }),
+                ..
+            }
+            | Self::Pipeline {
+                route: InternalSingleNodeRouting::Redirect { redirect, .. },
+                ..
+            } => Some(redirect),
+            _ => None,
+        }
+    }
+
+    pub(super) fn pop_ask(&mut self) {
         let route = match self {
             Self::Cmd {
                 routing: InternalRoutingInfo::SingleNode(route),
@@ -95,11 +115,10 @@ impl<C> CmdArg<C> {
         };
         if let InternalSingleNodeRouting::Redirect {
             redirect: Redirect::Ask(_),
-            try_previous,
-            ..
+            previous_routing,
         } = route
         {
-            *try_previous = enabled;
+            *route = std::mem::take(previous_routing.as_mut());
         }
     }
 
@@ -314,7 +333,7 @@ pub(crate) fn choose_response<C>(
         }
 
         (_, RetryMethod::WaitAndRetry) => (
-            retry_or_send!(|mut request: PendingRequest<C>| {
+            retry_or_send!(|request: PendingRequest<C>| {
                 let kind = actionable_in_transaction
                     .and_then(ServerError::kind)
                     .map_or_else(|| err.kind(), ErrorKind::Server);
@@ -322,12 +341,17 @@ pub(crate) fn choose_response<C>(
                 if kind == ErrorKind::Server(ServerErrorKind::ClusterDown)
                     && request.retry == (retry_params.number_of_retries / 2).max(3)
                     && request.retry < retry_params.number_of_retries
+                    && matches!(request.cmd.redirect(), Some(Redirect::Ask(_)))
                 {
-                    request.cmd.set_ask_fallback(true);
-                }
-                Retry::AfterSleep {
-                    sleep_duration,
-                    request,
+                    Retry::AskFallback {
+                        request,
+                        sleep_duration,
+                    }
+                } else {
+                    Retry::AfterSleep {
+                        request,
+                        sleep_duration,
+                    }
                 }
             }),
             PollFlushAction::None,
@@ -393,23 +417,6 @@ mod tests {
 
     use super::*;
 
-    fn get_redirect<C>(request: &PendingRequest<C>) -> Option<Redirect> {
-        match &request.cmd {
-            CmdArg::Cmd { routing, .. } => match routing {
-                InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Redirect {
-                    redirect,
-                    ..
-                }) => Some(redirect.clone()),
-                _ => None,
-            },
-            CmdArg::Pipeline { route, .. } => match route {
-                InternalSingleNodeRouting::Redirect { redirect, .. } => Some(redirect.clone()),
-                _ => None,
-            },
-            CmdArg::Reconnect(_) => None,
-        }
-    }
-
     fn request_and_receiver(
         retry: u32,
     ) -> (
@@ -454,7 +461,7 @@ mod tests {
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Ask(ADDRESS)));
+            assert_eq!(request.cmd.redirect(), Some(&Redirect::Ask(ADDRESS)));
         } else {
             panic!("Expected retry");
         }
@@ -468,6 +475,18 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(Err(to_err(&err_string))));
         assert!(retry.is_none());
         assert_eq!(next, PollFlushAction::None);
+    }
+
+    #[test]
+    fn cluster_down_without_ask_keeps_the_normal_backoff() {
+        let (request, _receiver) = request_and_receiver(7);
+        let result = (
+            OperationTarget::Node { address: ADDRESS },
+            0,
+            single_result("-CLUSTERDOWN The cluster is down\r\n"),
+        );
+        let (retry, _) = choose_response(result, request, &RetryParams::default());
+        assert!(matches!(retry, Some(Retry::AfterSleep { .. })));
     }
 
     #[test]
@@ -494,20 +513,19 @@ mod tests {
             ])),
         );
         let (retry, _) = choose_response(result, request, &RetryParams::default());
-        let Some(Retry::AfterSleep { request, .. }) = retry else {
-            panic!("Expected a delayed retry");
+        let Some(Retry::AskFallback { request, .. }) = retry else {
+            panic!("Expected an ASK fallback");
         };
+        let mut cmd = request.cmd.clone();
+        cmd.pop_ask();
+        assert_eq!(request.cmd.redirect(), Some(&Redirect::Ask(ADDRESS)));
         let CmdArg::Pipeline {
             route: retry_route, ..
-        } = request.cmd
+        } = cmd
         else {
             panic!("Expected a pipeline");
         };
-        assert_matches!(retry_route, InternalSingleNodeRouting::Redirect {
-            redirect: Redirect::Ask(_),
-            try_previous: true,
-            previous_routing,
-        } if matches!(*previous_routing, InternalSingleNodeRouting::SpecificNode(slot) if slot == route));
+        assert_matches!(retry_route, InternalSingleNodeRouting::SpecificNode(slot) if slot == route);
     }
 
     #[test]
@@ -520,7 +538,7 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
+            assert_eq!(request.cmd.redirect(), Some(&Redirect::Moved(ADDRESS)));
         } else {
             panic!("Expected retry");
         }
@@ -549,7 +567,7 @@ mod tests {
         // READONLY has no redirect address, so the request keeps its (slot-based) routing
         // and is retried after a sleep once the slot map has been rebuilt.
         if let Some(super::Retry::MoveToPending { request }) = retry {
-            assert!(get_redirect(&request).is_none());
+            assert!(request.cmd.redirect().is_none());
         } else {
             panic!("Expected a move-to-pending");
         }
@@ -613,7 +631,7 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
+            assert_eq!(request.cmd.redirect(), Some(&Redirect::Moved(ADDRESS)));
         } else {
             panic!("Expected retry");
         }
@@ -651,7 +669,7 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Ask(ADDRESS)));
+            assert_eq!(request.cmd.redirect(), Some(&Redirect::Ask(ADDRESS)));
         } else {
             panic!("Expected retry");
         }
@@ -700,7 +718,7 @@ mod tests {
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::AfterSleep { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
+            assert!(request.cmd.redirect().is_none());
         } else {
             panic!("Expected retry");
         }
@@ -727,7 +745,7 @@ mod tests {
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::MoveToPending { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
+            assert!(request.cmd.redirect().is_none());
         } else {
             panic!("Expected retry");
         }
@@ -740,7 +758,7 @@ mod tests {
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::MoveToPending { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
+            assert!(request.cmd.redirect().is_none());
         } else {
             panic!("Expected retry");
         }
@@ -753,7 +771,7 @@ mod tests {
 
         assert_matches!(receiver.try_recv(), Err(_));
         if let Some(super::Retry::MoveToPending { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
+            assert!(request.cmd.redirect().is_none());
         } else {
             panic!("Expected retry");
         }

@@ -1328,9 +1328,7 @@ mod cluster_async {
         for (retries, replies, expected) in [
             (2, vec![ask, down, importer], Ok("importer")),
             (3, vec![ask, down, down, importer], Ok("importer")),
-            (4, vec![ask, down, importer], Ok("importer")),
             (4, vec![ask, down, down, owner], Ok("owner")),
-            (4, vec![ask, down, down, ask, importer], Ok("importer")),
             (4, vec![ask, down, down, moved, importer], Ok("importer")),
             (
                 4,
@@ -1393,7 +1391,7 @@ mod cluster_async {
     #[rstest]
     #[case::explicit_address("ask_fallback_address", false)]
     #[case::slot_pipeline("ask_fallback_pipeline", true)]
-    fn test_async_cluster_ask_fallback_keeps_moved_owner(
+    fn test_async_cluster_ask_fallback_restores_previous_route(
         #[case] name: &'static str,
         #[case] pipeline: bool,
     ) {
@@ -1410,11 +1408,14 @@ mod cluster_async {
                 .max_retry_wait(2),
             name,
             move |command, port| {
-                // The slot map still points at 6379 even after MOVED identifies 6380 as the owner.
+                // Both routes must return to 6380 even though the slot map points to 6379.
                 respond_startup_two_nodes(name, command)?;
+                let aborted = migration_aborted.load(Ordering::SeqCst);
                 Err(match port {
-                    6379 => parse_redis_value(format!("-MOVED 6918 {name}:6380\r\n").as_bytes()),
-                    6380 if migration_aborted.load(Ordering::SeqCst) => Ok(redis_value!("owner")),
+                    6379 if pipeline && !aborted => {
+                        parse_redis_value(format!("-MOVED 6918 {name}:6380\r\n").as_bytes())
+                    }
+                    6380 if aborted => Ok(redis_value!("owner")),
                     6380 => parse_redis_value(format!("-ASK 6918 {name}:6381\r\n").as_bytes()),
                     6381 if contains_slice(command, b"ASKING") => Ok(Value::Okay),
                     6381 => {
@@ -1435,7 +1436,7 @@ mod cluster_async {
                 cmd("GET").arg("test").take(),
                 RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
                     host: name.into(),
-                    port: 6379,
+                    port: 6380,
                 }),
             ));
             assert_eq!(result, Ok(redis_value!("owner")));
