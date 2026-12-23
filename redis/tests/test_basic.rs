@@ -147,6 +147,125 @@ mod basic {
         );
     }
 
+    /// In insecure mode the client certificate is still presented to the server, so a
+    /// server that requires mTLS accepts the connection while the server's verification is
+    /// skipped. This locks in the behavior for the native-tls backend as well, which now
+    /// presents the client identity in insecure mode like the rustls one.
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    #[test]
+    fn test_tls_insecure_mode_presents_client_certificate() {
+        use redis_test::server::ServerType;
+
+        if ServerType::get_intended() != ServerType::TcpTls {
+            // mTLS requires a TLS server.
+            return;
+        }
+
+        // The server requires the client to present a certificate (mTLS).
+        let ctx = TestContextBuilder::new().mtls(true).build();
+        let (host, port) = ctx
+            .server
+            .host_and_port()
+            .expect("TCP servers have a host and port");
+        let tls_paths = ctx
+            .server
+            .tls_paths
+            .as_ref()
+            .expect("mTLS server without TLS paths");
+        let client_cert = std::fs::read(&tls_paths.redis_crt).unwrap();
+        let client_key = std::fs::read(&tls_paths.redis_key).unwrap();
+
+        // An unrelated CA, so that the server can't be verified: only the insecure mode,
+        // which skips the server verification while still presenting the client
+        // certificate, can reach the mTLS server.
+        let wrong_ca = build_unrelated_root_ca();
+        let certificates = redis::TlsCertificates::new()
+            .client_tls_config(redis::ClientTlsConfig::new(client_cert, client_key))
+            .root_cert(wrong_ca);
+
+        // In secure mode the unrelated CA fails the server's verification.
+        assert!(
+            redis::Client::build_with_tls(format!("rediss://{host}:{port}"), certificates.clone(),)
+                .unwrap()
+                .get_connection()
+                .is_err()
+        );
+
+        // In insecure mode the server's verification is skipped, but the client
+        // certificate is still presented, so the mTLS server accepts the connection.
+        let mut con = redis::Client::build_with_tls(
+            format!("rediss://{host}:{port}/#insecure"),
+            certificates,
+        )
+        .unwrap()
+        .get_connection()
+        .unwrap();
+        assert_eq!(
+            redis::cmd("PING").query::<String>(&mut con),
+            Ok("PONG".to_string())
+        );
+    }
+
+    /// `Client::build_with_tls` replaces the address's TLS parameters with the given
+    /// certificates, but a `danger_accept_invalid_hostnames` set on the address beforehand
+    /// is preserved: the certificate chain is verified against the certificates, while the
+    /// hostname check against the address is skipped.
+    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+    #[test]
+    fn test_build_with_tls_preserves_danger_accept_invalid_hostnames() {
+        use redis::ConnectionAddr;
+        use redis_test::server::ServerType;
+
+        if ServerType::get_intended() != ServerType::TcpTls {
+            // No point testing this TLS-specific mode in non-TLS configurations.
+            return;
+        }
+
+        // A server whose certificates lack the `127.0.0.1` IP subject-alternative name, so
+        // the hostname verification against `127.0.0.1` fails while the chain is verifiable
+        // with the CA.
+        let tempdir = tempfile::TempDir::new().unwrap();
+        let tls_paths = redis_test::utils::build_keys_and_certs_for_tls_ext(&tempdir, false);
+        let ctx = TestContextBuilder::new()
+            .address(ConnectionAddr::TcpTls {
+                host: "127.0.0.1".to_string(),
+                port: redis_test::utils::get_random_available_port(),
+                insecure: true,
+                tls_params: None,
+            })
+            .tls_paths(tls_paths.clone())
+            .build();
+        let ca_cert = std::fs::read(&tls_paths.ca_crt).unwrap();
+        let (host, port) = ctx
+            .server
+            .host_and_port()
+            .expect("TCP servers have a host and port");
+
+        let connect = |skip_hostname, ca| {
+            let mut addr = ConnectionAddr::TcpTls {
+                host: host.to_string(),
+                port,
+                insecure: false,
+                tls_params: None,
+            };
+            addr.set_danger_accept_invalid_hostnames(skip_hostname);
+            redis::Client::build_with_tls(addr, redis::TlsCertificates::new().root_cert(ca))
+                .unwrap()
+                .get_connection()
+        };
+
+        // The correct CA alone cannot fix the hostname mismatch, and skipping the
+        // hostname check must not make an unrelated CA trusted.
+        assert!(connect(false, ca_cert.clone()).is_err());
+        assert!(connect(true, build_unrelated_root_ca()).is_err());
+
+        let mut con = connect(true, ca_cert).unwrap();
+        assert_eq!(
+            redis::cmd("PING").query::<String>(&mut con),
+            Ok("PONG".to_string())
+        );
+    }
+
     #[test]
     fn test_args() {
         let ctx = TestContext::default();

@@ -135,11 +135,13 @@ fn spawn_master_server(
     tlspaths: &Option<TlsFilePaths>,
     modules: &[Module],
     server_type: crate::server::ServerType,
+    mtls: bool,
 ) -> RedisServer {
     RedisServerBuilder::new()
         .address(get_addr_for_type(port, server_type))
         .tls_paths_opt(tlspaths.clone())
         .modules(modules)
+        .mtls(mtls)
         .refine_and_build(|cmd| {
             // Minimize startup delay
             cmd.arg2("--repl-diskless-sync-delay", "0");
@@ -157,6 +159,7 @@ fn spawn_replica_server(
     tlspaths: &Option<TlsFilePaths>,
     modules: &[Module],
     server_type: crate::server::ServerType,
+    mtls: bool,
 ) -> RedisServer {
     let config_file_path = dir.path().join("redis_config.conf");
     File::create(&config_file_path).unwrap();
@@ -166,6 +169,7 @@ fn spawn_replica_server(
         .config(config_file_path)
         .tls_paths_opt(tlspaths.clone())
         .modules(modules)
+        .mtls(mtls)
         .refine_and_build(|cmd| {
             cmd.arg3("--replicaof", "127.0.0.1", master_port.to_string());
             if tlspaths.is_some() {
@@ -182,6 +186,7 @@ fn spawn_sentinel_server(
     tlspaths: &Option<TlsFilePaths>,
     modules: &[Module],
     server_type: crate::server::ServerType,
+    mtls: bool,
 ) -> RedisServer {
     let config_file_path = dir.path().join("redis_config.conf");
     let mut file = File::create(&config_file_path).unwrap();
@@ -198,6 +203,7 @@ fn spawn_sentinel_server(
         .config(config_file_path)
         .tls_paths_opt(tlspaths.clone())
         .modules(modules)
+        .mtls(mtls)
         .refine_and_build(|cmd| {
             cmd.arg("--sentinel");
             if tlspaths.is_some() {
@@ -234,9 +240,13 @@ fn reduce_sentinel_info_period(sentinels: &[RedisServer]) {
     }
 }
 
+fn open_direct_client(server: &RedisServer) -> RedisResult<Client> {
+    crate::utils::build_single_client(server.connection_info(), &server.tls_paths, server.mtls)
+}
+
 /// Connects to `server`, retrying for up to 5s while the process is still starting.
 fn connect_with_retries(server: &RedisServer) -> Option<redis::Connection> {
-    let client = Client::open(server.connection_info()).unwrap();
+    let client = open_direct_client(server).ok()?;
     for _ in 0..200 {
         if let Ok(conn) = client.get_connection() {
             return Some(conn);
@@ -336,17 +346,16 @@ fn wait_for_replicas_to_sync(cluster: &RedisSentinelCluster, masters: u16) {
     let replicas = cluster_size - 1;
 
     for cluster_index in 0..clusters {
-        let master_addr = servers[cluster_index * cluster_size].connection_info();
-        let r = wait_for_master_server(|| redis::Client::open(master_addr.clone()), Some(cluster));
+        let master_server = &servers[cluster_index * cluster_size];
+        let r = wait_for_master_server(|| open_direct_client(master_server), Some(cluster));
         if r.is_err() {
             cluster.log_sentinel_state_via_cli(&format!("master{cluster_index}"));
             panic!("failed waiting for master to be ready");
         }
 
         for replica_index in 0..replicas {
-            let replica_addr =
-                servers[(cluster_index * cluster_size) + 1 + replica_index].connection_info();
-            let r = wait_for_replica(|| redis::Client::open(replica_addr.clone()), Some(cluster));
+            let replica_server = &servers[(cluster_index * cluster_size) + 1 + replica_index];
+            let r = wait_for_replica(|| open_direct_client(replica_server), Some(cluster));
             if r.is_err() {
                 cluster.log_sentinel_state_via_cli(&format!("master{cluster_index}"));
                 panic!("failed waiting for replica to be ready and in sync");
@@ -417,6 +426,78 @@ fn wait_for_sentinels_to_discover_replicas(
     }
 }
 
+/// Configuration for creating a Redis Sentinel cluster.
+pub struct RedisSentinelConfiguration {
+    masters: u16,
+    replicas_per_master: u16,
+    sentinels: u16,
+    modules: Vec<Module>,
+    server_type: crate::server::ServerType,
+    mtls_enabled: bool,
+    certs_with_ip_alts: bool,
+}
+
+impl RedisSentinelConfiguration {
+    /// Set the number of masters.
+    pub fn masters(mut self, masters: u16) -> Self {
+        self.masters = masters;
+        self
+    }
+
+    /// Set the number of replicas per master.
+    pub fn replicas_per_master(mut self, replicas_per_master: u16) -> Self {
+        self.replicas_per_master = replicas_per_master;
+        self
+    }
+
+    /// Set the number of sentinels.
+    pub fn sentinels(mut self, sentinels: u16) -> Self {
+        self.sentinels = sentinels;
+        self
+    }
+
+    /// Set the modules to load into each server.
+    pub fn modules(mut self, modules: Vec<Module>) -> Self {
+        self.modules = modules;
+        self
+    }
+
+    /// Set the server type.
+    pub fn server_type(mut self, server_type: crate::server::ServerType) -> Self {
+        self.server_type = server_type;
+        self
+    }
+
+    /// Set the cluster to enable mutual TLS (client certificate authentication).
+    pub fn mtls_enabled(mut self) -> Self {
+        self.mtls_enabled = true;
+        self
+    }
+
+    /// Set the generated certificates to not include IP subject-alternative names.
+    ///
+    /// TLS connections that verify the certificate hostname against `127.0.0.1` then
+    /// fail the verification, which allows testing hostname-verification behavior.
+    pub fn certs_without_ip_alts(mut self) -> Self {
+        self.certs_with_ip_alts = false;
+        self
+    }
+}
+
+impl Default for RedisSentinelConfiguration {
+    fn default() -> Self {
+        Self {
+            masters: 1,
+            replicas_per_master: 1,
+            sentinels: 1,
+            modules: vec![],
+            server_type: crate::server::ServerType::get_intended(),
+            mtls_enabled: false,
+            certs_with_ip_alts: true,
+        }
+    }
+}
+
 impl RedisSentinelCluster {
     pub fn new(masters: u16, replicas_per_master: u16, sentinels: u16) -> Self {
         Self::with_modules_and_server_type(
@@ -465,31 +546,28 @@ impl RedisSentinelCluster {
         modules: &[Module],
         server_type: crate::server::ServerType,
     ) -> Self {
-        Self::with_modules_server_type_and_certs_with_ip_alts(
+        Self::with_config(RedisSentinelConfiguration {
+            masters,
+            replicas_per_master,
+            sentinels,
+            modules: modules.to_vec(),
+            server_type,
+            ..Default::default()
+        })
+    }
+
+    /// Creates a Redis Sentinel cluster from the given configuration.
+    pub fn with_config(config: RedisSentinelConfiguration) -> Self {
+        let RedisSentinelConfiguration {
             masters,
             replicas_per_master,
             sentinels,
             modules,
             server_type,
-            true,
-        )
-    }
+            mtls_enabled,
+            certs_with_ip_alts,
+        } = config;
 
-    /// Like [`RedisSentinelCluster::with_modules_and_server_type`], with control over
-    /// whether the generated TLS certificates include the `127.0.0.1` IP
-    /// subject-alternative name.
-    ///
-    /// When `certs_with_ip_alts` is `false`, TLS connections that verify the certificate
-    /// hostname against `127.0.0.1` fail the verification, which allows testing
-    /// hostname-verification behavior.
-    pub fn with_modules_server_type_and_certs_with_ip_alts(
-        masters: u16,
-        replicas_per_master: u16,
-        sentinels: u16,
-        modules: &[Module],
-        server_type: crate::server::ServerType,
-        certs_with_ip_alts: bool,
-    ) -> Self {
         let mut servers = vec![];
         let mut folders = vec![];
         let mut master_ports = vec![];
@@ -525,8 +603,9 @@ impl RedisSentinelCluster {
                 port,
                 &tempdir,
                 &tlspaths,
-                modules,
+                &modules,
                 server_type,
+                mtls_enabled,
             ));
             folders.push(tempdir);
             master_ports.push(port);
@@ -542,8 +621,9 @@ impl RedisSentinelCluster {
                     port,
                     &tempdir,
                     &tlspaths,
-                    modules,
+                    &modules,
                     server_type,
+                    mtls_enabled,
                 ));
                 folders.push(tempdir);
             }
@@ -562,8 +642,9 @@ impl RedisSentinelCluster {
                 &master_ports,
                 &tempdir,
                 &tlspaths,
-                modules,
+                &modules,
                 server_type,
+                mtls_enabled,
             ));
             folders.push(tempdir);
         }

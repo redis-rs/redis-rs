@@ -93,6 +93,10 @@ impl Client {
     /// If `ClientTlsConfig` ( cert+key pair ) is not provided, then client-side authentication is not enabled.
     /// If `root_cert` is not provided, then system root certificates are used instead.
     ///
+    /// The supplied certificates replace any certificates on the address. A hostname
+    /// check disabled with `ConnectionAddr::set_danger_accept_invalid_hostnames` stays
+    /// disabled. In secure mode the server's certificate chain is still verified.
+    ///
     /// # Examples
     ///
     /// ```no_run

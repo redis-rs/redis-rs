@@ -3,67 +3,74 @@ use redis::ConnectionInfo;
 use redis::ProtocolVersion;
 use redis::TlsMode;
 use redis::sentinel::SentinelNodeConnectionInfo;
-use redis_test::sentinel::{RedisSentinelCluster, wait_for_master_server, wait_for_replica};
-use redis_test::server::{RedisServer, use_protocol};
+use redis_test::sentinel::{
+    RedisSentinelCluster, RedisSentinelConfiguration, wait_for_master_server, wait_for_replica,
+};
+use redis_test::server::{ServerType, use_protocol};
 use redis_test::utils::start_tls_crypto_provider;
-
-const MTLS_NOT_ENABLED: bool = false;
 
 pub struct TestSentinelContext {
     pub cluster: RedisSentinelCluster,
     pub sentinel: redis::sentinel::Sentinel,
     pub sentinels_connection_info: Vec<ConnectionInfo>,
     pub protocol: ProtocolVersion,
-    mtls_enabled: bool, // for future tests
 }
 
 impl TestSentinelContext {
     pub fn new(nodes: u16, replicas: u16, sentinels: u16) -> Self {
-        Self::new_with_cluster_client_builder(nodes, replicas, sentinels)
+        Self::new_with_server_type_and_protocol(
+            nodes,
+            replicas,
+            sentinels,
+            ServerType::get_intended(),
+            use_protocol(),
+        )
     }
 
     pub fn new_with_server_type_and_protocol(
         nodes: u16,
         replicas: u16,
         sentinels: u16,
-        server_type: redis_test::server::ServerType,
+        server_type: ServerType,
         protocol: redis::ProtocolVersion,
     ) -> Self {
-        Self::new_with_server_type_protocol_and_certs_ip_alts(
-            nodes,
-            replicas,
-            sentinels,
-            server_type,
+        Self::new_with_config_and_protocol(
+            RedisSentinelConfiguration::default()
+                .masters(nodes)
+                .replicas_per_master(replicas)
+                .sentinels(sentinels)
+                .server_type(server_type),
             protocol,
-            true,
         )
     }
 
-    /// Like [`TestSentinelContext::new_with_server_type_and_protocol`], with control over
-    /// whether the generated TLS certificates include the `127.0.0.1` IP subject-alternative
-    /// name. With it disabled, connections that verify certificate hostnames fail, which
-    /// allows testing hostname-verification behavior.
-    pub fn new_with_server_type_protocol_and_certs_ip_alts(
-        nodes: u16,
-        replicas: u16,
-        sentinels: u16,
-        server_type: redis_test::server::ServerType,
+    pub fn new_with_config_and_protocol(
+        sentinel_config: RedisSentinelConfiguration,
         protocol: redis::ProtocolVersion,
-        certs_with_ip_alts: bool,
     ) -> Self {
         start_tls_crypto_provider();
-        let cluster = RedisSentinelCluster::with_modules_server_type_and_certs_with_ip_alts(
-            nodes,
-            replicas,
-            sentinels,
-            &[],
-            server_type,
-            certs_with_ip_alts,
-        );
+        let cluster = RedisSentinelCluster::with_config(sentinel_config);
         let initial_nodes: Vec<ConnectionInfo> = cluster
             .iter_sentinel_servers()
             .map(|s| s.connection_info_with_protocol(protocol))
             .collect();
+
+        // The readiness checks connect to both the Sentinel and the discovered nodes.
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        let sentinel = if let Some(server) = cluster.sentinel_servers.first().filter(|s| s.mtls) {
+            let tls_paths = server
+                .tls_paths
+                .as_ref()
+                .expect("mTLS server without TLS paths");
+            redis::sentinel::Sentinel::build_with_tls(
+                initial_nodes.clone(),
+                redis_test::utils::load_certs_from_file(tls_paths),
+            )
+            .unwrap()
+        } else {
+            redis::sentinel::Sentinel::build(initial_nodes.clone()).unwrap()
+        };
+        #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
         let sentinel = redis::sentinel::Sentinel::build(initial_nodes.clone()).unwrap();
 
         let mut context = Self {
@@ -71,28 +78,6 @@ impl TestSentinelContext {
             sentinel,
             sentinels_connection_info: initial_nodes,
             protocol,
-            mtls_enabled: MTLS_NOT_ENABLED,
-        };
-        context.wait_for_cluster_up();
-        context
-    }
-
-    pub fn new_with_cluster_client_builder(nodes: u16, replicas: u16, sentinels: u16) -> Self {
-        start_tls_crypto_provider();
-        let cluster = RedisSentinelCluster::new(nodes, replicas, sentinels);
-        let initial_nodes: Vec<ConnectionInfo> = cluster
-            .iter_sentinel_servers()
-            .map(RedisServer::connection_info)
-            .collect();
-        let sentinel = redis::sentinel::Sentinel::build(initial_nodes.clone());
-        let sentinel = sentinel.unwrap();
-
-        let mut context = Self {
-            cluster,
-            sentinel,
-            sentinels_connection_info: initial_nodes,
-            protocol: use_protocol(),
-            mtls_enabled: MTLS_NOT_ENABLED,
         };
         context.wait_for_cluster_up();
         context

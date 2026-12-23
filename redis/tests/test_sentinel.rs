@@ -915,12 +915,6 @@ fn test_sentinel_client_builder() {
 
 /// The servers' certificates are signed by a CA that isn't in the system trust store, so
 /// verified (`TlsMode::Secure`) connections succeed only if the builder passes the CA on.
-///
-/// Unlike the cluster and single-node `mtls_test` modules, this starts a TLS server itself
-/// instead of following `REDISRS_SERVER_TYPE`, and it only covers root certificates. This is
-/// because the sentinel test servers can't be started with mTLS yet. Once `RedisSentinelCluster`
-/// supports mTLS, replace this with an `mtls_test` pair like the cluster ones, which also
-/// covers client certificates.
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 #[test]
 fn test_sentinel_client_builder_tls_root_certificates() {
@@ -1125,13 +1119,14 @@ fn test_sentinel_client_builder_danger_accept_invalid_hostnames() {
     let master_name = "master1";
     // Certificates without the `127.0.0.1` IP subject-alternative name: the chain is
     // verifiable with the CA, but the hostname verification against `127.0.0.1` fails.
-    let context = TestSentinelContext::new_with_server_type_protocol_and_certs_ip_alts(
-        2,
-        1,
-        1,
-        redis_test::server::ServerType::TcpTls,
+    let context = TestSentinelContext::new_with_config_and_protocol(
+        redis_test::sentinel::RedisSentinelConfiguration::default()
+            .masters(2)
+            .replicas_per_master(1)
+            .sentinels(1)
+            .server_type(redis_test::server::ServerType::TcpTls)
+            .certs_without_ip_alts(),
         use_protocol(),
-        false,
     );
     let ca_crt = &context.cluster.servers[0]
         .tls_paths
@@ -1172,6 +1167,27 @@ fn test_sentinel_client_builder_danger_accept_invalid_hostnames() {
         .unwrap();
     assert!(client.get_connection().is_err());
 
+    // Skipping it only on the Redis nodes still fails on the sentinel connections, before
+    // the master is even reached.
+    let mut client = builder(redis::sentinel::SentinelServerType::Master, false, true)
+        .build()
+        .unwrap();
+    assert!(client.get_connection().is_err());
+
+    // With both hostname checks disabled, each connection still needs a trusted CA.
+    let wrong_ca = TlsCertificates::new().root_cert(build_unrelated_root_ca());
+    let mut client = builder(redis::sentinel::SentinelServerType::Master, true, true)
+        .set_client_to_sentinel_certificates(wrong_ca.clone())
+        .build()
+        .unwrap();
+    assert!(client.get_connection().is_err());
+
+    let mut client = builder(redis::sentinel::SentinelServerType::Master, true, true)
+        .set_client_to_redis_certificates(wrong_ca)
+        .build()
+        .unwrap();
+    assert!(client.get_connection().is_err());
+
     // Skipping it on both reaches the master with the certificate chains still verified.
     let mut client = builder(redis::sentinel::SentinelServerType::Master, true, true)
         .build()
@@ -1179,6 +1195,188 @@ fn test_sentinel_client_builder_danger_accept_invalid_hostnames() {
     let mut con = client.get_connection().unwrap();
     let role: Role = redis::cmd("ROLE").query(&mut con).unwrap();
     assert_matches!(role, Role::Primary { .. });
+}
+
+/// In `TlsMode::Insecure` the certificates supplied to the builder are still attached to
+/// both the sentinel and the discovered Redis node connections, so the client certificate
+/// is presented to the mTLS servers; only the servers' verification is skipped.
+#[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+#[test]
+fn test_sentinel_client_builder_insecure_mode_presents_client_certificate() {
+    use redis::{ClientTlsConfig, TlsCertificates, TlsMode};
+
+    let master_name = "master1";
+    // mTLS servers: connections without a client certificate are rejected.
+    let context = TestSentinelContext::new_with_config_and_protocol(
+        redis_test::sentinel::RedisSentinelConfiguration::default()
+            .masters(2)
+            .replicas_per_master(1)
+            .sentinels(1)
+            .server_type(redis_test::server::ServerType::TcpTls)
+            .mtls_enabled(),
+        use_protocol(),
+    );
+    let tls_paths = context.cluster.servers[0]
+        .tls_paths
+        .as_ref()
+        .expect("mTLS server without TLS paths");
+    let ca_cert = std::fs::read(&tls_paths.ca_crt).unwrap();
+    let client_cert = std::fs::read(&tls_paths.redis_crt).unwrap();
+    let client_key = std::fs::read(&tls_paths.redis_key).unwrap();
+
+    let builder = |certificates: TlsCertificates| {
+        SentinelClientBuilder::new(
+            context
+                .sentinels_connection_info()
+                .iter()
+                .map(|sentinel| sentinel.addr().clone()),
+            String::from(master_name),
+            redis::sentinel::SentinelServerType::Master,
+        )
+        .unwrap()
+        .set_client_to_sentinel_protocol(use_protocol())
+        .set_client_to_sentinel_tls_mode(TlsMode::Insecure)
+        .set_client_to_redis_tls_mode(TlsMode::Insecure)
+        .set_client_to_sentinel_certificates(certificates.clone())
+        .set_client_to_redis_certificates(certificates)
+    };
+
+    // Without the client certificate the mTLS servers reject the connection.
+    let mut client = builder(TlsCertificates::new().root_cert(ca_cert.clone()))
+        .build()
+        .unwrap();
+    assert!(client.get_connection().is_err());
+
+    // With it, the client certificate is presented to the sentinels and to the master in
+    // insecure mode, so the mTLS servers accept the connections while their verification
+    // is skipped.
+    let certificates = TlsCertificates::new()
+        .client_tls_config(ClientTlsConfig::new(client_cert, client_key))
+        .root_cert(ca_cert);
+    let mut client = builder(certificates).build().unwrap();
+    let mut con = client.get_connection().unwrap();
+    let role: Role = redis::cmd("ROLE").query(&mut con).unwrap();
+    assert_matches!(role, Role::Primary { .. });
+}
+
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+#[test]
+fn test_sentinel_build_with_tls_rejects_non_tls_addresses() {
+    for address in [
+        ConnectionAddr::Tcp("127.0.0.1".into(), 26379),
+        ConnectionAddr::Unix("/tmp/sentinel.sock".into()),
+    ] {
+        let tls = ConnectionAddr::TcpTls {
+            host: "127.0.0.1".into(),
+            port: 26380,
+            insecure: false,
+            tls_params: None,
+        };
+        let Err(err) = Sentinel::build_with_tls(vec![tls, address], redis::TlsCertificates::new())
+        else {
+            panic!("expected a non-TLS Sentinel address to be rejected");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+    }
+}
+
+/// `Sentinel::master_for` and `Sentinel::replica_for` take the node connection info as an
+/// argument, outside of the builder, and honor the `danger_accept_invalid_hostnames` set
+/// on it: the hostname verification is skipped while the servers' certificate chains are
+/// still verified.
+#[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+#[test]
+fn test_sentinel_master_replica_for_danger_accept_invalid_hostnames() {
+    use redis::{TlsCertificates, TlsMode};
+
+    // Certificates without the `127.0.0.1` IP subject-alternative name: the chain is
+    // verifiable with the CA, but the hostname verification against `127.0.0.1` fails.
+    let context = TestSentinelContext::new_with_config_and_protocol(
+        redis_test::sentinel::RedisSentinelConfiguration::default()
+            .masters(2)
+            .replicas_per_master(1)
+            .sentinels(1)
+            .server_type(redis_test::server::ServerType::TcpTls)
+            .certs_without_ip_alts(),
+        use_protocol(),
+    );
+    let ca_crt = &context.cluster.servers[0]
+        .tls_paths
+        .as_ref()
+        .expect("TLS server without TLS paths")
+        .ca_crt;
+    let ca_cert = std::fs::read(ca_crt).unwrap();
+
+    // The test Sentinel addresses are already insecure, so changing the CA below
+    // only affects the secure connections to the discovered nodes.
+    let build_sentinel = |ca| {
+        Sentinel::build_with_tls(
+            context.sentinels_connection_info().clone(),
+            TlsCertificates::new().root_cert(ca),
+        )
+        .unwrap()
+    };
+    fn assert_nodes_rejected(sentinel: &mut Sentinel, node_info: &SentinelNodeConnectionInfo) {
+        let err = sentinel.master_for("master1", Some(node_info)).unwrap_err();
+        assert!(
+            err.is_io_error(),
+            "expected a TLS handshake error, got: {err:?}"
+        );
+        // Sentinel filters out replicas whose ROLE check failed.
+        let err = sentinel
+            .replica_for("master1", Some(node_info))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NoValidReplicasFoundBySentinel);
+    }
+
+    let mut sentinel = build_sentinel(ca_cert.clone());
+    let node_info = SentinelNodeConnectionInfo::default().set_tls_mode(TlsMode::Secure);
+    assert_nodes_rejected(&mut sentinel, &node_info);
+
+    // The flag bypasses the hostname mismatch, not the certificate chain check.
+    let node_info = node_info.set_danger_accept_invalid_hostnames(true);
+    let mut untrusted = build_sentinel(build_unrelated_root_ca());
+    assert_nodes_rejected(&mut untrusted, &node_info);
+
+    let client = sentinel.master_for("master1", Some(&node_info)).unwrap();
+    let mut con = client.get_connection().unwrap();
+    let role: Role = redis::cmd("ROLE").query(&mut con).unwrap();
+    assert_matches!(role, Role::Primary { .. });
+
+    let client = sentinel.replica_for("master1", Some(&node_info)).unwrap();
+    let mut con = client.get_connection().unwrap();
+    let role: Role = redis::cmd("ROLE").query(&mut con).unwrap();
+    assert_matches!(role, Role::Replica { .. });
+
+    // Both constructors must preserve a hostname exception set on the Sentinel address
+    // itself, independently of the setting for discovered Redis nodes.
+    let mut addr = context.sentinels_connection_info()[0].addr().clone();
+    let ConnectionAddr::TcpTls { insecure, .. } = &mut addr else {
+        unreachable!("expected a TLS Sentinel");
+    };
+    *insecure = false;
+    let certs = TlsCertificates::new().root_cert(ca_cert);
+    let mut strict = Sentinel::build_with_tls(vec![addr.clone()], certs.clone()).unwrap();
+    let err = strict.master_for("master1", Some(&node_info)).unwrap_err();
+    assert!(
+        err.is_io_error(),
+        "expected a TLS handshake error, got: {err:?}"
+    );
+
+    addr.set_danger_accept_invalid_hostnames(true);
+    let mut direct = Sentinel::build_with_tls(vec![addr.clone()], certs.clone()).unwrap();
+    direct.master_for("master1", Some(&node_info)).unwrap();
+
+    let mut client = SentinelClientBuilder::new(
+        [addr],
+        String::from("master1"),
+        redis::sentinel::SentinelServerType::Master,
+    )
+    .unwrap()
+    .set_client_to_sentinel_certificates(certs)
+    .build()
+    .unwrap();
+    client.get_sentinel_client().unwrap();
 }
 
 #[cfg(feature = "aio")]

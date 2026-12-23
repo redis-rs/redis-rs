@@ -598,6 +598,9 @@ mod cluster_async {
             .iter_servers()
             .map(|s| s.connection_info())
             .collect();
+        // The connections must be verified for this test, so that only the address map
+        // makes the hostname check pass; the servers' raw addresses are marked insecure.
+        let initial_nodes = crate::support::mtls_test::clean_node_info(&initial_nodes);
 
         let mut builder = ClusterClient::builder(initial_nodes)
             .use_protocol(use_protocol())

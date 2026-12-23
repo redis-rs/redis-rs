@@ -140,7 +140,7 @@ use crate::aio::MultiplexedConnection;
 #[cfg(feature = "aio")]
 use crate::client::AsyncConnectionConfig;
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
-use crate::tls::retrieve_tls_certificates;
+use crate::tls::{install_tls_certificates, retrieve_tls_certificates};
 use crate::{
     Client, Cmd, Connection, ConnectionAddr, ErrorKind, FromRedisValue, IntoConnectionInfo,
     ProtocolVersion, RedisConnectionInfo, RedisError, Role, TlsMode, cmd,
@@ -776,6 +776,49 @@ impl Sentinel {
     /// `params` must contain addresses of Redis Sentinel nodes, not regular Redis nodes.
     pub fn build<T: IntoConnectionInfo>(params: Vec<T>) -> RedisResult<Self> {
         Self::build_inner(params, None)
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    /// Creates a Sentinel client with certificates for TLS-enabled Sentinels.
+    ///
+    /// Every Sentinel address must use TLS (for example, a `rediss://` URL). The
+    /// certificates replace those on each address without changing its verification
+    /// settings. The same certificates are used for TLS connections to discovered
+    /// Redis nodes, including the client identity for mutual TLS.
+    ///
+    /// **This does not enable TLS for discovered nodes.** Passing `None` to
+    /// [`Self::master_for`] or [`Self::replica_for`] uses plain TCP. To verify Redis
+    /// nodes, pass [`SentinelNodeConnectionInfo`] with [`TlsMode::Secure`].
+    ///
+    /// ```no_run
+    /// use redis::{TlsCertificates, TlsMode};
+    /// use redis::sentinel::{Sentinel, SentinelNodeConnectionInfo};
+    ///
+    /// # fn main() -> redis::RedisResult<()> {
+    /// let certs = TlsCertificates::new().root_cert(std::fs::read("ca.pem")?);
+    /// let mut sentinel = Sentinel::build_with_tls(vec!["rediss://sentinel.example:26379"], certs)?;
+    /// let nodes = SentinelNodeConnectionInfo::default().set_tls_mode(TlsMode::Secure);
+    /// let master = sentinel.master_for("mymaster", Some(&nodes))?;
+    /// let replica = sentinel.replica_for("mymaster", Some(&nodes))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn build_with_tls<T: IntoConnectionInfo>(
+        params: Vec<T>,
+        tls_certs: TlsCertificates,
+    ) -> RedisResult<Self> {
+        let parsed = retrieve_tls_certificates(&tls_certs)?;
+        let mut sentinel = Self::build_inner(params, Some(tls_certs))?;
+        for info in &mut sentinel.sentinels_connection_info {
+            let ConnectionAddr::TcpTls { tls_params, .. } = &mut info.addr else {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "All Sentinel addresses must use TLS when building with certificates.",
+                )));
+            };
+            install_tls_certificates(tls_params, parsed.clone());
+        }
+        Ok(sentinel)
     }
 
     fn build_inner<T: IntoConnectionInfo>(
@@ -1736,19 +1779,14 @@ impl SentinelClientBuilder {
                     }
                     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     if let Some(certs) = &self.client_to_sentinel_params.certificates {
-                        let new_tls_params = retrieve_tls_certificates(certs)?;
-                        // The certificates replace the TLS parameters entirely, so carry the
-                        // hostname-verification flag over from the address' existing ones.
-                        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-                        let new_tls_params = {
-                            let mut new_tls_params = new_tls_params;
-                            let preserved = tls_params
-                                .as_ref()
-                                .is_some_and(|params| params.danger_accept_invalid_hostnames);
-                            new_tls_params.danger_accept_invalid_hostnames = preserved;
-                            new_tls_params
-                        };
-                        *tls_params = Some(new_tls_params);
+                        install_tls_certificates(tls_params, retrieve_tls_certificates(certs)?);
+                    }
+                    #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+                    if self
+                        .client_to_sentinel_params
+                        .danger_accept_invalid_hostnames
+                    {
+                        sentinel.set_danger_accept_invalid_hostnames(true);
                     }
                 }
                 ConnectionAddr::Unix(_) => {
@@ -1776,19 +1814,6 @@ impl SentinelClientBuilder {
                         )));
                     }
                 }
-            }
-        }
-
-        // Skip hostname verification on the connections to the sentinels, while still
-        // verifying their certificate chains. This is done after the loop above, so the
-        // flag isn't overwritten by the certificates assigned there.
-        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-        if self
-            .client_to_sentinel_params
-            .danger_accept_invalid_hostnames
-        {
-            for sentinel in &mut self.sentinels {
-                sentinel.set_danger_accept_invalid_hostnames(true);
             }
         }
 

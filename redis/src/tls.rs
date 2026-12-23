@@ -94,32 +94,29 @@ impl std::fmt::Debug for TlsCertificates {
     }
 }
 
+/// Replace the certificates without changing the address's hostname verification policy.
+pub(crate) fn install_tls_certificates(current: &mut Option<TlsConnParams>, parsed: TlsConnParams) {
+    *current = Some(TlsConnParams {
+        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
+        danger_accept_invalid_hostnames: current
+            .as_ref()
+            .is_some_and(|params| params.danger_accept_invalid_hostnames),
+        ..parsed
+    });
+}
+
 pub(crate) fn inner_build_with_tls(
     mut connection_info: ConnectionInfo,
     certificates: &TlsCertificates,
 ) -> RedisResult<Client> {
-    let tls_params = retrieve_tls_certificates(certificates)?;
-
-    connection_info.addr = if let ConnectionAddr::TcpTls {
-        host,
-        port,
-        insecure,
-        ..
-    } = connection_info.addr
-    {
-        ConnectionAddr::TcpTls {
-            host,
-            port,
-            insecure,
-            tls_params: Some(tls_params),
-        }
-    } else {
+    let parsed = retrieve_tls_certificates(certificates)?;
+    let ConnectionAddr::TcpTls { tls_params, .. } = &mut connection_info.addr else {
         return Err(RedisError::from((
             ErrorKind::InvalidClientConfig,
             "Constructing a TLS client requires a URL with the `rediss://` scheme",
         )));
     };
-
+    install_tls_certificates(tls_params, parsed);
     Ok(Client { connection_info })
 }
 
