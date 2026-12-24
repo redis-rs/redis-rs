@@ -29,6 +29,10 @@ env:
   AFL_SKIP_CPUFREQ: 1
   # The UI is useless in CI logs.
   AFL_NO_UI: 1
+  # cargo-afl hardcodes `target-cpu=native`, but rust-cache shares the built dependencies between
+  # runners with different CPUs, where they can crash with SIGILL. This is appended, so it wins. Set
+  # here and not on the build step, so that it is part of the rust-cache key.
+  RUSTFLAGS: -C target-cpu=generic
 
 jobs:
   fuzz:
