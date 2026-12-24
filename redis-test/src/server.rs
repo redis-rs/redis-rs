@@ -78,6 +78,7 @@ pub enum Module {
 #[derive(Default)]
 pub struct RedisServerBuilder {
     server_type: Option<ServerType>,
+    protocol: Option<ProtocolVersion>,
     address: Option<ConnectionAddr>,
     config_file: Option<PathBuf>,
     cert_auth_field: Option<String>,
@@ -101,6 +102,13 @@ impl RedisServerBuilder {
 
     pub fn server_type(mut self, server_type: ServerType) -> Self {
         self.server_type = Some(server_type);
+        self
+    }
+
+    /// Sets the protocol used by [`RedisServer::connection_info`]. Defaults to the `PROTOCOL`
+    /// environment variable (see [`use_protocol`]).
+    pub fn protocol(mut self, protocol: ProtocolVersion) -> Self {
+        self.protocol = Some(protocol);
         self
     }
 
@@ -223,6 +231,7 @@ pub struct RedisServer {
     /// contents.
     pub log_file: PathBuf,
     pub addr: redis::ConnectionAddr,
+    protocol: ProtocolVersion,
     pub tls_paths: Option<TlsFilePaths>,
     pub mtls: bool,
     /// The target to output the server info when dropping the built instance while panicking.
@@ -417,6 +426,7 @@ impl RedisServer {
             log_file,
             tempdir,
             addr,
+            protocol: builder.protocol.unwrap_or_else(use_protocol),
             tls_paths: builder.tls_paths,
             mtls: builder.mtls,
             panicking_drop_info_output: builder.panicking_drop_info_output,
@@ -436,8 +446,13 @@ impl RedisServer {
         }
     }
 
+    /// The protocol [`Self::connection_info`] uses.
+    pub fn protocol(&self) -> ProtocolVersion {
+        self.protocol
+    }
+
     pub fn connection_info(&self) -> redis::ConnectionInfo {
-        self.connection_info_with_protocol(use_protocol())
+        self.connection_info_with_protocol(self.protocol)
     }
 
     pub fn connection_info_with_protocol(
