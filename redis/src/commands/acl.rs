@@ -1,5 +1,7 @@
 //! Defines types to use with the ACL commands.
 
+use std::fmt;
+
 use crate::errors::ParsingError;
 use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, Value};
 
@@ -11,7 +13,7 @@ macro_rules! not_convertible_error {
 
 /// ACL rules are used in order to activate or remove a flag, or to perform a
 /// given change to the user ACL, which under the hood are just single words.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Rule {
     /// Enable the user: it is possible to authenticate as this user.
@@ -81,6 +83,42 @@ pub enum Rule {
     ///
     /// [1]: https://redis.io/docs/manual/security/acl
     Other(String),
+}
+
+impl fmt::Debug for Rule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use self::Rule::*;
+
+        // Passwords and their hashes must not be printed. There's no wildcard arm, so that adding
+        // a rule breaks this impl.
+        let (name, value): (_, &dyn fmt::Debug) = match self {
+            AddPass(_) => ("AddPass", &"<redacted>"),
+            RemovePass(_) => ("RemovePass", &"<redacted>"),
+            AddHashedPass(_) => ("AddHashedPass", &"<redacted>"),
+            RemoveHashedPass(_) => ("RemoveHashedPass", &"<redacted>"),
+
+            AddCommand(cmd) => ("AddCommand", cmd),
+            RemoveCommand(cmd) => ("RemoveCommand", cmd),
+            AddCategory(cat) => ("AddCategory", cat),
+            RemoveCategory(cat) => ("RemoveCategory", cat),
+            Pattern(pat) => ("Pattern", pat),
+            Channel(pat) => ("Channel", pat),
+            Selector(rules) => ("Selector", rules),
+            Other(raw) => ("Other", raw),
+
+            On => return f.write_str("On"),
+            Off => return f.write_str("Off"),
+            AllCommands => return f.write_str("AllCommands"),
+            NoCommands => return f.write_str("NoCommands"),
+            NoPass => return f.write_str("NoPass"),
+            ResetPass => return f.write_str("ResetPass"),
+            AllKeys => return f.write_str("AllKeys"),
+            ResetKeys => return f.write_str("ResetKeys"),
+            ResetChannels => return f.write_str("ResetChannels"),
+            Reset => return f.write_str("Reset"),
+        };
+        f.debug_tuple(name).field(value).finish()
+    }
 }
 
 impl ToRedisArgs for Rule {
@@ -564,6 +602,37 @@ mod tests {
                     Rule::Pattern("key2".to_owned()),
                 ],
             }
+        );
+    }
+
+    #[test]
+    fn debug_does_not_print_passwords() {
+        for rule in [
+            Rule::AddPass("hunter2".to_owned()),
+            Rule::RemovePass("hunter2".to_owned()),
+            Rule::AddHashedPass("hunter2".to_owned()),
+            Rule::RemoveHashedPass("hunter2".to_owned()),
+        ] {
+            let info = AclInfo {
+                passwords: vec![rule],
+                ..Default::default()
+            };
+            let debug = format!("{info:?}");
+            assert!(debug.contains("Pass(\"<redacted>\")"), "{debug}");
+            assert!(!debug.contains("hunter2"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn debug_prints_other_rules() {
+        let rules = vec![
+            Rule::On,
+            Rule::AddCommand("get".to_owned()),
+            Rule::Selector(vec![Rule::Pattern("a*".to_owned()), Rule::AllCommands]),
+        ];
+        assert_eq!(
+            format!("{rules:?}"),
+            r#"[On, AddCommand("get"), Selector([Pattern("a*"), AllCommands])]"#
         );
     }
 }
