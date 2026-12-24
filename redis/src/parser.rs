@@ -1822,9 +1822,12 @@ mod tests {
     fn decode_resp3_negative_blob_length() {
         // Blob errors and verbatim strings have no null form: a negative
         // length is malformed, not a payload of `usize::MAX` bytes.
-        assert_matches!(parse_redis_value(b"!-1\r\n"), Err(_));
-        assert_matches!(parse_redis_value(b"=-1\r\n"), Err(_));
-        assert_matches!(parse_redis_value(b"*1\r\n!-1\r\n"), Err(_));
+        for input in [&b"!-1\r\n"[..], b"=-1\r\n", b"*1\r\n!-1\r\n"] {
+            match parse_redis_value(input) {
+                Ok(_) => panic!("Expected ParseError for {input:?}"),
+                Err(e) => assert_matches!(e.kind(), ErrorKind::Parse),
+            }
+        }
     }
 
     #[test]
