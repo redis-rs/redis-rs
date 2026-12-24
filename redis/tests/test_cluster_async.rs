@@ -1510,7 +1510,7 @@ mod cluster_async {
                     }
                     6380 if contains_slice(cmd, b"GET") => {
                         redirected_command_sent_in_handler.store(true, Ordering::SeqCst);
-                        Err(Ok(Value::BulkString(b"unexpected-success".to_vec())))
+                        Err(Ok(Value::BulkString(b"unexpected-success".to_vec().into())))
                     }
                     _ => panic!(
                         "unexpected command on port {port}: {}",
@@ -1620,7 +1620,7 @@ mod cluster_async {
                             // A MOVED to the node that already owns the slot: only starts a refresh.
                             0 => Err(moved()),
                             1 => Err(Err(broken_pipe_error())),
-                            _ => Err(Ok(Value::BulkString(b"value".to_vec()))),
+                            _ => Err(Ok(Value::BulkString(b"value".to_vec().into()))),
                         }
                     }
                 },
@@ -3153,14 +3153,14 @@ mod cluster_async {
             result,
             Value::Map(vec![
                 (
-                    Value::BulkString(format!("{name}:6381").into_bytes()),
+                    Value::BulkString(format!("{name}:6381").into_bytes().into()),
                     parse_redis_value(
                         b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
                     )
                     .unwrap()
                 ),
                 (
-                    Value::BulkString(format!("{name}:6379").into_bytes()),
+                    Value::BulkString(format!("{name}:6379").into_bytes().into()),
                     Value::Okay
                 ),
             ])
@@ -3237,20 +3237,20 @@ mod cluster_async {
             map,
             vec![
                 (
-                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6379".to_vec()),
-                    Value::BulkString(b"latency: 6379".to_vec())
+                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6379".to_vec().into()),
+                    Value::BulkString(b"latency: 6379".to_vec().into())
                 ),
                 (
-                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6380".to_vec()),
-                    Value::BulkString(b"latency: 6380".to_vec())
+                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6380".to_vec().into()),
+                    Value::BulkString(b"latency: 6380".to_vec().into())
                 ),
                 (
-                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6381".to_vec()),
-                    Value::BulkString(b"latency: 6381".to_vec())
+                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6381".to_vec().into()),
+                    Value::BulkString(b"latency: 6381".to_vec().into())
                 ),
                 (
-                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6382".to_vec()),
-                    Value::BulkString(b"latency: 6382".to_vec())
+                    Value::BulkString(b"test_async_cluster_fan_out_and_return_map_of_results_for_special_response_policy:6382".to_vec().into()),
+                    Value::BulkString(b"latency: 6382".to_vec().into())
                 )
             ],
         );
@@ -4897,7 +4897,7 @@ mod cluster_async {
                 .route_command(cmd("PING"), source.clone())
                 .await
                 .unwrap();
-            assert_eq!(result, Value::SimpleString("PONG".to_string()));
+            assert_eq!(result, Value::SimpleString("PONG".to_string().into()));
 
             assert_push(
                 &mut rx,
@@ -5141,7 +5141,7 @@ mod cluster_async {
             Value::Int(0),
             Value::Int(16383),
             Value::Array(vec![
-                Value::BulkString(name.as_bytes().to_vec()),
+                Value::BulkString(name.as_bytes().to_vec().into()),
                 Value::Int(primary_port as i64),
             ]),
         ])])
@@ -5205,7 +5205,7 @@ mod cluster_async {
                         .unwrap()))
                     }
                     6382 if contains_slice(cmd, b"GET") => {
-                        Err(Ok(Value::BulkString(b"ok".to_vec())))
+                        Err(Ok(Value::BulkString(b"ok".to_vec().into())))
                     }
                     _ => panic!(
                         "unexpected command on port {port}: {}",

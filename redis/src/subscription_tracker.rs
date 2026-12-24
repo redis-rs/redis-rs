@@ -315,7 +315,7 @@ pub(crate) fn subscription_change(value: &Value) -> Option<SubscriptionChange> {
         }
         Value::Array(data) => {
             let (kind, subscribed) = match data.first() {
-                Some(Value::BulkString(kind)) => match kind.as_slice() {
+                Some(Value::BulkString(kind)) => match kind.as_ref() {
                     b"subscribe" => (SubscriptionKind::Channel, true),
                     b"unsubscribe" => (SubscriptionKind::Channel, false),
                     b"psubscribe" => (SubscriptionKind::Pattern, true),
@@ -340,7 +340,7 @@ pub(crate) fn subscription_change(value: &Value) -> Option<SubscriptionChange> {
 
 fn value_channel(value: &Value) -> Option<Vec<u8>> {
     match value {
-        Value::BulkString(channel) => Some(channel.clone()),
+        Value::BulkString(channel) => Some(channel.to_vec()),
         _ => None,
     }
 }
@@ -504,14 +504,14 @@ mod tests {
     fn push_confirmation(kind: PushKind, channel: &[u8]) -> Value {
         Value::Push {
             kind,
-            data: vec![Value::BulkString(channel.to_vec()), Value::Int(1)],
+            data: vec![Value::BulkString(channel.to_vec().into()), Value::Int(1)],
         }
     }
 
     fn array_confirmation(kind: &str, channel: &[u8]) -> Value {
         Value::Array(vec![
-            Value::BulkString(kind.as_bytes().to_vec()),
-            Value::BulkString(channel.to_vec()),
+            Value::BulkString(kind.as_bytes().to_vec().into()),
+            Value::BulkString(channel.to_vec().into()),
             Value::Int(1),
         ])
     }
@@ -595,7 +595,7 @@ mod tests {
             "a regular pub/sub message isn't a subscription confirmation"
         );
         assert!(
-            subscription_change(&Value::SimpleString("PONG".to_owned())).is_none(),
+            subscription_change(&Value::SimpleString("PONG".to_owned().into())).is_none(),
             "a PONG reply isn't a subscription confirmation"
         );
     }

@@ -148,7 +148,7 @@ where
             || matches!(
                 &value,
                 Value::Array(data)
-                    if matches!(data.first(), Some(Value::BulkString(kind)) if kind.as_slice() == b"pong")
+                    if matches!(data.first(), Some(Value::BulkString(kind)) if kind.as_ref() == b"pong")
             )
             || matches!(&value, Value::Push { kind, .. } if kind.has_reply());
         if is_confirmation {

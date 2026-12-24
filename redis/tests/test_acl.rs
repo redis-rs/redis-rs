@@ -147,11 +147,11 @@ fn test_acl_log() {
     for (log, user) in logs.iter().zip(["otheruser", "nosuchuser"]) {
         assert_eq!(
             log.get("reason"),
-            Some(&Value::BulkString(b"auth".to_vec()))
+            Some(&Value::BulkString(b"auth".to_vec().into()))
         );
         assert_eq!(
             log.get("username"),
-            Some(&Value::BulkString(user.as_bytes().to_vec()))
+            Some(&Value::BulkString(user.as_bytes().to_vec().into()))
         );
         assert_eq!(log.get("count"), Some(&Value::Int(1)));
     }

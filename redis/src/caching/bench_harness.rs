@@ -55,7 +55,7 @@ impl CacheBenchHarness {
     pub fn invalidate(&self, keys: &[&[u8]]) {
         let keys = keys
             .iter()
-            .map(|key| Value::BulkString(key.to_vec()))
+            .map(|key| Value::BulkString(bytes::Bytes::copy_from_slice(key)))
             .collect();
         self.cache_manager
             .handle_push_value(&PushKind::Invalidate, &[Value::Array(keys)]);
