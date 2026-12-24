@@ -649,7 +649,10 @@ mod types {
                 Box::<[i32]>::from_redis_value_ref(&Value::BulkString("just a string".into()))
                     .unwrap_err()
                     .to_string(),
-                "Incompatible type - \"Conversion to alloc::boxed::Box<[i32]> failed.\" (value was bulk-string('\"just a string\"'))",
+                format!(
+                    "Incompatible type - \"Conversion to {} failed.\" (value was bulk-string('\"just a string\"'))",
+                    std::any::type_name::<Box<[i32]>>()
+                ),
             );
         }
     }
@@ -682,7 +685,10 @@ mod types {
                 Arc::<[i32]>::from_redis_value_ref(&Value::BulkString("just a string".into()))
                     .unwrap_err()
                     .to_string(),
-                "Incompatible type - \"Conversion to alloc::sync::Arc<[i32]> failed.\" (value was bulk-string('\"just a string\"'))",
+                format!(
+                    "Incompatible type - \"Conversion to {} failed.\" (value was bulk-string('\"just a string\"'))",
+                    std::any::type_name::<Arc<[i32]>>()
+                ),
             );
         }
     }
