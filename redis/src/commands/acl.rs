@@ -81,6 +81,9 @@ pub enum Rule {
 
     /// Raw text of [`ACL rule`][1]  that not enumerated above.
     ///
+    /// The text is printed as is by `Debug`. Use the password variants for passwords and their
+    /// hashes, since those are redacted.
+    ///
     /// [1]: https://redis.io/docs/manual/security/acl
     Other(String),
 }
@@ -89,8 +92,8 @@ impl fmt::Debug for Rule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use self::Rule::*;
 
-        // Passwords and their hashes must not be printed. There's no wildcard arm, so that adding
-        // a rule breaks this impl.
+        // Passwords and their hashes must not be printed. There's no wildcard arm, so a new rule
+        // doesn't compile until it's decided here how to print it.
         let (name, value): (_, &dyn fmt::Debug) = match self {
             AddPass(_) => ("AddPass", &"<redacted>"),
             RemovePass(_) => ("RemovePass", &"<redacted>"),
@@ -258,10 +261,8 @@ impl AclInfo {
                 s
             }
             _ => {
-                return Err(not_convertible_error!(
-                    name,
-                    "Expect a bulk string key name"
-                ));
+                // In a misaligned reply this may be the password hashes, so it isn't printed.
+                return Err(ParsingError::from("Expect a bulk string key name"));
             }
         };
         match key.as_str() {
@@ -290,15 +291,15 @@ impl AclInfo {
                 self.flags = f;
             }
             "passwords" => {
+                // The errors don't include the value, since it holds password hashes.
                 let p = value
                     .as_sequence()
-                    .ok_or_else(|| {
-                        not_convertible_error!(value, "Expect an array response of ACL passwords")
-                    })?
+                    .ok_or_else(|| ParsingError::from("Expect an array response of ACL passwords"))?
                     .iter()
                     .map(|pass| {
-                        let s = String::from_redis_value_ref(pass)?;
-                        Ok(Rule::AddHashedPass(s))
+                        String::from_redis_value_ref(pass)
+                            .map(Rule::AddHashedPass)
+                            .map_err(|_| ParsingError::from("Expect ACL passwords to be strings"))
                     })
                     .collect::<Result<_, ParsingError>>()?;
                 self.passwords = p;
@@ -453,7 +454,10 @@ impl FromRedisValue for AclInfo {
         } else if let Some(seq) = v.as_sequence() {
             // Sequence (array or set) case: must be alternating key/value entries.
             if seq.len() % 2 != 0 {
-                return Err(not_convertible_error!(v, ""));
+                // The reply isn't included, since it may hold password hashes.
+                return Err(ParsingError::from(
+                    "Expect ACL user info to alternate between keys and values",
+                ));
             }
             for chunk in seq.as_chunks::<2>().0 {
                 let name = &chunk[0];
@@ -620,6 +624,26 @@ mod tests {
             let debug = format!("{info:?}");
             assert!(debug.contains("Pass(\"<redacted>\")"), "{debug}");
             assert!(!debug.contains("hunter2"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn parsing_errors_do_not_print_password_hashes() {
+        let string = |s: &str| Value::BulkString(s.as_bytes().to_vec());
+        let hashes = || Value::Array(vec![string("somehash")]);
+
+        for reply in [
+            // Odd number of items
+            Value::Array(vec![string("passwords"), hashes(), string("flags")]),
+            // Passwords aren't an array
+            Value::Array(vec![string("passwords"), string("somehash")]),
+            // A password isn't a string
+            Value::Array(vec![string("passwords"), Value::Array(vec![hashes()])]),
+            // Passwords in place of a key
+            Value::Array(vec![hashes(), string("flags")]),
+        ] {
+            let error = AclInfo::from_redis_value(reply).unwrap_err();
+            assert!(!format!("{error:?}").contains("somehash"), "{error:?}");
         }
     }
 
