@@ -8,6 +8,15 @@ use super::NodeAddress;
 use super::slot_map::SlotRange;
 use crate::{RedisResult, Value, connection::is_wildcard_address};
 
+/// Reads a slot number or a port. A number that doesn't fit is rejected, since it must not wrap
+/// around to some other slot or port.
+fn parse_u16(value: &Value) -> Option<u16> {
+    match value {
+        Value::Int(number) => u16::try_from(*number).ok(),
+        _ => None,
+    }
+}
+
 // Parse slot data from raw redis value.
 pub(crate) fn parse_slots(
     raw_slot_resp: Value,
@@ -25,15 +34,7 @@ pub(crate) fn parse_slots(
                 continue;
             }
 
-            let start = if let Value::Int(start) = item[0] {
-                start as u16
-            } else {
-                continue;
-            };
-
-            let end = if let Value::Int(end) = item[1] {
-                end as u16
-            } else {
+            let (Some(start), Some(end)) = (parse_u16(&item[0]), parse_u16(&item[1])) else {
                 continue;
             };
 
@@ -65,11 +66,7 @@ pub(crate) fn parse_slots(
                     return None;
                 }
 
-                let port = if let Value::Int(port) = node[1] {
-                    port as u16
-                } else {
-                    return None;
-                };
+                let port = parse_u16(&node[1])?;
                 // if the hostname was already seen, we'll prefer to take it, in order to reduce fragmentation
                 let hostname = match hosts.get(hostname.as_ref()) {
                     Some(host) => host.clone(),
@@ -148,5 +145,66 @@ mod tests {
         let view_v6 = Value::Array(vec![slot_value_with_replicas(200, 300, vec![("::", 7001)])]);
         let slots_v6 = parse_slots(view_v6, "answer6.host").unwrap();
         assert_eq!(slots_v6[0].master, "answer6.host:7001");
+    }
+
+    fn raw_slot_value(start: i64, end: i64, ports: &[i64]) -> Value {
+        let mut slot = vec![Value::Int(start), Value::Int(end)];
+        slot.extend(ports.iter().map(|port| {
+            Value::Array(vec![Value::BulkString(b"node".to_vec()), Value::Int(*port)])
+        }));
+        Value::Array(slot)
+    }
+
+    #[test]
+    fn parse_slots_skips_ranges_with_an_invalid_slot() {
+        for (start, end) in [
+            (0, 65536 + 100),
+            (65536, 65536 + 100),
+            (-65536, 100),
+            (-1, 100),
+            (0, -1),
+            (0, i64::MAX),
+            (i64::MIN, 100),
+        ] {
+            let view = Value::Array(vec![
+                raw_slot_value(start, end, &[6379]),
+                raw_slot_value(200, 300, &[6380]),
+            ]);
+
+            let slots = parse_slots(view, "node").unwrap();
+            assert_eq!(slots, vec![slot_range(200, 300, &[6380])], "{start}-{end}");
+        }
+    }
+
+    #[test]
+    fn parse_slots_accepts_the_whole_slot_range() {
+        let view = Value::Array(vec![
+            raw_slot_value(0, 0, &[1]),
+            raw_slot_value(1, 16383, &[65535]),
+        ]);
+
+        let slots = parse_slots(view, "node").unwrap();
+        assert_eq!(
+            slots,
+            vec![slot_range(0, 0, &[1]), slot_range(1, 16383, &[65535])]
+        );
+    }
+
+    #[test]
+    fn parse_slots_skips_nodes_with_an_invalid_port() {
+        for port in [65536, 65536 + 6379, -1, 6379 - 65536, i64::MAX, i64::MIN] {
+            let view = Value::Array(vec![
+                raw_slot_value(0, 100, &[6379, port, 6380]),
+                raw_slot_value(101, 200, &[port]),
+            ]);
+
+            let slots = parse_slots(view, "node").unwrap();
+            assert_eq!(slots, vec![slot_range(0, 100, &[6379, 6380])], "{port}");
+        }
+    }
+
+    fn slot_range(start: u16, end: u16, ports: &[u16]) -> SlotRange {
+        let mut nodes = ports.iter().map(|port| NodeAddress::new("node", *port));
+        SlotRange::new(start, end, nodes.next().unwrap(), nodes.collect())
     }
 }
