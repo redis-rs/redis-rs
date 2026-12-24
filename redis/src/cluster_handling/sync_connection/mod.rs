@@ -103,6 +103,12 @@ use rand::{rng, seq::IteratorRandom};
 
 pub use pipeline::{ClusterPipeline, cluster_pipe};
 
+#[derive(Clone, Copy)]
+enum RetryScope {
+    Standard,
+    RedirectsOnly,
+}
+
 #[derive(Clone)]
 enum Input<'a> {
     Slice {
@@ -703,27 +709,41 @@ where
         self.execute_on_all(input, slots.addresses_for_all_primaries())
     }
 
-    fn execute_multi_slot<'a, 'b>(
-        &'a self,
+    fn execute_multi_slot(
+        &self,
         input: Input,
-        slots: &'a mut SlotMap,
-        connections: &'a mut HashMap<NodeAddress, C>,
-        routes: &'b [(Route, Vec<usize>)],
-    ) -> Vec<RedisResult<(&'a NodeAddress, Value)>>
-    where
-        'b: 'a,
-    {
-        slots
-            .addresses_for_multi_slot(routes, self.routing_strategy.as_deref())
-            .enumerate()
-            .map(|(index, addr)| {
-                let addr = addr
-                    .ok_or_else(|| RedisError::from((ErrorKind::Io, "Couldn't find connection")))?;
-                let connection = self.get_connection_by_addr(connections, addr)?;
-                let (_, indices) = routes.get(index).unwrap();
+        routes: &[(Route, Vec<usize>)],
+    ) -> Vec<RedisResult<(NodeAddress, Value)>> {
+        routes
+            .iter()
+            .map(|(route, indices)| {
+                let target = self
+                    .slots
+                    .borrow()
+                    .slot_addr_for_route(*route, self.routing_strategy.as_deref())
+                    .map(|addr| SingleNodeRoutingInfo::ByAddress {
+                        host: addr.host().to_string(),
+                        port: addr.port(),
+                    })
+                    .ok_or((ErrorKind::Io, "Couldn't find connection"))?;
                 let cmd =
                     crate::cluster_routing::command_for_multi_slot_indices(&input, indices.iter());
-                connection.req_command(&cmd).map(|res| (addr, res))
+                self.request_single(
+                    target,
+                    RetryScope::RedirectsOnly,
+                    |conn, can_retry| match conn.req_command(&cmd)? {
+                        Value::ServerError(err)
+                            if can_retry
+                                && matches!(
+                                    err.retry_method(),
+                                    RetryMethod::AskRedirect | RetryMethod::MovedRedirect
+                                ) =>
+                        {
+                            Err(err.into())
+                        }
+                        value => Ok(value),
+                    },
+                )
             })
             .collect()
     }
@@ -734,48 +754,21 @@ where
         routing: MultipleNodeRoutingInfo,
         response_policy: Option<ResponsePolicy>,
     ) -> RedisResult<Value> {
-        if let MultipleNodeRoutingInfo::MultiSlot((routes, pattern)) = &routing
-            && response_policy == Some(ResponsePolicy::CombineArrays)
-            && input
-                .command()
-                .is_some_and(|cmd| crate::commands::is_readonly_cmd(&cmd))
-        {
-            // Retry each split read independently so a redirect never replays the other slots.
-            let results = routes
-                .iter()
-                .map(|(route, indices)| {
-                    let cmd = crate::cluster_routing::command_for_multi_slot_indices(
-                        &input,
-                        indices.iter(),
-                    );
-                    self.request(
-                        Input::Cmd(&cmd),
-                        Some(RoutingInfo::SingleNode(
-                            SingleNodeRoutingInfo::SpecificNode(*route),
-                        )),
-                    )
-                    .map(Value::from)
-                })
-                .collect::<RedisResult<_>>()?;
-            return crate::cluster_routing::combine_and_sort_array_results(
-                results, routes, pattern,
-            );
-        }
-
-        let mut connections = self.connections.borrow_mut();
-        let mut slots = self.slots.borrow_mut();
-
         let results = match &routing {
             MultipleNodeRoutingInfo::MultiSlot((routes, _)) => {
-                self.execute_multi_slot(input, &mut slots, &mut connections, routes)
+                self.execute_multi_slot(input, routes)
             }
-            MultipleNodeRoutingInfo::AllMasters => {
-                drop(connections);
-                self.execute_on_all_primaries(input, &mut slots)
-            }
-            MultipleNodeRoutingInfo::AllNodes => {
-                drop(connections);
-                self.execute_on_all_nodes(input, &mut slots)
+            MultipleNodeRoutingInfo::AllMasters | MultipleNodeRoutingInfo::AllNodes => {
+                let mut slots = self.slots.borrow_mut();
+                let results = if matches!(routing, MultipleNodeRoutingInfo::AllMasters) {
+                    self.execute_on_all_primaries(input, &mut slots)
+                } else {
+                    self.execute_on_all_nodes(input, &mut slots)
+                };
+                results
+                    .into_iter()
+                    .map(|result| result.map(|(addr, value)| (addr.clone(), value)))
+                    .collect()
             }
         };
 
@@ -903,7 +896,6 @@ where
         }
     }
 
-    #[allow(clippy::unnecessary_unwrap)]
     fn request(&self, input: Input, route_option: Option<RoutingInfo>) -> RedisResult<Output> {
         let single_node_routing = match route_option {
             Some(RoutingInfo::SingleNode(single_node_routing)) => single_node_routing,
@@ -915,6 +907,18 @@ where
             None => fail!(UNROUTABLE_ERROR),
         };
 
+        self.request_single(single_node_routing, RetryScope::Standard, |conn, _| {
+            input.send(conn)
+        })
+        .map(|(_, value)| value)
+    }
+
+    fn request_single<T>(
+        &self,
+        single_node_routing: SingleNodeRoutingInfo,
+        retry_scope: RetryScope,
+        send: impl Fn(&mut C, bool) -> RedisResult<T>,
+    ) -> RedisResult<(NodeAddress, T)> {
         let mut retries = 0;
         let mut redirected = None::<Redirect>;
 
@@ -957,12 +961,30 @@ where
                         }
                     }
                 };
-                (addr, conn.and_then(|conn| input.send(conn)))
+                (
+                    addr,
+                    conn.and_then(|conn| {
+                        send(
+                            conn,
+                            retries < self.cluster_params.retry_params.number_of_retries,
+                        )
+                    }),
+                )
             };
 
             match rv {
-                Ok(rv) => return Ok(rv),
+                Ok(rv) => return Ok((addr, rv)),
                 Err(err) => {
+                    // A split write may already have executed if its reply was lost.
+                    // MOVED and ASK are rejections, so only those are safe to send again.
+                    if matches!(retry_scope, RetryScope::RedirectsOnly)
+                        && !matches!(
+                            err.retry_method(),
+                            RetryMethod::AskRedirect | RetryMethod::MovedRedirect
+                        )
+                    {
+                        return Err(err);
+                    }
                     if err.kind() == ErrorKind::ClusterConnectionNotFound
                         && *self.auto_reconnect.borrow()
                     {

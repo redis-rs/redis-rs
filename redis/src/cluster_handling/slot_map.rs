@@ -91,6 +91,7 @@ impl SlotMap {
         self.all_unique_addresses(false)
     }
 
+    #[cfg(any(feature = "cluster-async", test))]
     pub fn addresses_for_multi_slot<'a, 'b>(
         &'a self,
         routes: &'b [(Route, Vec<usize>)],
