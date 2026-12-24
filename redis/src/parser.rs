@@ -475,16 +475,25 @@ where
                     })
                 };
                 let blob = || {
-                    int().then_partial(move |size| {
-                        if *size < 0 {
-                            unexpected_any("Blob length must not be negative").left()
-                        } else {
+                    // Reject here, not with `unexpected_any` in `then_partial`:
+                    // that is a peek error, which at end of input is reported
+                    // as unexpected EOF (and buffered as incomplete by the
+                    // async codec) instead of a parse error.
+                    int()
+                        .and_then(|size| {
+                            if size < 0 {
+                                Err(StreamErrorFor::<I>::message_static_message(
+                                    "Blob length must not be negative",
+                                ))
+                            } else {
+                                Ok(size)
+                            }
+                        })
+                        .then_partial(move |size| {
                             take(*size as usize)
                                 .map(|bs: &[u8]| String::from_utf8_lossy(bs).to_string())
                                 .skip(crlf())
-                                .right()
-                        }
-                    })
+                        })
                 };
 
                 let array = || {
