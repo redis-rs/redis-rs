@@ -476,9 +476,14 @@ where
                 };
                 let blob = || {
                     int().then_partial(move |size| {
-                        take(*size as usize)
-                            .map(|bs: &[u8]| String::from_utf8_lossy(bs).to_string())
-                            .skip(crlf())
+                        if *size < 0 {
+                            unexpected_any("Blob length must not be negative").left()
+                        } else {
+                            take(*size as usize)
+                                .map(|bs: &[u8]| String::from_utf8_lossy(bs).to_string())
+                                .skip(crlf())
+                                .right()
+                        }
                     })
                 };
 
@@ -1811,6 +1816,15 @@ mod tests {
                 detail: Some(arcstr::literal!("invalid syntax"))
             }))
         );
+    }
+
+    #[test]
+    fn decode_resp3_negative_blob_length() {
+        // Blob errors and verbatim strings have no null form: a negative
+        // length is malformed, not a payload of `usize::MAX` bytes.
+        assert_matches!(parse_redis_value(b"!-1\r\n"), Err(_));
+        assert_matches!(parse_redis_value(b"=-1\r\n"), Err(_));
+        assert_matches!(parse_redis_value(b"*1\r\n!-1\r\n"), Err(_));
     }
 
     #[test]
