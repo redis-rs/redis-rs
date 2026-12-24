@@ -8,7 +8,7 @@ use futures_util::{
 use std::pin::Pin;
 #[cfg(feature = "cache-aio")]
 use std::time::Duration;
-use std::{fmt, io::Write};
+use std::{borrow::Cow, fmt, io::Write};
 
 use crate::pipeline::Pipeline;
 use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, Value, from_redis_value};
@@ -33,7 +33,7 @@ pub enum Arg<D> {
 ///
 /// The type is intentionally opaque: it exposes a curated set of read-only accessors so that
 /// the underlying storage can evolve without breaking callers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct CmdRef<'a> {
     // The contiguous argument bytes belonging to this command.
     data: &'a [u8],
@@ -81,7 +81,72 @@ impl ReplyHint {
     }
 }
 
+impl fmt::Debug for CmdRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (data, args) = self.redacted_data_and_args();
+        let mut debug_struct = f.debug_struct("CmdRef");
+        debug_struct
+            .field("data", &data)
+            .field("args", &args)
+            .field("data_start", &self.data_start)
+            .field("cursor", &self.cursor)
+            .field("no_response", &self.no_response)
+            .field("ignored", &self.ignored);
+
+        #[cfg(feature = "cache-aio")]
+        debug_struct.field("cache", self.cache);
+
+        debug_struct.finish()
+    }
+}
+
+/// Returns how many of a command's leading arguments can be printed, if the ones after them may
+/// hold credentials.
+fn args_before_credentials<'a>(args: impl Iterator<Item = Arg<&'a [u8]>>) -> Option<usize> {
+    let mut args = args.map(|arg| match arg {
+        Arg::Simple(bytes) => bytes.to_ascii_uppercase(),
+        Arg::Cursor => Vec::new(),
+    });
+
+    match args.next()?.as_slice() {
+        b"AUTH" => Some(1),
+        // The username is printed, the rules aren't.
+        b"ACL" => (args.next()? == b"SETUSER").then_some(3),
+        // The credentials follow an option or a parameter such as `AUTH2`, `requirepass`,
+        // `masterauth` or `auth-pass`. A key or a name may match too, which only hides more.
+        b"HELLO" | b"MIGRATE" | b"CONFIG" | b"SENTINEL" => args
+            .position(|arg| {
+                arg.windows(4)
+                    .any(|window| window == b"AUTH" || window == b"PASS")
+            })
+            // The command's name, and the matching argument itself.
+            .map(|position| position + 2),
+        _ => None,
+    }
+}
+
 impl<'a> CmdRef<'a> {
+    /// Returns the data and the args for `Debug` output, without arguments that may hold
+    /// credentials. Those args are left out altogether, since their offsets reveal their length.
+    fn redacted_data_and_args(&self) -> (Cow<'a, str>, &'a [Arg<usize>]) {
+        let printed = args_before_credentials(self.args_iter()).unwrap_or(self.args.len());
+        if printed >= self.args.len() {
+            return (String::from_utf8_lossy(self.data), self.args);
+        }
+
+        let args = &self.args[..printed];
+        let end = args
+            .iter()
+            .rev()
+            .find_map(|arg| match arg {
+                Arg::Simple(end) => Some(end - self.data_start),
+                Arg::Cursor => None,
+            })
+            .unwrap_or(0);
+        let data = String::from_utf8_lossy(&self.data[..end]) + "<redacted>";
+        (data, args)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         data: &'a [u8],
@@ -107,7 +172,6 @@ impl<'a> CmdRef<'a> {
     }
 
     /// Creates a view borrowing from a standalone [`Cmd`].
-    #[cfg(feature = "cache-aio")]
     pub(crate) fn from_cmd(cmd: &'a Cmd) -> Self {
         CmdRef {
             data: &cmd.data,
@@ -292,10 +356,11 @@ pub struct Cmd {
 
 impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (data, args) = CmdRef::from_cmd(self).redacted_data_and_args();
         let mut debug_struct = f.debug_struct("Cmd");
         debug_struct
-            .field("data", &String::from_utf8_lossy(&self.data).as_ref())
-            .field("args", &self.args)
+            .field("data", &data)
+            .field("args", &args)
             .field("cursor", &self.cursor)
             .field("no_response", &self.no_response);
 
@@ -1419,6 +1484,67 @@ mod tests {
         assert_eq!(c.arg_idx(2), Some(&b"42"[..]));
         assert_eq!(c.arg_idx(3), None);
         assert_eq!(c.arg_idx(4), None);
+    }
+
+    #[test]
+    fn debug_does_not_print_credentials() {
+        for (args, printed) in [
+            (&["AUTH", "hunter2"][..], "AUTH"),
+            (&["auth", "user", "hunter2"], "auth"),
+            (&["HELLO", "3", "AUTH", "user", "hunter2"], "HELLO3AUTH"),
+            (
+                &["ACL", "SETUSER", "user", "on", ">hunter2"],
+                "ACLSETUSERuser",
+            ),
+            (
+                &["CONFIG", "SET", "maxclients", "9", "requirepass", "hunter2"],
+                "CONFIGSETmaxclients9requirepass",
+            ),
+            (
+                &["SENTINEL", "SET", "master", "auth-pass", "hunter2"],
+                "SENTINELSETmasterauth-pass",
+            ),
+            (
+                &["MIGRATE", "h", "1", "k", "0", "9", "AUTH2", "u", "hunter2"],
+                "MIGRATEh1k09AUTH2",
+            ),
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(args);
+            let mut pipeline = crate::pipe();
+            pipeline.cmd("GET").arg("key").add_command(cmd.clone());
+
+            // The pipeline's command isn't the first, so its offsets don't start at 0.
+            for debug in [format!("{cmd:?}"), format!("{pipeline:?}")] {
+                let expected = format!("data: \"{printed}<redacted>\"");
+                assert!(debug.contains(&expected), "{debug}");
+                assert!(!debug.contains("hunter2"), "{debug}");
+                // Neither the credentials' bytes nor the offset that reveals their length.
+                assert!(!debug.contains("104, 117, 110"), "{debug}");
+                let end = cmd.data.len();
+                assert!(!debug.contains(&format!("Simple({end})")), "{debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn debug_prints_commands_without_credentials() {
+        for args in [
+            &["SET", "auth", "pass"][..],
+            &["ACL", "GETUSER", "user"],
+            &["CONFIG", "GET", "requirepass"],
+            &["HELLO", "3"],
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(args);
+            let debug = format!("{cmd:?}");
+            assert!(
+                debug.contains(&format!("data: \"{}\"", args.concat())),
+                "{debug}"
+            );
+            assert!(!debug.contains("redacted"), "{debug}");
+        }
+        assert!(format!("{:?}", Cmd::new()).contains("data: \"\", args: []"));
     }
 
     fn hinted_cmd() -> Cmd {

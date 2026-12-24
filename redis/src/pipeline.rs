@@ -27,7 +27,7 @@ pub(crate) struct CommandRecord {
 }
 
 /// Represents a redis command pipeline.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Pipeline {
     pub(crate) data: Vec<u8>,
     pub(crate) args: Vec<Arg<usize>>,
@@ -38,6 +38,25 @@ pub struct Pipeline {
     /// will confirm it. See [`ExpectedConfirmations`].
     #[cfg(feature = "aio")]
     pub(crate) subscription_confirmations: Option<ExpectedConfirmations>,
+}
+
+impl std::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The shared buffers aren't printed, since they may hold credentials. `CmdRef` redacts them.
+        let mut debug_struct = f.debug_struct("Pipeline");
+        debug_struct
+            .field("commands", &self.cmd_iter().collect::<Vec<_>>())
+            .field("transaction_mode", &self.transaction_mode)
+            .field("ignore_errors", &self.ignore_errors);
+
+        #[cfg(feature = "aio")]
+        debug_struct.field(
+            "subscription_confirmations",
+            &self.subscription_confirmations,
+        );
+
+        debug_struct.finish()
+    }
 }
 
 /// How many confirmation messages the server sends for a pub/sub subscription command.
