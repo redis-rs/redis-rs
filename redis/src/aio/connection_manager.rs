@@ -18,6 +18,7 @@ use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use futures_channel::oneshot;
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use futures_util::stream::StreamExt;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -229,6 +230,16 @@ impl ConnectionManagerConfig {
     /// See [`AsyncConnectionConfig::set_concurrency_limit`] for full semantics.
     pub fn set_concurrency_limit(mut self, limit: usize) -> Self {
         self.connection_config = self.connection_config.set_concurrency_limit(limit);
+        self
+    }
+
+    /// Sets the codec buffer trim threshold for every managed connection.
+    ///
+    /// See [`AsyncConnectionConfig::set_codec_buffer_trim_threshold`] for details.
+    pub fn set_codec_buffer_trim_threshold(mut self, threshold: Option<NonZeroUsize>) -> Self {
+        self.connection_config = self
+            .connection_config
+            .set_codec_buffer_trim_threshold(threshold);
         self
     }
 
@@ -853,6 +864,30 @@ mod tests {
         assert_eq!(
             manager.0.connection_config.write_backpressure_boundary,
             Some(16 * 1024 * 1024)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lazy_connection_manager_wires_codec_buffer_trim_threshold() {
+        for config in [
+            ConnectionManagerConfig::new(),
+            ConnectionManagerConfig::new().set_codec_buffer_trim_threshold(None),
+        ] {
+            let client = Client::open("redis://127.0.0.1/").unwrap();
+            let manager = ConnectionManager::new_lazy_with_config(client, config).unwrap();
+            assert_eq!(
+                manager.0.connection_config.codec_buffer_trim_threshold,
+                None
+            );
+        }
+
+        let client = Client::open("redis://127.0.0.1/").unwrap();
+        let config = ConnectionManagerConfig::new()
+            .set_codec_buffer_trim_threshold(NonZeroUsize::new(128 * 1024));
+        let manager = ConnectionManager::new_lazy_with_config(client, config).unwrap();
+        assert_eq!(
+            manager.0.connection_config.codec_buffer_trim_threshold,
+            NonZeroUsize::new(128 * 1024)
         );
     }
 
