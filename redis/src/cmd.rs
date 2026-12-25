@@ -886,6 +886,8 @@ pub fn pipe() -> Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "aio")]
+    use assert_matches::assert_matches;
     #[cfg(feature = "bytes")]
     use bytes::BufMut;
 
@@ -1168,10 +1170,10 @@ mod tests {
             Poll::Ready(Some(Ok(1)))
         );
         // An item that fails to convert doesn't end the iteration.
-        assert!(matches!(
+        assert_matches!(
             Pin::new(&mut iter).poll_next(&mut cx),
             Poll::Ready(Some(Err(_)))
-        ));
+        );
         assert_eq!(
             Pin::new(&mut iter).poll_next(&mut cx),
             Poll::Ready(Some(Ok(2)))

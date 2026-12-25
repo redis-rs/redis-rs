@@ -4665,11 +4665,10 @@ mod basic {
         let element_search_results: Value = con
             .vsim(key, VectorSimilaritySearchInput::Element(point_of_interest))
             .unwrap();
-        if let Value::Array(results_array) = &element_search_results {
-            assert_eq!(results_array[0], redis_value!(point_of_interest));
-        } else {
-            panic!("Expected array result from VSIM, got {element_search_results:?}");
-        }
+        assert_matches!(
+            element_search_results,
+            Value::Array(results) if results.first() == Some(&redis_value!(point_of_interest))
+        );
 
         // Test 2: Search using the FP32 and VALUES variants
         let query_vector_f32 = vec![0.9f32, 0.1f32];
@@ -4736,17 +4735,9 @@ mod basic {
                     .iter()
                     .find_map(|(k, v)| (k == &point_key).then_some(v));
 
-                assert!(
-                    score.is_some(),
-                    "Point of interest not found in results map"
-                );
-
                 // Verify the point of interest is present with score 1.0.
                 // In RESP3, the score would be a Double (1.0) instead of a BulkString.
-                match score.unwrap() {
-                    Value::Double(val) => assert_approx_eq!(*val, 1.0, 0.001),
-                    other => panic!("Unexpected score format: {other:?}"),
-                }
+                assert_matches!(score, Some(Value::Double(val)) if (val - 1.0).abs() < 0.001);
             }
             other => {
                 panic!("Expected array or map result from VSIM, got {other:?}");
@@ -4763,14 +4754,10 @@ mod basic {
             )
             .unwrap();
 
-        if let Value::Array(results_array) = &element_search_results {
-            assert_eq!(results_array.len(), 3);
-            assert_eq!(results_array[0], redis_value!("pt:A"));
-            assert_eq!(results_array[1], redis_value!("pt:C"));
-            assert_eq!(results_array[2], redis_value!("pt:B"));
-        } else {
-            panic!("Expected array result from VSIM, got {element_search_results:?}");
-        }
+        assert_eq!(
+            element_search_results,
+            redis_value!(["pt:A", "pt:C", "pt:B"])
+        );
 
         let opts =
             VSimOptions::default().set_filter_expression(".size == \"large\" && .price > 20.00");
@@ -4781,13 +4768,7 @@ mod basic {
                 &opts,
             )
             .unwrap();
-        if let Value::Array(results_array) = &element_search_results {
-            assert_eq!(results_array.len(), 2);
-            assert_eq!(results_array[0], redis_value!("pt:C"));
-            assert_eq!(results_array[1], redis_value!("pt:B"));
-        } else {
-            panic!("Expected array result from VSIM, got {element_search_results:?}");
-        }
+        assert_eq!(element_search_results, redis_value!(["pt:C", "pt:B"]));
     }
 
     #[test]
@@ -4857,15 +4838,13 @@ mod basic {
                 )
                 .unwrap();
 
-            if let Value::Array(embeddings_array) = &current_point_embeddings_raw {
-                assert_eq!(embeddings_array.len(), expected_embedding_response_length);
-                assert_eq!(
-                    embeddings_array[0],
-                    redis_value!(simple:expected_embedding_response_quantization),
-                );
-            } else {
-                panic!("Expected array result from VEMB RAW, got {current_point_embeddings_raw:?}");
-            }
+            assert_matches!(
+                current_point_embeddings_raw,
+                Value::Array(embeddings)
+                    if embeddings.len() == expected_embedding_response_length
+                        && embeddings[0]
+                            == redis_value!(simple:expected_embedding_response_quantization)
+            );
         }
 
         // VINFO testing section
