@@ -197,7 +197,7 @@ mod cluster_async {
             .route_command(redis::cmd("ping"), second_node)
             .await
             .unwrap();
-        assert!(result.is_err_and(|err| err.is_unrecoverable_error()));
+        assert_matches!(result, Err(err) if err.is_unrecoverable_error());
     }
 
     #[async_test]

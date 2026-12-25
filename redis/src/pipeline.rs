@@ -460,6 +460,7 @@ mod tests {
     };
 
     use super::*;
+    use assert_matches::assert_matches;
 
     fn test_pipe() -> Pipeline {
         let mut pipeline = pipe();
@@ -511,10 +512,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(result[0], Ok::<Value, RedisError>(Value::Okay));
-        assert!(
-            result[1]
-                .clone()
-                .is_err_and(|e| e.to_string().contains("CrossSlot"))
-        );
+        assert_matches!(&result[1], Err(err) if err.to_string().contains("CrossSlot"));
     }
 }

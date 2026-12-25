@@ -789,6 +789,7 @@ mod entra_id_mock_tests {
     use crate::{
         EntraIdCredentialsProvider, REDIS_SCOPE_DEFAULT, RetryConfig, StreamingCredentialsProvider,
     };
+    use assert_matches::assert_matches;
     use azure_core::Error as AzureError;
     use azure_core::credentials::{AccessToken, Secret, TokenCredential};
     use azure_core::time::{Duration, OffsetDateTime};
@@ -1002,16 +1003,11 @@ mod entra_id_mock_tests {
 
         // Test that the stream returns an error once the maximum number of retries is reached
         let mut stream = provider.subscribe();
-        if let Some(result) = stream.next().await {
-            assert!(call_count_ref.load(Ordering::SeqCst) > 0);
-            assert!(result.is_err());
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("authentication failed")
-            );
-        }
+        assert_matches!(
+            stream.next().await,
+            Some(Err(err)) if err.to_string().contains("authentication failed")
+        );
+        assert!(call_count_ref.load(Ordering::SeqCst) > 0);
     }
 
     #[tokio::test]

@@ -608,6 +608,7 @@ impl TryFrom<RedisError> for ServerError {
 mod tests {
     use super::*;
     use crate::{Value, parse_redis_value};
+    use assert_matches::assert_matches;
 
     fn authentication_failure(reply: &[u8]) -> RedisError {
         let Value::ServerError(err) = parse_redis_value(reply).unwrap() else {
@@ -623,7 +624,7 @@ mod tests {
         );
 
         assert_eq!(err.kind(), ErrorKind::AuthenticationFailed);
-        assert!(matches!(err.retry_method(), RetryMethod::Reconnect));
+        assert_matches!(err.retry_method(), RetryMethod::Reconnect);
         assert_eq!(err.code(), Some("WRONGPASS"));
         assert_eq!(
             err.detail(),
@@ -674,6 +675,7 @@ mod tests {
     mod actionable_error_in_aborted_transaction {
         use super::super::*;
         use crate::{Value, parse_redis_value};
+        use assert_matches::assert_matches;
 
         fn server_error(reply: &[u8]) -> ServerError {
             let Value::ServerError(err) = parse_redis_value(reply).unwrap() else {
@@ -700,10 +702,7 @@ mod tests {
             let actionable = err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(actionable.kind(), Some(ServerErrorKind::Moved));
-            assert!(matches!(
-                actionable.retry_method(),
-                RetryMethod::MovedRedirect
-            ));
+            assert_matches!(actionable.retry_method(), RetryMethod::MovedRedirect);
             assert_eq!(actionable.redirect_node(), Some(("foo:6380", 123)));
         }
 
@@ -714,10 +713,7 @@ mod tests {
             let actionable = err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(actionable.kind(), Some(ServerErrorKind::Ask));
-            assert!(matches!(
-                actionable.retry_method(),
-                RetryMethod::AskRedirect
-            ));
+            assert_matches!(actionable.retry_method(), RetryMethod::AskRedirect);
             assert_eq!(actionable.redirect_node(), Some(("foo:6380", 123)));
         }
 
@@ -730,10 +726,7 @@ mod tests {
             let actionable = err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(actionable.kind(), Some(ServerErrorKind::TryAgain));
-            assert!(matches!(
-                actionable.retry_method(),
-                RetryMethod::WaitAndRetry
-            ));
+            assert_matches!(actionable.retry_method(), RetryMethod::WaitAndRetry);
         }
 
         #[test]
@@ -791,7 +784,7 @@ mod tests {
             err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(err.kind(), ErrorKind::Server(ServerErrorKind::ExecAbort));
-            assert!(matches!(err.retry_method(), RetryMethod::NoRetry));
+            assert_matches!(err.retry_method(), RetryMethod::NoRetry);
             assert_eq!(err.redirect_node(), None);
         }
     }
