@@ -194,6 +194,8 @@ impl RedisRuntime for Smol {
         Ok(tls_connector
             .connect(hostname, tcp_stream)
             .await
+            // Another attempt may succeed, so this is an I/O error, as it is with rustls.
+            .map_err(io::Error::other)
             .map(|con| Self::TcpTls(SmolWrapped::new(Box::new(con))))?)
     }
 

@@ -264,4 +264,40 @@ mod tests {
             assert!(err.to_string().contains("localhost"));
         }
     }
+
+    #[cfg(any(
+        feature = "tokio-native-tls-comp",
+        feature = "tokio-rustls-comp",
+        feature = "smol-native-tls-comp",
+        feature = "smol-rustls-comp"
+    ))]
+    mod tls_handshake {
+        use crate::{RedisError, aio::RedisRuntime};
+
+        /// The error from a server that closes the connection instead of answering the handshake.
+        async fn handshake_error<T: RedisRuntime>() -> RedisError {
+            redis_test::utils::start_tls_crypto_provider();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || drop(listener.accept()));
+            T::connect_tcp_tls("127.0.0.1", addr, false, &None, &Default::default())
+                .await
+                .err()
+                .unwrap()
+        }
+
+        #[cfg(any(feature = "tokio-native-tls-comp", feature = "tokio-rustls-comp"))]
+        #[tokio::test]
+        async fn test_failed_tls_handshake_is_an_io_error_on_tokio() {
+            let err = handshake_error::<crate::aio::tokio::Tokio>().await;
+            assert!(err.is_io_error(), "{err:?}");
+        }
+
+        #[cfg(any(feature = "smol-native-tls-comp", feature = "smol-rustls-comp"))]
+        #[test]
+        fn test_failed_tls_handshake_is_an_io_error_on_smol() {
+            let err = smol::block_on(handshake_error::<crate::aio::smol::Smol>());
+            assert!(err.is_io_error(), "{err:?}");
+        }
+    }
 }

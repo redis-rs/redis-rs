@@ -131,6 +131,8 @@ impl RedisRuntime for Tokio {
         Ok(tls_connector
             .connect(hostname, connect_tcp(&socket_addr, tcp_settings).await?)
             .await
+            // Another attempt may succeed, so this is an I/O error, as it is with rustls.
+            .map_err(io::Error::other)
             .map(|con| Tokio::TcpTls(Box::new(con)))?)
     }
 
