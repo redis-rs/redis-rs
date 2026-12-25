@@ -115,17 +115,15 @@
 //!
 //! redis-rs knows different ways to define where a connection should
 //! go.  The parameter to [Client::open] needs to implement the
-//! [IntoConnectionInfo] trait of which there are three implementations:
+//! [IntoConnectionInfo] trait (see its documentation for the types that
+//! implement it), for example a string in one of the URL formats below.
 //!
-//! * string slices in `redis://` URL format.
-//! * URL objects from the redis-url crate.
-//! * [ConnectionInfo] objects.
-//!
-//! The URL format is `redis://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
+//! The URL format is `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
+//! (`rediss` and `valkeys` connect over TLS and need one of the TLS features above).
 //!
 //! If Unix socket support is available you can use a unix URL in this format:
 //!
-//! `redis+unix:///<path>[?db=<db>[&pass=<password>][&user=<username>][&protocol=<protocol>]]`
+//! `{redis+unix|valkey+unix}:///<path>[?db=<db>[&pass=<password>][&user=<username>][&protocol=<protocol>]]`
 //!
 //! For compatibility with some other libraries for Redis, the "unix" scheme
 //! is also supported:
