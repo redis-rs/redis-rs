@@ -115,12 +115,8 @@
 //!
 //! redis-rs knows different ways to define where a connection should
 //! go.  The parameter to [Client::open] needs to implement the
-//! [IntoConnectionInfo] trait, which is implemented for:
-//!
-//! * string slices and `String`s in one of the URL formats below.
-//! * `url::Url` objects from the `url` crate.
-//! * `(host, port)` tuples, which connect over plain TCP.
-//! * [ConnectionAddr] and [ConnectionInfo] objects.
+//! [IntoConnectionInfo] trait (see its documentation for the types that
+//! implement it), for example a string in one of the URL formats below.
 //!
 //! The URL format is `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
 //! (`rediss` and `valkeys` connect over TLS and need one of the TLS features above).
