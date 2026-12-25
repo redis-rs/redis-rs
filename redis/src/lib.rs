@@ -195,14 +195,14 @@
 //! ```rust,no_run
 //! use redis::TypedCommands;
 //!
-//! fn fetch_an_integer() -> redis::RedisResult<isize> {
+//! fn fetch_an_integer() -> redis::RedisResult<Option<isize>> {
 //!     // connect to redis
 //!     let client = redis::Client::open("redis://127.0.0.1/")?;
 //!     let mut con = client.get_connection()?;
 //!     // `set` returns a `()`, so we don't need to specify the return type manually unlike in the previous example.
 //!     con.set("my_key", 42)?;
-//!     // `get_int` returns Result<Option<isize>>, as the key may not be found, or some error may occur.
-//!     Ok(con.get_int("my_key").unwrap().unwrap())
+//!     // `get_int` returns `RedisResult<Option<isize>>`: an error if the request fails, and `None` if the key isn't found.
+//!     con.get_int("my_key")
 //! }
 //! ```
 //!

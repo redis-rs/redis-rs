@@ -38,14 +38,14 @@ implements the `FromRedisValue` trait.
 ```rust
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> redis::RedisResult<isize> {
+fn fetch_an_integer() -> redis::RedisResult<Option<isize>> {
     // connect to redis
     let client = redis::Client::open("redis://127.0.0.1/")?;
     let mut con = client.get_connection()?;
     // `set` returns a `()`, so we don't need to specify the return type manually unlike in the next example.
     con.set("my_key", 42)?;
-    // `get_int` returns Result<Option<isize>>, as the key may not be found, or some error may occur.
-    Ok(con.get_int("my_key").unwrap().unwrap())
+    // `get_int` returns `RedisResult<Option<isize>>`: an error if the request fails, and `None` if the key isn't found.
+    con.get_int("my_key")
 }
 ```
 
@@ -210,13 +210,12 @@ you can specify multiple.
 use redis::cluster::ClusterClient;
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> String {
+fn fetch_a_string() -> redis::RedisResult<Option<String>> {
     let nodes = vec!["redis://127.0.0.1/"];
-    let client = ClusterClient::new(nodes).unwrap();
-    let mut connection = client.get_connection().unwrap();
-    connection.set("test", "test_data").unwrap();
-    let rv = connection.get("test").unwrap().unwrap();
-    return rv;
+    let client = ClusterClient::new(nodes)?;
+    let mut connection = client.get_connection()?;
+    connection.set("test", "test_data")?;
+    connection.get("test")
 }
 ```
 
@@ -229,13 +228,12 @@ with your preferred async runtime, e.g.:
 use redis::cluster::ClusterClient;
 use redis::AsyncTypedCommands;
 
-async fn fetch_an_integer() -> String {
+async fn fetch_a_string() -> redis::RedisResult<Option<String>> {
     let nodes = vec!["redis://127.0.0.1/"];
-    let client = ClusterClient::new(nodes).unwrap();
-    let mut connection = client.get_async_connection().await.unwrap();
-    connection.set("test", "test_data").await.unwrap();
-    let rv = connection.get("test").await.unwrap().unwrap();
-    return rv;
+    let client = ClusterClient::new(nodes)?;
+    let mut connection = client.get_async_connection().await?;
+    connection.set("test", "test_data").await?;
+    connection.get("test").await
 }
 ```
 
@@ -254,13 +252,13 @@ use redis::RedisResult;
 use redis::ToSingleRedisArg;
 
 // Result returns Ok(true) if the value was set
-// Result returns Err(e) if there was an error with the server itself OR serde_json was unable to serialize the boolean
-fn set_json_bool<P: ToSingleRedisArg>(key: P, path: P, b: bool) -> RedisResult<bool> {
-    let client = Client::open("redis://127.0.0.1").unwrap();
-    let mut connection = client.get_connection().unwrap();
+// Result returns Err(e) if connecting or the command failed, OR serde_json was unable to serialize the boolean
+fn set_json_bool<P: ToSingleRedisArg>(key: P, path: P, value: bool) -> RedisResult<bool> {
+    let client = Client::open("redis://127.0.0.1")?;
+    let mut connection = client.get_connection()?;
 
-    // runs `JSON.SET {key} {path} {b}`
-    connection.json_set(key, path, &b)
+    // runs `JSON.SET {key} {path} {value}`
+    connection.json_set(key, path, &value)
 }
 
 ```
