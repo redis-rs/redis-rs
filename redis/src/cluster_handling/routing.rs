@@ -1294,6 +1294,36 @@ mod tests_routing {
     }
 
     #[test]
+    fn test_digest_hash_expiry_and_vector_set_reads_can_be_served_by_replicas() {
+        for name in [
+            "DIGEST",
+            "HEXPIRETIME",
+            "HPEXPIRETIME",
+            "HPTTL",
+            "HTTL",
+            "VCARD",
+            "VDIM",
+            "VEMB",
+            "VGETATTR",
+            "VINFO",
+            "VLINKS",
+            "VRANDMEMBER",
+            "VSIM",
+        ] {
+            assert_eq!(
+                RoutingInfo::for_routable(cmd(name).arg("key")),
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(Route::with_key(
+                        "key",
+                        SlotAddr::ReplicaOptional
+                    ))
+                )),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn test_shard_channel_counts_are_asked_from_every_node_and_combined() {
         assert_eq!(
             RoutingInfo::for_routable(cmd("PUBSUB").arg("SHARDNUMSUB").arg("foo").arg("bar")),
