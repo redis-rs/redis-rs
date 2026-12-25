@@ -146,8 +146,6 @@ struct PipelineMessage {
     // If `output` is None, then the caller doesn't expect to receive an answer.
     output: Option<PipelineOutput>,
     // If `None`, this is a single request, not a pipeline of multiple requests.
-    // If `Some`, the first value is the number of responses to skip,
-    // the second is the number of responses to keep, and the third is whether the pipeline is a transaction.
     expectation: Option<PipelineResponseExpectation>,
 }
 
@@ -1021,10 +1019,12 @@ impl MultiplexedConnection {
         };
         #[cfg(feature = "cache-aio")]
         if let Some(cache_manager) = &self.cache_manager
-            && subscription_confirmations.is_none()
+            && let Some((
+                cacheable_pipeline,
+                pipeline,
+                (skipped_response_count, expected_response_count),
+            )) = cache_manager.get_cached_pipeline(cmd)
         {
-            let (cacheable_pipeline, pipeline, (skipped_response_count, expected_response_count)) =
-                cache_manager.get_cached_pipeline(cmd);
             if pipeline.is_empty() {
                 return cacheable_pipeline.resolve(cache_manager, Value::Array(Vec::new()));
             }
@@ -1258,31 +1258,48 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::accepted_asking(
+    #[case::accepted_asking_tx(
         true,
-        b"+OK\r\n+OK\r\n+QUEUED\r\n*1\r\n:42\r\n",
-        Ok(vec![Value::Array(vec![Value::Int(42)])])
+        true,
+        b"+OK\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:42\r\n+OK\r\n",
+        Ok(vec![Value::Array(vec![Value::Int(42), Value::Okay])])
     )]
-    #[case::denied_asking(
+    #[case::denied_asking_tx(
         true,
-        b"-NOPERM ASKING denied\r\n+OK\r\n+QUEUED\r\n*1\r\n:42\r\n",
-        Ok(vec![Value::Array(vec![Value::Int(42)])])
+        true,
+        b"-NOPERM ASKING denied\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:42\r\n+OK\r\n",
+        Ok(vec![Value::Array(vec![Value::Int(42), Value::Okay])])
     )]
     #[case::denied_multi_with_asking(
         true,
-        b"+OK\r\n-NOPERM MULTI denied\r\n+OK\r\n-ERR EXEC without MULTI\r\n",
-        Err(ErrorKind::Server(crate::ServerErrorKind::NoPerm))
+        true,
+        b"+OK\r\n-NOPERM MULTI denied\r\n+OK\r\n+OK\r\n-ERR EXEC without MULTI\r\n",
+        Err((ErrorKind::Server(crate::ServerErrorKind::NoPerm), None))
     )]
     #[case::denied_multi(
         false,
-        b"-NOPERM MULTI denied\r\n+OK\r\n-ERR EXEC without MULTI\r\n",
-        Err(ErrorKind::Server(crate::ServerErrorKind::NoPerm))
+        true,
+        b"-NOPERM MULTI denied\r\n+OK\r\n+OK\r\n-ERR EXEC without MULTI\r\n",
+        Err((ErrorKind::Server(crate::ServerErrorKind::NoPerm), None))
+    )]
+    #[case::queued_error_with_asking(
+        true,
+        true,
+        b"+OK\r\n+OK\r\n+QUEUED\r\n-ERR wrong number of arguments\r\n-EXECABORT Transaction discarded\r\n",
+        Err((ErrorKind::Server(crate::ServerErrorKind::ExecAbort), Some(1)))
+    )]
+    #[case::denied_asking_non_atomic(
+        true,
+        false,
+        b"-NOPERM ASKING denied\r\n$7\r\npayload\r\n",
+        Ok(vec![Value::BulkString(b"payload".to_vec())])
     )]
     #[tokio::test]
-    async fn test_transaction_prefix_and_multi_error_handling(
+    async fn test_asking_prefix_and_transaction_error_handling(
         #[case] asking_prefix: bool,
-        #[case] tx_replies: &[u8],
-        #[case] expected: Result<Vec<Value>, ErrorKind>,
+        #[case] atomic: bool,
+        #[case] replies: &[u8],
+        #[case] expected: Result<Vec<Value>, (ErrorKind, Option<usize>)>,
     ) {
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
@@ -1300,10 +1317,11 @@ mod tests {
                 .unwrap();
         tokio::spawn(driver);
 
-        let expected_cmds: &[&str] = if asking_prefix {
-            &["ASKING", "MULTI", "INCR", "EXEC", "PING"]
-        } else {
-            &["MULTI", "INCR", "EXEC", "PING"]
+        let expected_cmds: &[&str] = match (asking_prefix, atomic) {
+            (true, true) => &["ASKING", "MULTI", "INCR", "SET", "EXEC", "PING"],
+            (false, true) => &["MULTI", "INCR", "SET", "EXEC", "PING"],
+            (true, false) => &["ASKING", "GET", "PING"],
+            (false, false) => &["GET", "PING"],
         };
         let server = async {
             for &expected_cmd in expected_cmds {
@@ -1311,75 +1329,43 @@ mod tests {
                     crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
                 assert_eq!(args.first().map(String::as_str), Some(expected_cmd));
             }
-            writer.write_all(tx_replies).await.unwrap();
+            writer.write_all(replies).await.unwrap();
             writer.write_all(b"+PONG\r\n").await.unwrap();
         };
-        let mut transaction = crate::pipe();
-        transaction.asking_prefix = asking_prefix;
-        transaction.atomic().cmd("INCR").arg("counter");
-        let offset = transaction.len() + 1 + usize::from(asking_prefix);
+        let mut pipeline = crate::pipe();
+        pipeline.asking_prefix = asking_prefix;
+        let offset = if atomic {
+            pipeline.atomic().cmd("INCR").arg("a").cmd("SET").arg("b");
+            pipeline.len() + 1 + usize::from(asking_prefix)
+        } else {
+            pipeline.cmd("GET").arg("key");
+            usize::from(asking_prefix)
+        };
         let mut other = conn.clone();
         let ping = cmd("PING");
         let (result, pong, ()) = tokio::join!(
-            conn.send_packed_commands(&transaction, offset, 1),
+            conn.send_packed_commands(&pipeline, offset, 1),
             other.send_packed_command(&ping),
             server,
         );
-        assert_eq!(result.map_err(|err| err.kind()), expected);
-        assert_eq!(pong, Ok(Value::SimpleString("PONG".into())));
-    }
-
-    #[tokio::test]
-    async fn test_asking_prefix_transaction_queued_error_index() {
-        use futures_util::StreamExt;
-        use tokio::io::AsyncWriteExt;
-        use tokio_util::codec::FramedRead;
-
-        let (client, server) = tokio::io::duplex(512);
-        let (reader, mut writer) = tokio::io::split(server);
-        let mut reader = FramedRead::new(reader, ValueCodec::default());
-        let config = AsyncConnectionConfig::new()
-            .set_response_timeout(None)
-            .set_connection_timeout(None);
-        let (mut conn, driver) =
-            MultiplexedConnection::new_with_config(&mock_conn_info(), client, config)
-                .await
-                .unwrap();
-        tokio::spawn(driver);
-
-        let server = async {
-            for expected in ["ASKING", "MULTI", "INCR", "SET", "EXEC"] {
-                let args: Vec<String> =
-                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
-                assert_eq!(args.first().map(String::as_str), Some(expected));
+        match (result, expected) {
+            (Ok(values), Ok(expected_values)) => assert_eq!(values, expected_values),
+            (Err(err), Err((expected_kind, expected_index))) => {
+                assert_eq!(err.kind(), expected_kind);
+                if let Some(expected_index) = expected_index {
+                    let server_errors = err.into_server_errors().unwrap();
+                    assert_eq!(server_errors.len(), 1);
+                    assert_eq!(
+                        server_errors.first().map(|(idx, _)| *idx),
+                        Some(expected_index)
+                    );
+                }
             }
-            writer
-                .write_all(
-                    b"+OK\r\n+OK\r\n+QUEUED\r\n-ERR wrong number of arguments\r\n-EXECABORT Transaction discarded\r\n",
-                )
-                .await
-                .unwrap();
-        };
-        let mut transaction = crate::pipe();
-        transaction.asking_prefix = true;
-        transaction
-            .atomic()
-            .cmd("INCR")
-            .arg("a")
-            .cmd("SET")
-            .arg("b");
-        let (result, ()) = tokio::join!(
-            conn.send_packed_commands(&transaction, transaction.len() + 2, 1),
-            server,
-        );
-        let err = result.unwrap_err();
-        assert_eq!(
-            err.kind(),
-            ErrorKind::Server(crate::ServerErrorKind::ExecAbort)
-        );
-        let server_errors = err.into_server_errors().unwrap();
-        assert_eq!(server_errors.len(), 1);
-        assert_eq!(server_errors.first().map(|(idx, _)| *idx), Some(1));
+            (actual, expected) => {
+                panic!("unexpected result: actual={actual:?}, expected={expected:?}")
+            }
+        }
+        assert_eq!(pong, Ok(Value::SimpleString("PONG".into())));
     }
 
     async fn create_mock_connection(

@@ -346,11 +346,6 @@ fn command_args_iter<'a>(
 }
 
 fn write_pipeline(rv: &mut Vec<u8>, pipe: &Pipeline, atomic: bool) {
-    let prefix: &[u8] = if pipe.asking_prefix {
-        PACKED_ASKING
-    } else {
-        b""
-    };
     let cmds_len: usize = (0..pipe.commands.len())
         .map(|idx| {
             let (args, data_start, cursor) = pipe.command_parts(idx);
@@ -365,15 +360,21 @@ fn write_pipeline(rv: &mut Vec<u8>, pipe: &Pipeline, atomic: bool) {
         }
     };
 
+    let prefix_len = usize::from(pipe.asking_prefix) * PACKED_ASKING.len();
+    let wrapper_len = if atomic {
+        PACKED_MULTI.len() + PACKED_EXEC.len()
+    } else {
+        0
+    };
+    rv.reserve(prefix_len + wrapper_len + cmds_len);
+    if pipe.asking_prefix {
+        rv.extend_from_slice(PACKED_ASKING);
+    }
     if atomic {
-        rv.reserve(prefix.len() + PACKED_MULTI.len() + PACKED_EXEC.len() + cmds_len);
-        rv.extend_from_slice(prefix);
         rv.extend_from_slice(PACKED_MULTI);
         write_commands(rv);
         rv.extend_from_slice(PACKED_EXEC);
     } else {
-        rv.reserve(prefix.len() + cmds_len);
-        rv.extend_from_slice(prefix);
         write_commands(rv);
     }
 }

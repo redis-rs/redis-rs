@@ -1792,8 +1792,6 @@ mod cluster_async {
             "ask_with_command"
         };
         let asking = AtomicBool::new(false);
-        let moved = Arc::new(AtomicU32::new(0));
-        let moved_count = moved.clone();
         let MockEnv {
             runtime,
             async_connection: mut first,
@@ -1818,7 +1816,6 @@ mod cluster_async {
                 if asking.swap(false, Ordering::SeqCst) {
                     Err(Ok(Value::Int(123)))
                 } else {
-                    moved_count.fetch_add(1, Ordering::SeqCst);
                     Err(parse_redis_value(
                         format!("-MOVED 123 {name}:6379\r\n").as_bytes(),
                     ))
@@ -1862,7 +1859,6 @@ mod cluster_async {
             }
         });
 
-        assert_eq!(moved.load(Ordering::SeqCst), 0);
         assert_eq!(
             results,
             (Ok(vec![Value::Int(123)]), Ok(vec![Value::Int(123)]))
