@@ -840,7 +840,11 @@ where
                         .await
                         .and_then(|mut replies| {
                             replies.pop().map(Response::Single).ok_or_else(|| {
-                                (ErrorKind::Parse, "Missing reply to ASK-redirected command").into()
+                                (
+                                    ErrorKind::UnexpectedReturnType,
+                                    "Missing reply to ASK-redirected command",
+                                )
+                                    .into()
                             })
                         });
                 (addr.into(), epoch, result)

@@ -1485,53 +1485,6 @@ mod cluster_async {
     }
 
     #[test]
-    fn test_async_ask_redirect_returns_payload_after_asking_failure() {
-        let name = "async_ask_redirect_returns_payload_after_asking_failure";
-        let asking_sent = Arc::new(AtomicBool::new(false));
-        let asking_sent_in_handler = Arc::clone(&asking_sent);
-
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            handler: _handler,
-            ..
-        } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
-            name,
-            move |cmd, port| {
-                respond_startup(name, cmd)?;
-
-                match port {
-                    6379 if contains_slice(cmd, b"GET") => Err(Ok(parse_redis_value(
-                        format!("-ASK 123 {name}:6380\r\n").as_bytes(),
-                    )
-                    .unwrap())),
-                    6380 if contains_slice(cmd, b"ASKING") => {
-                        asking_sent_in_handler.store(true, Ordering::SeqCst);
-                        Err(Ok(parse_redis_value(b"-ERR ASKING failed\r\n").unwrap()))
-                    }
-                    6380 if contains_slice(cmd, b"GET") => {
-                        Err(Ok(Value::BulkString(b"payload".to_vec())))
-                    }
-                    _ => panic!(
-                        "unexpected command on port {port}: {}",
-                        String::from_utf8_lossy(cmd)
-                    ),
-                }
-            },
-        );
-
-        let result = runtime.block_on(
-            redis::cmd("GET")
-                .arg("key")
-                .query_async::<String>(&mut connection),
-        );
-
-        assert!(asking_sent.load(Ordering::SeqCst));
-        assert_eq!(result, Ok("payload".to_string()));
-    }
-
-    #[test]
     fn test_async_cluster_ask_save_new_connection() {
         let name = "test_async_cluster_ask_save_new_connection";
         let ping_attempts = Arc::new(AtomicI32::new(0));

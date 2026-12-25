@@ -305,11 +305,7 @@ impl aio::ConnectionLike for MockConnection {
         let result = self.execute_cmd(cmd);
         Box::pin(async move {
             if let Some(delay) = delay {
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    tokio::time::sleep(delay).await;
-                } else {
-                    futures_time::task::sleep(delay.into()).await;
-                }
+                tokio::time::sleep(delay).await;
             }
             if let Some(mut hold) = hold {
                 hold.wait_for(|&released| released).await.unwrap();

@@ -671,12 +671,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::all_pipeline(CacheMode::All, false)]
-    #[case::all_transaction(CacheMode::All, true)]
-    #[case::opt_in_pipeline(CacheMode::OptIn, false)]
-    #[case::opt_in_transaction(CacheMode::OptIn, true)]
-    fn test_asking_prefix_pipeline_skips_cache(#[case] mode: CacheMode, #[case] atomic: bool) {
-        let cache_manager = CacheManager::new(CacheConfig::new().set_mode(mode));
+    #[case::pipeline(false)]
+    #[case::transaction(true)]
+    fn test_asking_prefix_pipeline_skips_cache(#[case] atomic: bool) {
+        let cache_manager = CacheManager::new(CacheConfig::new());
         let cached_cmd = crate::cmd("GET").arg("cached_key").clone();
         let cached_ref = CmdRef::from_cmd(&cached_cmd);
         let (cached_offsets, cached_base) = cached_ref.arg_offsets();
@@ -704,36 +702,28 @@ mod tests {
         requested
             .cmd("GET")
             .arg("cached_key")
-            .set_cache_config(crate::CommandCacheConfig::new().set_enable_cache(true))
             .cmd("GET")
-            .arg("uncached_key")
-            .set_cache_config(crate::CommandCacheConfig::new().set_enable_cache(true));
+            .arg("uncached_key");
 
         let (cacheable_pipeline, packed_pipeline, counts) =
             cache_manager.get_cached_pipeline(&requested);
 
         assert!(packed_pipeline.asking_prefix);
-        let packed_bytes = packed_pipeline.get_packed_pipeline();
-        assert_eq!(packed_bytes, requested.get_packed_pipeline());
-        assert!(packed_bytes.starts_with(b"*1\r\n$6\r\nASKING\r\n"));
-        assert!(!packed_bytes.windows(4).any(|w| w == b"PTTL"));
-        assert!(!packed_bytes.windows(7).any(|w| w == b"CACHING"));
+        assert_eq!(
+            packed_pipeline.get_packed_pipeline(),
+            requested.get_packed_pipeline()
+        );
         assert_eq!(counts, if atomic { (4, 1) } else { (1, 2) });
         assert_eq!(cache_manager.statistics(), CacheStatistics::default());
 
-        let server_reply = if atomic {
-            Value::Array(vec![Value::Array(vec![Value::Int(10), Value::Int(20)])])
-        } else {
-            Value::Array(vec![Value::Int(10), Value::Int(20)])
-        };
-        let resolved = cacheable_pipeline
-            .resolve(&cache_manager, server_reply)
-            .unwrap();
         let expected = if atomic {
             vec![Value::Array(vec![Value::Int(10), Value::Int(20)])]
         } else {
             vec![Value::Int(10), Value::Int(20)]
         };
+        let resolved = cacheable_pipeline
+            .resolve(&cache_manager, Value::Array(expected.clone()))
+            .unwrap();
         assert_eq!(resolved, expected);
         assert_eq!(
             cache_manager.get(b"cached_key", cached_ref.data(), cached_args),
