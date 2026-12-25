@@ -45,7 +45,7 @@ type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
 enum ErrorOrErrors {
     Errors(Vec<(usize, ServerError)>),
-    // A transmission error takes precedence over command replies.
+    // only set if we receive a transmission error
     FirstError(RedisError),
 }
 
@@ -67,7 +67,6 @@ struct PipelineResponseExpectation {
     // How the request's responses are handled, beyond skipping and buffering them.
     kind: RequestKind,
     seen_responses: usize,
-    asking_prefix: bool,
 }
 
 /// The kinds of requests that await a specific number of responses.
@@ -75,9 +74,10 @@ struct PipelineResponseExpectation {
 enum RequestKind {
     /// A pipeline of regular commands.
     Pipeline,
-    /// A transaction: a server error in one of its skipped responses is recorded, since it's
-    /// an error that will cause the transaction to fail.
-    Transaction,
+    /// A transaction: a server error in a queued command's skipped response is recorded,
+    /// since it will cause the transaction to fail. `leading_skipped` counts skipped replies
+    /// before the first queued command (e.g. `MULTI`, or a prefix plus `MULTI`).
+    Transaction { leading_skipped: usize },
     /// A subscription command: the server rejects it with a single error instead of with its
     /// confirmations, so waiting for confirmations that will never arrive would block the
     /// request until it times out.
@@ -90,18 +90,18 @@ impl PipelineResponseExpectation {
     fn pipeline(
         skipped_response_count: usize,
         expected_response_count: usize,
-        is_transaction: bool,
+        transaction_command_count: Option<usize>,
     ) -> Self {
         Self {
             skipped_response_count,
             expected: ExpectedConfirmations::Count(expected_response_count),
-            kind: if is_transaction {
-                RequestKind::Transaction
-            } else {
-                RequestKind::Pipeline
+            kind: match transaction_command_count {
+                Some(command_count) => RequestKind::Transaction {
+                    leading_skipped: skipped_response_count.saturating_sub(command_count),
+                },
+                None => RequestKind::Pipeline,
             },
             seen_responses: 0,
-            asking_prefix: false,
         }
     }
 
@@ -113,7 +113,6 @@ impl PipelineResponseExpectation {
             expected,
             kind: RequestKind::SubscribeLike,
             seen_responses: 0,
-            asking_prefix: false,
         }
     }
 }
@@ -377,28 +376,37 @@ where
                 error_or_errors,
                 expectation,
             } => {
-                if std::mem::take(&mut expectation.asking_prefix) {
-                    if result.is_err() {
-                        if let Some(output) = entry.output.take() {
-                            _ = output.send(result);
-                        }
-                        return;
+                // An unrecoverable error terminates the driver immediately, so waiting for
+                // remaining replies would drop the entry and replace it with a closed-connection error.
+                if result
+                    .as_ref()
+                    .is_err_and(RedisError::is_unrecoverable_error)
+                {
+                    if let Some(output) = entry.output.take() {
+                        let response = match std::mem::replace(
+                            error_or_errors,
+                            ErrorOrErrors::Errors(Vec::new()),
+                        ) {
+                            ErrorOrErrors::FirstError(err) => Err(err),
+                            ErrorOrErrors::Errors(_) => result,
+                        };
+                        _ = output.send(response);
                     }
-                    // The payload can run even if Redis rejects ASKING, so its reply determines the result.
-                    expectation.skipped_response_count -= 1;
-                    self_.in_flight.push_front(entry);
                     return;
                 }
                 expectation.seen_responses += 1;
                 if expectation.skipped_response_count > 0 {
-                    // server errors in skipped values are still counted for errors in transactions, since they're errors that will cause the transaction to fail,
-                    // and we only skip values in transaction.
-                    if matches!(expectation.kind, RequestKind::Transaction)
+                    // Server errors on queued commands are recorded because they abort the
+                    // transaction; leading wrapper replies before the first queued command
+                    // (such as MULTI or an earlier prefix) are outside command indices.
+                    if let RequestKind::Transaction { leading_skipped } = expectation.kind
                         && let ErrorOrErrors::Errors(errs) = error_or_errors
                     {
                         match result {
-                            Ok(Value::ServerError(err)) => {
-                                errs.push((expectation.seen_responses - 2, err)); // - 1 to offset the early increment, and -1 to offset the added MULTI call.
+                            Ok(Value::ServerError(err))
+                                if expectation.seen_responses > leading_skipped =>
+                            {
+                                errs.push((expectation.seen_responses - leading_skipped - 1, err));
                             }
                             Err(err) => *error_or_errors = ErrorOrErrors::FirstError(err),
                             _ => {}
@@ -975,7 +983,7 @@ impl MultiplexedConnection {
                             Some(PipelineResponseExpectation::pipeline(
                                 0,
                                 pipeline.len(),
-                                false,
+                                None,
                             )),
                             self.response_timeout,
                             cmd.is_no_response(),
@@ -1037,8 +1045,6 @@ impl MultiplexedConnection {
         #[cfg(feature = "cache-aio")]
         if let Some(cache_manager) = &self.cache_manager
             && subscription_confirmations.is_none()
-            // A cache miss can insert CLIENT CACHING between ASKING and the redirected command.
-            && !cmd.asking_prefix
         {
             let (cacheable_pipeline, pipeline, (skipped_response_count, expected_response_count)) =
                 cache_manager.get_cached_pipeline(cmd);
@@ -1052,7 +1058,9 @@ impl MultiplexedConnection {
                     Some(PipelineResponseExpectation::pipeline(
                         skipped_response_count,
                         expected_response_count,
-                        cacheable_pipeline.transaction_mode,
+                        cacheable_pipeline
+                            .transaction_mode
+                            .then_some(pipeline.len()),
                     )),
                     self.response_timeout,
                     false,
@@ -1061,11 +1069,14 @@ impl MultiplexedConnection {
 
             return cacheable_pipeline.resolve(cache_manager, result);
         }
-        let mut expectation = match subscription_confirmations {
+        let expectation = match subscription_confirmations {
             Some(expected) => PipelineResponseExpectation::subscribe_like(offset, expected),
-            None => PipelineResponseExpectation::pipeline(offset, count, cmd.is_transaction()),
+            None => PipelineResponseExpectation::pipeline(
+                offset,
+                count,
+                cmd.is_transaction().then_some(cmd.len()),
+            ),
         };
-        expectation.asking_prefix = cmd.asking_prefix;
         let value = self
             .pipeline
             .send_recv(
@@ -1269,7 +1280,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "cluster-async")]
     #[rstest::rstest]
     #[case::accepted(b"+OK\r\n")]
     #[case::denied(b"-NOPERM ASKING denied\r\n")]
@@ -1284,7 +1294,9 @@ mod tests {
         let (client, server) = tokio::io::duplex(512);
         let (reader, mut writer) = tokio::io::split(server);
         let mut reader = FramedRead::new(reader, ValueCodec::default());
-        let config = AsyncConnectionConfig::new();
+        let config = AsyncConnectionConfig::new()
+            .set_response_timeout(None)
+            .set_connection_timeout(None);
         let (mut conn, driver) =
             MultiplexedConnection::new_with_config(&mock_conn_info(), client, config)
                 .await
@@ -1295,7 +1307,7 @@ mod tests {
             for expected in ["ASKING", "MULTI", "INCR", "EXEC", "PING"] {
                 let args: Vec<String> =
                     crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
-                assert_eq!(args[0], expected);
+                assert_eq!(args.first().map(String::as_str), Some(expected));
             }
             writer.write_all(asking_reply).await.unwrap();
             writer
@@ -1317,7 +1329,59 @@ mod tests {
         assert_eq!(pong, Ok(Value::SimpleString("PONG".into())));
     }
 
-    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_asking_prefix_transaction_preserves_queued_error_indices() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client, server) = tokio::io::duplex(512);
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut reader = FramedRead::new(reader, ValueCodec::default());
+        let config = AsyncConnectionConfig::new()
+            .set_response_timeout(None)
+            .set_connection_timeout(None);
+        let (mut conn, driver) =
+            MultiplexedConnection::new_with_config(&mock_conn_info(), client, config)
+                .await
+                .unwrap();
+        tokio::spawn(driver);
+
+        let server = async {
+            for expected in ["ASKING", "MULTI", "INCR", "SET", "EXEC"] {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args.first().map(String::as_str), Some(expected));
+            }
+            writer
+                .write_all(
+                    b"+OK\r\n+OK\r\n+QUEUED\r\n-ERR wrong number of arguments\r\n-EXECABORT Transaction discarded\r\n",
+                )
+                .await
+                .unwrap();
+        };
+        let mut transaction = crate::pipe();
+        transaction.asking_prefix = true;
+        transaction
+            .atomic()
+            .cmd("INCR")
+            .arg("a")
+            .cmd("SET")
+            .arg("b");
+        let (result, ()) = tokio::join!(
+            conn.send_packed_commands(&transaction, transaction.len() + 2, 1),
+            server,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::Server(crate::ServerErrorKind::ExecAbort)
+        );
+        let server_errors = err.into_server_errors().unwrap();
+        assert_eq!(server_errors.len(), 1);
+        assert_eq!(server_errors.first().map(|(idx, _)| *idx), Some(1));
+    }
+
     #[tokio::test]
     async fn test_asking_prefix_preserves_parse_error() {
         use futures_util::StreamExt;
@@ -1327,7 +1391,9 @@ mod tests {
         let (client, server) = tokio::io::duplex(512);
         let (reader, mut writer) = tokio::io::split(server);
         let mut reader = FramedRead::new(reader, ValueCodec::default());
-        let config = AsyncConnectionConfig::new();
+        let config = AsyncConnectionConfig::new()
+            .set_response_timeout(None)
+            .set_connection_timeout(None);
         let (mut conn, driver) =
             MultiplexedConnection::new_with_config(&mock_conn_info(), client, config)
                 .await
@@ -1338,7 +1404,7 @@ mod tests {
             for expected in ["ASKING", "GET"] {
                 let args: Vec<String> =
                     crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
-                assert_eq!(args[0], expected);
+                assert_eq!(args.first().map(String::as_str), Some(expected));
             }
             writer.write_all(b"@invalid\r\n").await.unwrap();
         };
@@ -1347,6 +1413,127 @@ mod tests {
         pipeline.cmd("GET").arg("key");
         let (result, ()) = tokio::join!(conn.send_packed_commands(&pipeline, 1, 1), server);
         assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Parse);
+    }
+
+    #[cfg(feature = "cache-aio")]
+    #[rstest::rstest]
+    #[case::all(crate::caching::CacheMode::All)]
+    #[case::opt_in(crate::caching::CacheMode::OptIn)]
+    #[tokio::test]
+    async fn test_asking_prefix_skips_cache_in_multiplexed_connection(
+        #[case] mode: crate::caching::CacheMode,
+    ) {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client, server) = tokio::io::duplex(1024);
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut reader = FramedRead::new(reader, ValueCodec::default());
+        let conn_info = RedisConnectionInfo {
+            protocol: ProtocolVersion::RESP3,
+            ..mock_conn_info()
+        };
+        let config = AsyncConnectionConfig::new()
+            .set_cache_config(crate::caching::CacheConfig::new().set_mode(mode))
+            .set_response_timeout(None)
+            .set_connection_timeout(None);
+
+        let server_task = tokio::spawn(async move {
+            // Setup handshake: HELLO 3, CLIENT TRACKING ON [OPTIN]
+            for expected in ["HELLO", "CLIENT"] {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args.first().map(String::as_str), Some(expected));
+            }
+            writer.write_all(b"%0\r\n+OK\r\n").await.unwrap();
+
+            // Populate cache via normal GET.
+            let initial_cmds: &[&str] = match mode {
+                crate::caching::CacheMode::All => &["PTTL", "GET"],
+                crate::caching::CacheMode::OptIn => &["CLIENT", "PTTL", "GET"],
+            };
+            for &expected in initial_cmds {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args.first().map(String::as_str), Some(expected));
+            }
+            let initial_replies: &[u8] = match mode {
+                crate::caching::CacheMode::All => b":10000\r\n$6\r\ncached\r\n",
+                crate::caching::CacheMode::OptIn => b"+OK\r\n:10000\r\n$6\r\ncached\r\n",
+            };
+            writer.write_all(initial_replies).await.unwrap();
+
+            // Non-atomic asking_prefix pipeline must not inject CLIENT CACHING or PTTL.
+            for expected in ["ASKING", "GET"] {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args.first().map(String::as_str), Some(expected));
+            }
+            writer.write_all(b"+OK\r\n$5\r\nfresh\r\n").await.unwrap();
+
+            // Atomic asking_prefix transaction must not inject CLIENT CACHING or PTTL.
+            for expected in ["ASKING", "MULTI", "GET", "EXEC"] {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args.first().map(String::as_str), Some(expected));
+            }
+            writer
+                .write_all(b"+OK\r\n+OK\r\n+QUEUED\r\n*1\r\n$8\r\nfresh_tx\r\n")
+                .await
+                .unwrap();
+
+            // Subsequent cached GET must hit local cache without sending anything on the wire.
+            assert!(reader.next().await.is_none());
+        });
+
+        let (mut conn, driver) = MultiplexedConnection::new_with_config(&conn_info, client, config)
+            .await
+            .unwrap();
+        let driver_handle = tokio::spawn(driver);
+
+        let mut get = cmd("GET");
+        get.arg("key")
+            .set_cache_config(crate::CommandCacheConfig::new().set_enable_cache(true));
+        assert_eq!(
+            conn.send_packed_command(&get).await,
+            Ok(Value::BulkString(b"cached".to_vec()))
+        );
+
+        let mut asking_pipe = crate::pipe();
+        asking_pipe.asking_prefix = true;
+        asking_pipe
+            .cmd("GET")
+            .arg("key")
+            .set_cache_config(crate::CommandCacheConfig::new().set_enable_cache(true));
+        assert_eq!(
+            conn.send_packed_commands(&asking_pipe, 1, 1).await,
+            Ok(vec![Value::BulkString(b"fresh".to_vec())])
+        );
+
+        let mut asking_tx = crate::pipe();
+        asking_tx.asking_prefix = true;
+        asking_tx
+            .atomic()
+            .cmd("GET")
+            .arg("key")
+            .set_cache_config(crate::CommandCacheConfig::new().set_enable_cache(true));
+        assert_eq!(
+            conn.send_packed_commands(&asking_tx, asking_tx.len() + 2, 1)
+                .await,
+            Ok(vec![Value::Array(vec![Value::BulkString(
+                b"fresh_tx".to_vec()
+            )])])
+        );
+
+        assert_eq!(
+            conn.send_packed_command(&get).await,
+            Ok(Value::BulkString(b"cached".to_vec()))
+        );
+
+        drop(conn);
+        driver_handle.await.unwrap();
+        server_task.await.unwrap();
     }
 
     async fn create_mock_connection(

@@ -319,8 +319,9 @@ fn encode_pipeline(pipe: &Pipeline, atomic: bool) -> Vec<u8> {
     rv
 }
 
-// Pre-encoded RESP frames for the transaction wrapper. These are constant, so there's no need
+// Pre-encoded RESP frames for pipeline wrappers. These are constant, so there's no need
 // to build (and allocate) `Cmd`s just to encode them.
+const PACKED_ASKING: &[u8] = b"*1\r\n$6\r\nASKING\r\n";
 const PACKED_MULTI: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
 const PACKED_EXEC: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
 
@@ -345,7 +346,7 @@ fn command_args_iter<'a>(
 
 fn write_pipeline(rv: &mut Vec<u8>, pipe: &Pipeline, atomic: bool) {
     let prefix: &[u8] = if pipe.asking_prefix {
-        b"*1\r\n$6\r\nASKING\r\n"
+        PACKED_ASKING
     } else {
         b""
     };

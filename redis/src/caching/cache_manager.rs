@@ -327,9 +327,10 @@ impl CacheManager {
         let mut commands = vec![];
         let transaction_mode = requested_pipeline.transaction_mode;
         let mut packed_pipeline = Pipeline::new();
+        packed_pipeline.asking_prefix = requested_pipeline.asking_prefix;
 
         for cmd in requested_pipeline.cmd_iter() {
-            if cmd.is_ignored() {
+            if requested_pipeline.asking_prefix || cmd.is_ignored() {
                 commands.push(CachingResult::Ignored);
                 packed_pipeline.add_command_ref(cmd);
                 continue;
@@ -348,11 +349,12 @@ impl CacheManager {
             commands.push(CachingResult::Item(cacheable_command));
         }
 
+        let asking_offset = usize::from(packed_pipeline.asking_prefix);
         let pipeline_response_counts = if transaction_mode {
             packed_pipeline.atomic();
-            (packed_pipeline.len() + 1, 1)
+            (packed_pipeline.len() + 1 + asking_offset, 1)
         } else {
-            (0, packed_pipeline.len())
+            (asking_offset, packed_pipeline.len())
         };
         let cp = CacheablePipeline {
             commands,
@@ -665,6 +667,81 @@ mod tests {
         assert_eq!(
             cache_manager_3.get(redis_key_3, cmd_key, cmd_args),
             Some(Value::Int(3))
+        );
+    }
+
+    #[rstest]
+    #[case::all_pipeline(CacheMode::All, false)]
+    #[case::all_transaction(CacheMode::All, true)]
+    #[case::opt_in_pipeline(CacheMode::OptIn, false)]
+    #[case::opt_in_transaction(CacheMode::OptIn, true)]
+    fn test_asking_prefix_pipeline_skips_cache(#[case] mode: CacheMode, #[case] atomic: bool) {
+        let cache_manager = CacheManager::new(CacheConfig::new().set_mode(mode));
+        let cached_cmd = crate::cmd("GET").arg("cached_key").clone();
+        let cached_ref = CmdRef::from_cmd(&cached_cmd);
+        let (cached_offsets, cached_base) = cached_ref.arg_offsets();
+        let cached_args = CmdArgs::new(cached_offsets, cached_base);
+        cache_manager.insert(
+            b"cached_key",
+            cached_ref.data(),
+            cached_args,
+            Value::Int(1),
+            Instant::now().add(Duration::from_secs(10)),
+            &Value::Int(-1),
+            0,
+        );
+
+        let uncached_cmd = crate::cmd("GET").arg("uncached_key").clone();
+        let uncached_ref = CmdRef::from_cmd(&uncached_cmd);
+        let (uncached_offsets, uncached_base) = uncached_ref.arg_offsets();
+        let uncached_args = CmdArgs::new(uncached_offsets, uncached_base);
+
+        let mut requested = Pipeline::new();
+        requested.asking_prefix = true;
+        if atomic {
+            requested.atomic();
+        }
+        requested
+            .cmd("GET")
+            .arg("cached_key")
+            .set_cache_config(crate::CommandCacheConfig::new().set_enable_cache(true))
+            .cmd("GET")
+            .arg("uncached_key")
+            .set_cache_config(crate::CommandCacheConfig::new().set_enable_cache(true));
+
+        let (cacheable_pipeline, packed_pipeline, counts) =
+            cache_manager.get_cached_pipeline(&requested);
+
+        assert!(packed_pipeline.asking_prefix);
+        let packed_bytes = packed_pipeline.get_packed_pipeline();
+        assert_eq!(packed_bytes, requested.get_packed_pipeline());
+        assert!(packed_bytes.starts_with(b"*1\r\n$6\r\nASKING\r\n"));
+        assert!(!packed_bytes.windows(4).any(|w| w == b"PTTL"));
+        assert!(!packed_bytes.windows(7).any(|w| w == b"CACHING"));
+        assert_eq!(counts, if atomic { (4, 1) } else { (1, 2) });
+        assert_eq!(cache_manager.statistics(), CacheStatistics::default());
+
+        let server_reply = if atomic {
+            Value::Array(vec![Value::Array(vec![Value::Int(10), Value::Int(20)])])
+        } else {
+            Value::Array(vec![Value::Int(10), Value::Int(20)])
+        };
+        let resolved = cacheable_pipeline
+            .resolve(&cache_manager, server_reply)
+            .unwrap();
+        let expected = if atomic {
+            vec![Value::Array(vec![Value::Int(10), Value::Int(20)])]
+        } else {
+            vec![Value::Int(10), Value::Int(20)]
+        };
+        assert_eq!(resolved, expected);
+        assert_eq!(
+            cache_manager.get(b"cached_key", cached_ref.data(), cached_args),
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            cache_manager.get(b"uncached_key", uncached_ref.data(), uncached_args),
+            None
         );
     }
 }
