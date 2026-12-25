@@ -11,7 +11,7 @@ use std::time::Duration;
 use std::{fmt, io::Write};
 
 use crate::pipeline::Pipeline;
-use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, from_redis_value};
+use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, Value, from_redis_value};
 use crate::{ParsingError, connection::ConnectionLike};
 
 /// An argument to a redis command
@@ -46,6 +46,39 @@ pub struct CmdRef<'a> {
     ignored: bool,
     #[cfg(feature = "cache-aio")]
     cache: &'a Option<CommandCacheConfig>,
+    reply_hint: Option<ReplyHint>,
+}
+
+/// Rewrites a command's reply, [`Value`] to [`Value`], before [`FromRedisValue`] parses it.
+///
+/// A command sets the hint when it is built, from what it knows about its own options. So
+/// neither the rewrite nor [`FromRedisValue`] needs to parse the command's arguments, and an
+/// argument that a user appends by hand does not change the hint.
+///
+/// A rewrite cannot fail. It returns a reply that it does not recognise unchanged, and
+/// [`FromRedisValue`] reports the error. So a caller who parses the reply as [`Value`], or who
+/// calls `exec`, never gets an error from the rewrite.
+///
+/// [`Cmd::iter`] and [`Cmd::iter_async`] do not apply the hint.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplyHint {
+    /// Replaces an array reply with its length.
+    #[cfg(test)]
+    Test,
+}
+
+impl ReplyHint {
+    // No command sets a hint outside tests, so `reply` is unused there.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) fn rewrite(self, reply: Value) -> Value {
+        match self {
+            #[cfg(test)]
+            Self::Test => match reply {
+                Value::Array(items) => Value::Int(items.len() as i64),
+                reply => reply,
+            },
+        }
+    }
 }
 
 impl<'a> CmdRef<'a> {
@@ -58,6 +91,7 @@ impl<'a> CmdRef<'a> {
         no_response: bool,
         ignored: bool,
         #[cfg(feature = "cache-aio")] cache: &'a Option<CommandCacheConfig>,
+        reply_hint: Option<ReplyHint>,
     ) -> Self {
         CmdRef {
             data,
@@ -68,6 +102,7 @@ impl<'a> CmdRef<'a> {
             ignored,
             #[cfg(feature = "cache-aio")]
             cache,
+            reply_hint,
         }
     }
 
@@ -83,7 +118,13 @@ impl<'a> CmdRef<'a> {
             ignored: false,
             #[cfg(feature = "cache-aio")]
             cache: &cmd.cache,
+            reply_hint: cmd.reply_hint,
         }
+    }
+
+    #[cfg(feature = "cache-aio")]
+    pub(crate) fn reply_hint(&self) -> Option<ReplyHint> {
+        self.reply_hint
     }
 
     /// Returns an iterator over the arguments in this command (including the command name itself).
@@ -175,6 +216,7 @@ impl<'a> CmdRef<'a> {
         }
         cmd.cursor = self.cursor;
         cmd.no_response = self.no_response;
+        cmd.reply_hint = self.reply_hint;
         #[cfg(feature = "cache-aio")]
         {
             cmd.cache = self.cache.clone();
@@ -245,6 +287,7 @@ pub struct Cmd {
     pub(crate) skip_concurrency_limit: bool,
     #[cfg(feature = "cache-aio")]
     cache: Option<CommandCacheConfig>,
+    reply_hint: Option<ReplyHint>,
 }
 
 impl std::fmt::Debug for Cmd {
@@ -405,6 +448,12 @@ impl<'a, T: FromRedisValue + Unpin + Send + 'a> Stream for AsyncIter<'a, T> {
         let inner = std::mem::replace(&mut this.inner, IterOrFuture::Empty);
         match inner {
             IterOrFuture::Iter(mut iter) => {
+                // Only fetching the next batch needs a future, so items that are already
+                // buffered are returned without boxing one.
+                if let Some(value) = iter.batch.next() {
+                    this.inner = IterOrFuture::Iter(iter);
+                    return Poll::Ready(Some(value.map_err(|err| err.into())));
+                }
                 let fut = async move {
                     let next_item = iter.next_item().await;
                     (iter, next_item)
@@ -651,6 +700,7 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            reply_hint: None,
         }
     }
 
@@ -664,6 +714,7 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            reply_hint: None,
         }
     }
 
@@ -698,6 +749,7 @@ impl Cmd {
         self.cursor = None;
         self.no_response = false;
         self.skip_concurrency_limit = false;
+        self.reply_hint = None;
         #[cfg(feature = "cache-aio")]
         {
             self.cache = None;
@@ -791,15 +843,34 @@ impl Cmd {
         self.cursor
     }
 
+    pub(crate) fn reply_hint(&self) -> Option<ReplyHint> {
+        self.reply_hint
+    }
+
+    /// Sets the [`ReplyHint`] that rewrites the reply before it is parsed.
+    #[inline]
+    // No command sets a hint outside tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_reply_hint(&mut self, hint: ReplyHint) -> &mut Self {
+        self.reply_hint = Some(hint);
+        self
+    }
+
+    fn parse_reply<T: FromRedisValue>(&self, reply: Value) -> RedisResult<T> {
+        let reply = reply.extract_error()?;
+        let reply = match self.reply_hint {
+            Some(hint) => hint.rewrite(reply),
+            None => reply,
+        };
+        Ok(from_redis_value(reply)?)
+    }
+
     /// Sends the command as query to the connection and converts the
     /// result to the target redis value.  This is the general way how
     /// you can retrieve data.
     #[inline]
     pub fn query<T: FromRedisValue>(&self, con: &mut dyn ConnectionLike) -> RedisResult<T> {
-        match con.req_command(self) {
-            Ok(val) => Ok(from_redis_value(val.extract_error()?)?),
-            Err(e) => Err(e),
-        }
+        self.parse_reply(con.req_command(self)?)
     }
 
     /// Async version of `query`.
@@ -809,8 +880,7 @@ impl Cmd {
         &self,
         con: &mut impl crate::aio::ConnectionLike,
     ) -> RedisResult<T> {
-        let val = con.req_packed_command(self).await?;
-        Ok(from_redis_value(val.extract_error()?)?)
+        self.parse_reply(con.req_packed_command(self).await?)
     }
 
     /// Sets the cursor and converts the passed value to a batch used by the
@@ -941,12 +1011,12 @@ impl Cmd {
         } else {
             match self.args[idx - 1] {
                 Arg::Simple(n) => n,
-                _ => 0,
+                Arg::Cursor => 0,
             }
         };
         let end = match self.args[idx] {
             Arg::Simple(n) => n,
-            _ => 0,
+            Arg::Cursor => 0,
         };
         if start == 0 && end == 0 {
             return None;
@@ -1036,6 +1106,8 @@ mod tests {
     use super::*;
     #[cfg(feature = "bytes")]
     use bytes::BufMut;
+    #[cfg(feature = "aio")]
+    use std::assert_matches;
 
     fn args_iter_to_str(cmd: &Cmd) -> Vec<String> {
         cmd.args_iter()
@@ -1260,6 +1332,81 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "aio")]
+    fn test_async_iter_yields_buffered_items_before_fetching_a_batch() {
+        use crate::types::{RedisFuture, Value};
+
+        // Replies to the first fetch with one more item and the final cursor.
+        struct MockConnection {
+            requests: usize,
+        }
+
+        impl AsyncConnection for MockConnection {
+            fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+                self.requests += 1;
+                assert_eq!(self.requests, 1);
+                let reply = Value::Array(vec![
+                    Value::BulkString(b"0".to_vec()),
+                    Value::Array(vec![Value::Int(3)]),
+                ]);
+                Box::pin(async move { Ok(reply) })
+            }
+
+            fn req_packed_commands<'a>(
+                &'a mut self,
+                _cmd: &'a Pipeline,
+                _offset: usize,
+                _count: usize,
+            ) -> RedisFuture<'a, Vec<Value>> {
+                unreachable!("AsyncIter doesn't send pipelines")
+            }
+
+            fn get_db(&self) -> i64 {
+                0
+            }
+        }
+
+        let mut con = MockConnection { requests: 0 };
+        let mut cmd = cmd("SSCAN");
+        cmd.arg("key").cursor_arg(7);
+        let mut iter = AsyncIter::<i64> {
+            inner: IterOrFuture::Iter(AsyncIterInner {
+                batch: i64::from_each_redis_values(vec![
+                    Value::Int(1),
+                    Value::BulkString(b"not a number".to_vec()),
+                    Value::Int(2),
+                ])
+                .into_iter(),
+                con: &mut con,
+                cmd,
+            }),
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(1)))
+        );
+        // An item that fails to convert doesn't end the iteration.
+        assert_matches!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        );
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(2)))
+        );
+        // The batch is used up, so the next item comes from the server.
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(3)))
+        );
+        assert_eq!(Pin::new(&mut iter).poll_next(&mut cx), Poll::Ready(None));
+        drop(iter);
+        assert_eq!(con.requests, 1);
+    }
+
+    #[test]
     #[cfg(feature = "cluster")]
     fn test_cmd_arg_idx() {
         let mut c = Cmd::new();
@@ -1274,5 +1421,37 @@ mod tests {
         assert_eq!(c.arg_idx(2), Some(&b"42"[..]));
         assert_eq!(c.arg_idx(3), None);
         assert_eq!(c.arg_idx(4), None);
+    }
+
+    fn hinted_cmd() -> Cmd {
+        let mut cmd = cmd("LRANGE");
+        cmd.arg("list").arg(0).arg(-1);
+        cmd.set_reply_hint(ReplyHint::Test);
+        cmd
+    }
+
+    #[test]
+    fn test_reply_hint_rewrites_reply_before_parsing() {
+        let reply = Value::Array(vec![Value::Int(1), Value::Int(2)]);
+
+        let len: i64 = hinted_cmd().parse_reply(reply).unwrap();
+        assert_eq!(len, 2);
+    }
+
+    #[cfg(feature = "cache-aio")]
+    #[test]
+    fn test_reply_hint_survives_conversion_to_cmd_ref_and_back() {
+        let cmd = hinted_cmd();
+        let copy = CmdRef::from_cmd(&cmd).to_cmd();
+
+        assert!(copy.reply_hint().is_some());
+    }
+
+    #[test]
+    fn test_clear_removes_reply_hint() {
+        let mut cmd = hinted_cmd();
+        cmd.clear();
+
+        assert!(cmd.reply_hint().is_none());
     }
 }

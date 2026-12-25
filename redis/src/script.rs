@@ -276,7 +276,7 @@ impl ToRedisArgs for ScriptInvocation<'_> {
             .chain(self.args.iter())
             .fold(0, |acc, e| acc + e.len())
             + self.script.hash.len()
-            + 4 /* Slots reserved for the length of keys. */
+            + self.keys.len().args_size()
     }
 }
 
@@ -290,7 +290,7 @@ mod tests {
     fn script_eval_should_work() {
         let script = Script::new("return KEYS[1]");
         let invocation = script.key("dummy");
-        assert_eq!(invocation.args_size(), 49);
+        assert_eq!(invocation.args_size(), 46);
         let cmd = Cmd::invoke_script(&invocation);
         let expected = "*4\r\n$7\r\nEVALSHA\r\n$40\r\n4a2267357833227dd98abdedb8cf24b15a986445\r\n$1\r\n1\r\n$5\r\ndummy\r\n";
         assert_eq!(

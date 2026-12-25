@@ -115,17 +115,15 @@
 //!
 //! redis-rs knows different ways to define where a connection should
 //! go.  The parameter to [Client::open] needs to implement the
-//! [IntoConnectionInfo] trait of which there are three implementations:
+//! [IntoConnectionInfo] trait (see its documentation for the types that
+//! implement it), for example a string in one of the URL formats below.
 //!
-//! * string slices in `redis://` URL format.
-//! * URL objects from the redis-url crate.
-//! * [ConnectionInfo] objects.
-//!
-//! The URL format is `redis://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
+//! The URL format is `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
+//! (`rediss` and `valkeys` connect over TLS and need one of the TLS features above).
 //!
 //! If Unix socket support is available you can use a unix URL in this format:
 //!
-//! `redis+unix:///<path>[?db=<db>[&pass=<password>][&user=<username>][&protocol=<protocol>]]`
+//! `{redis+unix|valkey+unix}:///<path>[?db=<db>[&pass=<password>][&user=<username>][&protocol=<protocol>]]`
 //!
 //! For compatibility with some other libraries for Redis, the "unix" scheme
 //! is also supported:
@@ -199,14 +197,14 @@
 //! ```rust,no_run
 //! use redis::TypedCommands;
 //!
-//! fn fetch_an_integer() -> redis::RedisResult<isize> {
+//! fn fetch_an_integer() -> redis::RedisResult<Option<isize>> {
 //!     // connect to redis
 //!     let client = redis::Client::open("redis://127.0.0.1/")?;
 //!     let mut con = client.get_connection()?;
 //!     // `set` returns a `()`, so we don't need to specify the return type manually unlike in the previous example.
 //!     con.set("my_key", 42)?;
-//!     // `get_int` returns Result<Option<isize>>, as the key may not be found, or some error may occur.
-//!     Ok(con.get_int("my_key").unwrap().unwrap())
+//!     // `get_int` returns `RedisResult<Option<isize>>`: an error if the request fails, and `None` if the key isn't found.
+//!     con.get_int("my_key")
 //! }
 //! ```
 //!

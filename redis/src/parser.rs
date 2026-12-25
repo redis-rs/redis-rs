@@ -24,9 +24,18 @@ use combine::{
 
 const MAX_RECURSE_DEPTH: usize = 100;
 
+/// The detail of the `ERR` reply to `SELECT` with an index the server doesn't have. Redis and
+/// Valkey use the same text.
+const DB_INDEX_OUT_OF_RANGE: &str = "DB index is out of range";
+
 fn err_parser(line: &str) -> ServerError {
     let mut pieces = line.splitn(2, ' ');
-    let kind = match pieces.next().unwrap() {
+    let code = pieces.next().unwrap();
+    let detail = pieces.next();
+    let kind = match code {
+        "ERR" if detail.is_some_and(|detail| detail.starts_with(DB_INDEX_OUT_OF_RANGE)) => {
+            ServerErrorKind::DbIndexOutOfRange
+        }
         "ERR" => ServerErrorKind::ResponseError,
         "EXECABORT" => ServerErrorKind::ExecAbort,
         "LOADING" => ServerErrorKind::BusyLoading,
@@ -44,11 +53,11 @@ fn err_parser(line: &str) -> ServerError {
         code => {
             return ServerError(Repr::Extension {
                 code: code.into(),
-                detail: pieces.next().map(|str| str.into()),
+                detail: detail.map(|str| str.into()),
             });
         }
     };
-    let detail = pieces.next().map(|str| str.into());
+    let detail = detail.map(|str| str.into());
     ServerError(Repr::Known { kind, detail })
 }
 
@@ -107,6 +116,20 @@ fn fast_line(buf: &[u8], pos: usize) -> Option<(&str, usize)> {
 /// Reads an integer line, with the same leniency as `combine`'s `int()`.
 #[inline]
 fn fast_int(buf: &[u8], pos: usize) -> Option<(i64, usize)> {
+    // Nearly all integers are lengths and counters: a few plain digits. Read those directly,
+    // and leave signs, whitespace and anything that might overflow to `parse`.
+    const MAX_DIGITS: usize = 18;
+    let mut n = 0;
+    for (i, &b) in buf.get(pos..)?.iter().take(MAX_DIGITS + 1).enumerate() {
+        match b {
+            b'0'..=b'9' if i < MAX_DIGITS => n = n * 10 + i64::from(b - b'0'),
+            b'\r' if i > 0 && buf.get(pos + i + 1) == Some(&b'\n') => {
+                return Some((n, pos + i + 2));
+            }
+            _ => break,
+        }
+    }
+
     let (line, pos) = fast_line(buf, pos)?;
     Some((line.trim().parse().ok()?, pos))
 }
@@ -452,11 +475,25 @@ where
                     })
                 };
                 let blob = || {
-                    int().then_partial(move |size| {
-                        take(*size as usize)
-                            .map(|bs: &[u8]| String::from_utf8_lossy(bs).to_string())
-                            .skip(crlf())
-                    })
+                    // Reject here, not with `unexpected_any` in `then_partial`:
+                    // that is a peek error, which at end of input is reported
+                    // as unexpected EOF (and buffered as incomplete by the
+                    // async codec) instead of a parse error.
+                    int()
+                        .and_then(|size| {
+                            if size < 0 {
+                                Err(StreamErrorFor::<I>::message_static_message(
+                                    "Blob length must not be negative",
+                                ))
+                            } else {
+                                Ok(size)
+                            }
+                        })
+                        .then_partial(move |size| {
+                            take(*size as usize)
+                                .map(|bs: &[u8]| String::from_utf8_lossy(bs).to_string())
+                                .skip(crlf())
+                        })
                 };
 
                 let array = || {
@@ -671,7 +708,7 @@ macro_rules! to_redis_err {
 mod aio_support {
     use super::*;
 
-    use bytes::{Buf, BytesMut};
+    use bytes::{Buf, Bytes, BytesMut};
     use tokio::io::AsyncRead;
     use tokio_util::codec::{Decoder, Encoder};
 
@@ -918,10 +955,21 @@ mod aio_support {
         }
     }
 
+    /// Commands of at least this many bytes replace an empty write buffer instead of being copied
+    /// into it. Smaller commands are copied, which keeps the buffer's allocation for batching the
+    /// commands that follow. This is `Framed`'s default backpressure boundary, so by default a
+    /// command that replaced the buffer is flushed before another one is encoded.
+    const MIN_LEN_TO_REUSE: usize = 8 * 1024;
+
     impl Encoder<Vec<u8>> for ValueCodec {
         type Error = RedisError;
         fn encode(&mut self, item: Vec<u8>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-            dst.extend_from_slice(item.as_ref());
+            if dst.is_empty() && item.len() >= MIN_LEN_TO_REUSE {
+                // This takes over the allocation of `item`, without copying it.
+                *dst = Bytes::from(item).into();
+            } else {
+                dst.extend_from_slice(&item);
+            }
             Ok(())
         }
     }
@@ -1124,6 +1172,80 @@ mod tests {
                 }
             }
             Self(out)
+        }
+    }
+
+    #[cfg(feature = "aio")]
+    #[test]
+    fn test_encode_reuses_only_large_commands_in_an_empty_buffer() {
+        use tokio_util::codec::Encoder;
+
+        let mut codec = ValueCodec::default();
+        let large = vec![b'x'; 8 * 1024];
+        let small = vec![b'y'; 8 * 1024 - 1];
+
+        let mut dst = bytes::BytesMut::new();
+        let item = large.clone();
+        let allocation = item.as_ptr();
+        codec.encode(item, &mut dst).unwrap();
+        assert_eq!(dst.as_ptr(), allocation);
+        assert_eq!(dst, large);
+
+        // Commands are appended to a buffer that isn't empty, whatever their size.
+        codec.encode(small.clone(), &mut dst).unwrap();
+        codec.encode(large.clone(), &mut dst).unwrap();
+        assert_eq!(dst, [&large[..], &small, &large].concat());
+
+        let mut dst = bytes::BytesMut::with_capacity(16 * 1024);
+        let allocation = dst.as_ptr();
+        codec.encode(small.clone(), &mut dst).unwrap();
+        assert_eq!(dst.as_ptr(), allocation);
+        assert_eq!(dst, small);
+    }
+
+    #[test]
+    fn test_err_parser_recognizes_db_index_out_of_range() {
+        let err = err_parser("ERR DB index is out of range");
+        assert_eq!(err.kind(), Some(ServerErrorKind::DbIndexOutOfRange));
+        assert_eq!(err.code(), "ERR");
+        assert_eq!(err.details(), Some("DB index is out of range"));
+
+        // Other `ERR` replies stay generic response errors.
+        let err = err_parser("ERR value is not an integer or out of range");
+        assert_eq!(err.kind(), Some(ServerErrorKind::ResponseError));
+        let err = err_parser("ERR");
+        assert_eq!(err.kind(), Some(ServerErrorKind::ResponseError));
+    }
+
+    #[test]
+    fn test_fast_int_agrees_with_parse() {
+        for line in [
+            "0",
+            "7",
+            "007",
+            "-1",
+            "+5",
+            " 12 ",
+            "",
+            "-",
+            "1a",
+            "1 2",
+            "999999999999999999",
+            "1000000000000000000",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "00000000000000000000001",
+            "1\r2",
+            "\r1",
+        ] {
+            let input = format!("{line}\r\nrest");
+            let expected = line.trim().parse().ok().map(|n: i64| (n, line.len() + 2));
+            assert_eq!(fast_int(input.as_bytes(), 0), expected, "{line:?}");
+            // The terminator is incomplete.
+            for end in 0..line.len() + 2 {
+                assert_eq!(fast_int(&input.as_bytes()[..end], 0), None, "{line:?}");
+            }
         }
     }
 
@@ -1637,20 +1759,10 @@ mod tests {
         let val = parse_redis_value(b",1.23\r\n").unwrap();
         assert_eq!(val, Value::Double(1.23));
         let val = parse_redis_value(b",nan\r\n").unwrap();
-        if let Value::Double(val) = val {
-            assert!(val.is_sign_positive());
-            assert!(val.is_nan());
-        } else {
-            panic!("expected double");
-        }
+        assert_matches!(val, Value::Double(val) if val.is_sign_positive() && val.is_nan());
         // -nan is supported prior to redis 7.2
         let val = parse_redis_value(b",-nan\r\n").unwrap();
-        if let Value::Double(val) = val {
-            assert!(val.is_sign_negative());
-            assert!(val.is_nan());
-        } else {
-            panic!("expected double");
-        }
+        assert_matches!(val, Value::Double(val) if val.is_sign_negative() && val.is_nan());
         //Allow doubles in scientific E notation
         let val = parse_redis_value(b",2.67923e+8\r\n").unwrap();
         assert_eq!(val, Value::Double(267923000.0));
@@ -1706,6 +1818,19 @@ mod tests {
     }
 
     #[test]
+    fn decode_resp3_negative_blob_length() {
+        // Blob errors and verbatim strings have no null form: a negative
+        // length is malformed, not a payload of `usize::MAX` bytes.
+        for input in [&b"!-1\r\n"[..], b"=-1\r\n", b"*1\r\n!-1\r\n"] {
+            assert_matches!(
+                parse_redis_value(input),
+                Err(err) if err.kind() == ErrorKind::Parse,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
     fn decode_resp3_big_number() {
         let val = parse_redis_value(b"(3492890328409238509324850943850943825024385\r\n").unwrap();
         #[cfg(feature = "num-bigint")]
@@ -1734,16 +1859,14 @@ mod tests {
     fn decode_resp3_push() {
         let val = parse_redis_value(b">3\r\n+message\r\n+somechannel\r\n+this is the message\r\n")
             .unwrap();
-        if let Value::Push { ref kind, ref data } = val {
-            assert_eq!(&PushKind::Message, kind);
-            assert_eq!(Value::SimpleString("somechannel".to_string()), data[0]);
-            assert_eq!(
-                Value::SimpleString("this is the message".to_string()),
-                data[1]
-            );
-        } else {
-            panic!("Expected Value::Push")
-        }
+        assert_matches!(
+            val,
+            Value::Push { kind: PushKind::Message, data }
+                if data == [
+                    Value::SimpleString("somechannel".to_string()),
+                    Value::SimpleString("this is the message".to_string()),
+                ]
+        );
     }
 
     #[test]
@@ -1754,18 +1877,14 @@ mod tests {
 
             let mut ba = initial.repeat(MAX_RECURSE_DEPTH - 1).to_vec();
             ba.extend(end.clone());
-            match parse_redis_value(&ba) {
-                Ok(Value::Array(a)) => assert_eq!(a.len(), 1),
-                Ok(Value::Set(s)) => assert_eq!(s.len(), 1),
-                _ => panic!("Expected valid array or set"),
-            }
+            assert_matches!(
+                parse_redis_value(&ba),
+                Ok(Value::Array(items) | Value::Set(items)) if items.len() == 1
+            );
 
             let mut ba = initial.repeat(MAX_RECURSE_DEPTH).to_vec();
             ba.extend(end);
-            match parse_redis_value(&ba) {
-                Ok(_) => panic!("Expected ParseError"),
-                Err(e) => assert_matches!(e.kind(), ErrorKind::Parse),
-            }
+            assert_matches!(parse_redis_value(&ba), Err(err) if err.kind() == ErrorKind::Parse);
         }
     }
 
@@ -1776,17 +1895,10 @@ mod tests {
 
         let mut ba = initial.repeat(MAX_RECURSE_DEPTH - 1).to_vec();
         ba.extend(*end);
-        match parse_redis_value(&ba) {
-            Ok(Value::Map(m)) => assert_eq!(m.len(), 1),
-            Ok(Value::Set(s)) => assert_eq!(s.len(), 1),
-            _ => panic!("Expected valid array or set"),
-        }
+        assert_matches!(parse_redis_value(&ba), Ok(Value::Map(map)) if map.len() == 1);
 
         let mut ba = initial.repeat(MAX_RECURSE_DEPTH).to_vec();
         ba.extend(end);
-        match parse_redis_value(&ba) {
-            Ok(_) => panic!("Expected ParseError"),
-            Err(e) => assert_matches!(e.kind(), ErrorKind::Parse),
-        }
+        assert_matches!(parse_redis_value(&ba), Err(err) if err.kind() == ErrorKind::Parse);
     }
 }

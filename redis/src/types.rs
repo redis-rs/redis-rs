@@ -650,36 +650,47 @@ impl Value {
 
     /// If value contains a server error, return it as an Err. Otherwise wrap the value in Ok.
     pub fn extract_error(self) -> RedisResult<Self> {
-        match self {
-            Self::Array(val) => Ok(Self::Array(Self::extract_error_vec(val)?)),
-            Self::Map(map) => Ok(Self::Map(Self::extract_error_map(map)?)),
-            Self::Attribute { data, attributes } => {
-                let data = Box::new((*data).extract_error()?);
-                let attributes = Self::extract_error_map(attributes)?;
-                Ok(Self::Attribute { data, attributes })
-            }
-            Self::Set(set) => Ok(Self::Set(Self::extract_error_vec(set)?)),
-            Self::Push { kind, data } => Ok(Self::Push {
-                kind,
-                data: Self::extract_error_vec(data)?,
-            }),
-            Self::ServerError(err) => Err(err.into()),
-            _ => Ok(self),
+        match self.first_error() {
+            Some(err) => Err(err.clone().into()),
+            None => Ok(self),
         }
     }
 
+    #[cfg(any(feature = "aio", feature = "cluster"))]
     pub(crate) fn extract_error_vec(vec: Vec<Self>) -> RedisResult<Vec<Self>> {
-        vec.into_iter()
-            .map(Self::extract_error)
-            .collect::<RedisResult<Vec<_>>>()
+        match vec.iter().find_map(Self::first_error) {
+            Some(err) => Err(err.clone().into()),
+            None => Ok(vec),
+        }
     }
 
-    pub(crate) fn extract_error_map(map: Vec<(Self, Self)>) -> RedisResult<Vec<(Self, Self)>> {
-        let mut vec = Vec::with_capacity(map.len());
-        for (key, value) in map.into_iter() {
-            vec.push((key.extract_error()?, value.extract_error()?));
+    /// Returns the first server error in the value, including in nested values.
+    pub(crate) fn first_error(&self) -> Option<&ServerError> {
+        fn in_pairs(pairs: &[(Value, Value)]) -> Option<&ServerError> {
+            pairs
+                .iter()
+                .find_map(|(key, value)| key.first_error().or_else(|| value.first_error()))
         }
-        Ok(vec)
+
+        match self {
+            Self::Array(values) | Self::Set(values) | Self::Push { data: values, .. } => {
+                values.iter().find_map(Self::first_error)
+            }
+            Self::Map(pairs) => in_pairs(pairs),
+            Self::Attribute { data, attributes } => {
+                data.first_error().or_else(|| in_pairs(attributes))
+            }
+            Self::ServerError(err) => Some(err),
+            Self::Nil
+            | Self::Int(_)
+            | Self::BulkString(_)
+            | Self::SimpleString(_)
+            | Self::Okay
+            | Self::Double(_)
+            | Self::Boolean(_)
+            | Self::VerbatimString { .. }
+            | Self::BigNumber(_) => None,
+        }
     }
 
     fn is_collection_of_len(&self, len: usize) -> bool {
@@ -1453,13 +1464,17 @@ ryu_based_to_redis_impl!(f64, NumericBehavior::NumberIsFloat);
     feature = "num-bigint"
 ))]
 macro_rules! bignum_to_redis_impl {
-    ($t:ty) => {
+    ($t:ty, $numeric:expr) => {
         impl ToRedisArgs for $t {
             fn write_redis_args<W>(&self, out: &mut W)
             where
                 W: ?Sized + RedisWrite,
             {
                 out.write_arg(&self.to_string().into_bytes())
+            }
+
+            fn describe_numeric_behavior(&self) -> NumericBehavior {
+                $numeric
             }
         }
 
@@ -1468,13 +1483,13 @@ macro_rules! bignum_to_redis_impl {
 }
 
 #[cfg(feature = "rust_decimal")]
-bignum_to_redis_impl!(rust_decimal::Decimal);
+bignum_to_redis_impl!(rust_decimal::Decimal, NumericBehavior::NumberIsFloat);
 #[cfg(feature = "bigdecimal")]
-bignum_to_redis_impl!(bigdecimal::BigDecimal);
+bignum_to_redis_impl!(bigdecimal::BigDecimal, NumericBehavior::NumberIsFloat);
 #[cfg(feature = "num-bigint")]
-bignum_to_redis_impl!(num_bigint::BigInt);
+bignum_to_redis_impl!(num_bigint::BigInt, NumericBehavior::NumberIsInteger);
 #[cfg(feature = "num-bigint")]
-bignum_to_redis_impl!(num_bigint::BigUint);
+bignum_to_redis_impl!(num_bigint::BigUint, NumericBehavior::NumberIsInteger);
 
 impl ToRedisArgs for bool {
     fn write_redis_args<W>(&self, out: &mut W)
@@ -1849,9 +1864,8 @@ macro_rules! to_redis_args_for_tuple {
 
             #[allow(non_snake_case, unused_variables)]
             #[inline] fn num_of_args(&self) -> usize {
-                let mut n: usize = 0;
-                $(let $name = (); n += 1;)*
-                n
+                let ($(ref $name,)*) = *self;
+                0 $( + $name.num_of_args())*
             }
 
             #[allow(non_snake_case, unused_variables)]
@@ -1863,8 +1877,13 @@ macro_rules! to_redis_args_for_tuple {
             #[allow(non_snake_case, unused_variables)]
             #[inline] fn num_of_args_and_size(&self) -> (usize, usize) {
                 let ($(ref $name,)*) = *self;
-                let args_count = 0usize $( + { let $name = (); 1usize })*;
-                let args_size = 0usize $( + $name.args_size())*;
+                let mut args_count = 0usize;
+                let mut args_size = 0usize;
+                $(
+                    let (count, size) = $name.num_of_args_and_size();
+                    args_count += count;
+                    args_size += size;
+                )*
                 (args_count, args_size)
             }
         }
@@ -2952,19 +2971,23 @@ impl ToRedisArgs for ExpireOption {
             Self::XX => out.write_arg(b"XX"),
             Self::GT => out.write_arg(b"GT"),
             Self::LT => out.write_arg(b"LT"),
-            _ => {}
+            Self::NONE => {}
         }
     }
 
     #[inline]
     fn num_of_args(&self) -> usize {
-        1
+        match self {
+            // `NONE` writes no argument at all.
+            Self::NONE => 0,
+            Self::NX | Self::XX | Self::GT | Self::LT => 1,
+        }
     }
 
     #[inline]
     fn args_size(&self) -> usize {
         match self {
-            Self::NONE => b"NONE".len(),
+            Self::NONE => 0,
             Self::NX | Self::XX | Self::GT | Self::LT => 2,
         }
     }
@@ -3210,7 +3233,7 @@ impl PartialEq<usize> for IntegerReplyOrNoOp {
     fn eq(&self, other: &usize) -> bool {
         match self {
             Self::IntegerReply(s) => *s == *other,
-            _ => false,
+            Self::NotExists | Self::ExistsButNotRelevant => false,
         }
     }
 }
@@ -3229,7 +3252,7 @@ impl PartialEq<u32> for IntegerReplyOrNoOp {
     fn eq(&self, other: &u32) -> bool {
         match self {
             Self::IntegerReply(s) => *s as u32 == *other,
-            _ => false,
+            Self::NotExists | Self::ExistsButNotRelevant => false,
         }
     }
 }

@@ -25,6 +25,14 @@ fn xadd(con: &mut Connection) {
     con.xadd("k2", "2000-1", &[("hello", "world2")]).unwrap();
 }
 
+/// Returns the name and the number of pending entries of each consumer.
+fn pending_per_consumer(data: &StreamPendingData) -> Vec<(&str, usize)> {
+    data.consumers
+        .iter()
+        .map(|consumer| (consumer.name.as_str(), consumer.pending))
+        .collect()
+}
+
 fn xadd_keyrange(con: &mut Connection, key: &str, start: i32, end: i32) {
     for _i in start..end {
         con.xadd(key, "*", &[("h", "w")]).unwrap();
@@ -325,11 +333,7 @@ fn test_assorted_2() {
     let empty_reply = con.xpending("k99", "g99").unwrap();
 
     assert_eq!(empty_reply.count(), 0);
-    if let StreamPendingReply::Empty = empty_reply {
-        // looks good
-    } else {
-        panic!("Expected StreamPendingReply::Empty but got Data");
-    }
+    assert_matches!(empty_reply, StreamPendingReply::Empty);
 
     // passing options  w/ group triggers XREADGROUP
     // using ID=">" means all undelivered ids
@@ -675,12 +679,11 @@ fn test_xclaim() {
     // grab all pending ids for this key...
     // we should 9 in c1 and 1 in c2
     let reply = con.xpending("k1", "g1").unwrap();
-    if let StreamPendingReply::Data(data) = reply {
-        assert_eq!(data.consumers[0].name, "c1");
-        assert_eq!(data.consumers[0].pending, 9);
-        assert_eq!(data.consumers[1].name, "c2");
-        assert_eq!(data.consumers[1].pending, 1);
-    }
+    assert_matches!(
+        reply,
+        StreamPendingReply::Data(data)
+            if pending_per_consumer(&data) == [("c1", 9), ("c2", 1)]
+    );
 
     // sleep for 5ms
     sleep(Duration::from_millis(5));
@@ -700,10 +703,11 @@ fn test_xclaim() {
 
     let reply = con.xpending("k1", "g1").unwrap();
     // we should have 9 w/ c1 and 1 w/ c3 now
-    if let StreamPendingReply::Data(data) = reply {
-        assert_eq!(data.consumers[1].name, "c3");
-        assert_eq!(data.consumers[1].pending, 1);
-    }
+    assert_matches!(
+        reply,
+        StreamPendingReply::Data(data)
+            if pending_per_consumer(&data) == [("c1", 9), ("c3", 1)]
+    );
 
     // sleep for 5ms
     sleep(Duration::from_millis(5));
@@ -833,11 +837,11 @@ fn test_xreadgroup_with_claim_option() {
     // Verify that consumer1 has 10 pending messages
     let pending = con.xpending(stream_name, group_name).unwrap();
     assert_eq!(pending.count(), 10);
-    if let StreamPendingReply::Data(data) = pending {
-        assert_eq!(data.consumers.len(), 1);
-        assert_eq!(data.consumers[0].name, consumer1);
-        assert_eq!(data.consumers[0].pending, 10);
-    }
+    assert_matches!(
+        pending,
+        StreamPendingReply::Data(data)
+            if pending_per_consumer(&data) == [(consumer1, 10)]
+    );
 
     // Sleep to make messages idle
     sleep(Duration::from_millis(10));
@@ -1639,15 +1643,12 @@ fn test_xdel_ex() {
         // Read the PEL entries.
         let pending = con.xpending(stream_name, group_name).unwrap();
         assert_eq!(pending.count(), i);
-        if let StreamPendingReply::Data(data) = pending {
-            assert_eq!(data.consumers.len(), i);
-            for (j, consumer) in data.consumers.iter().enumerate().take(i) {
-                assert_eq!(consumer.name, format!("consumer{}", j + 1));
-                assert_eq!(consumer.pending, 1);
-            }
-        } else {
-            panic!("Expected StreamPendingReply::Data");
-        }
+        let expected_consumers = [("consumer1", 1), ("consumer2", 1), ("consumer3", 1)];
+        assert_matches!(
+            pending,
+            StreamPendingReply::Data(data)
+                if pending_per_consumer(&data) == expected_consumers[..i]
+        );
     }
     // Check the number of entries in the stream.
     let info = con.xinfo_stream(stream_name).unwrap();
@@ -1843,15 +1844,12 @@ fn test_xack_del() {
         // Read the PEL entries.
         let pending = con.xpending(stream_name, first_group_name).unwrap();
         assert_eq!(pending.count(), i);
-        if let StreamPendingReply::Data(data) = pending {
-            assert_eq!(data.consumers.len(), i);
-            for (j, consumer) in data.consumers.iter().enumerate().take(i) {
-                assert_eq!(consumer.name, format!("consumer{}", j + 1));
-                assert_eq!(consumer.pending, 1);
-            }
-        } else {
-            panic!("Expected StreamPendingReply::Data");
-        }
+        let expected_consumers = [("consumer1", 1), ("consumer2", 1), ("consumer3", 1)];
+        assert_matches!(
+            pending,
+            StreamPendingReply::Data(data)
+                if pending_per_consumer(&data) == expected_consumers[..i]
+        );
     }
     // Check the number of entries in the stream.
     let info = con.xinfo_stream(stream_name).unwrap();
@@ -2705,21 +2703,17 @@ mod idempotency_tests {
             STREAM_NAME,
             &StreamConfigOptions::with_idempotency_seconds(IDMP_CUSTOM_DURATION).unwrap(),
         );
-        assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(e.code(), Some("ERR"));
-            assert!(e.to_string().contains("no such key"));
-        }
+        assert_matches!(
+            result,
+            Err(err) if err.code() == Some("ERR") && err.to_string().contains("no such key")
+        );
         // An error should be returned if the key is not a stream.
         assert_eq!(con.set(KEY_VALUE.0, KEY_VALUE.1), Ok(()));
         let result: redis::RedisResult<String> = con.xcfgset(
             KEY_VALUE.0,
             &StreamConfigOptions::with_idempotency_seconds(IDMP_CUSTOM_DURATION).unwrap(),
         );
-        assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(e.code(), Some("WRONGTYPE"));
-        }
+        assert_matches!(result, Err(err) if err.code() == Some("WRONGTYPE"));
 
         // Create an empty stream, using XGROUP CREATE MKSTREAM.
         let _: () = con

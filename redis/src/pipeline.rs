@@ -2,7 +2,7 @@
 
 #[cfg(feature = "cache-aio")]
 use crate::cmd::CommandCacheConfig;
-use crate::cmd::{Arg, Cmd, CmdRef, args_len, write_command};
+use crate::cmd::{Arg, Cmd, CmdRef, ReplyHint, args_len, write_command};
 use crate::connection::ConnectionLike;
 use crate::errors::ErrorKind;
 use crate::types::{FromRedisValue, RedisResult, ToRedisArgs, Value, from_redis_value};
@@ -23,6 +23,7 @@ pub(crate) struct CommandRecord {
     pub(crate) no_response: bool,
     #[cfg(feature = "cache-aio")]
     pub(crate) cache: Option<CommandCacheConfig>,
+    pub(crate) reply_hint: Option<ReplyHint>,
 }
 
 /// Represents a redis command pipeline.
@@ -393,6 +394,7 @@ macro_rules! implement_pipeline_commands {
                     no_response: false,
                     #[cfg(feature = "cache-aio")]
                     cache: None,
+                    reply_hint: None,
                 });
             }
 
@@ -409,6 +411,7 @@ macro_rules! implement_pipeline_commands {
                 if let Some(record) = self.commands.last_mut() {
                     record.cursor = cmd.cursor_value();
                     record.no_response = cmd.is_no_response();
+                    record.reply_hint = cmd.reply_hint();
                     #[cfg(feature = "cache-aio")]
                     {
                         record.cache = cmd.get_cache_config().clone();
@@ -476,6 +479,7 @@ macro_rules! implement_pipeline_commands {
                     record.ignored,
                     #[cfg(feature = "cache-aio")]
                     &record.cache,
+                    record.reply_hint,
                 )
             }
 
@@ -516,16 +520,37 @@ macro_rules! implement_pipeline_commands {
                 self.commands.clear();
             }
 
-            fn filter_ignored_results(&self, mut resp: Vec<Value>) -> Vec<Value> {
-                let mut cmd_iter = self.commands.iter();
-                resp.retain(|_| !cmd_iter.next().is_some_and(|record| record.ignored));
-                resp
+            /// Drops the replies of ignored commands and applies each other command's
+            /// [`ReplyHint`](crate::cmd::ReplyHint) to its reply.
+            ///
+            /// A reply that holds a server error at any depth stays as it is, so the error
+            /// handling below reports the error. `Cmd::query` also removes errors before it
+            /// applies its hint.
+            fn finish_replies(&self, mut response: Vec<Value>) -> Vec<Value> {
+                let mut idx = 0;
+                response.retain_mut(|reply| {
+                    let current = idx;
+                    idx += 1;
+                    let Some(record) = self.commands.get(current) else {
+                        return true;
+                    };
+                    if record.ignored {
+                        return false;
+                    }
+                    if let Some(hint) = record.reply_hint
+                        && reply.first_error().is_none()
+                    {
+                        *reply = hint.rewrite(std::mem::take(reply));
+                    }
+                    true
+                });
+                response
             }
 
             fn compose_response<T: FromRedisValue>(&self, response: Vec<Value>) -> RedisResult<T> {
                 if self.ignore_errors {
                     return Ok(from_redis_value(Value::Array(
-                        self.filter_ignored_results(response),
+                        self.finish_replies(response),
                     ))?);
                 }
 
@@ -540,7 +565,7 @@ macro_rules! implement_pipeline_commands {
 
                 if server_errors.is_empty() {
                     Ok(from_redis_value(
-                        Value::Array(self.filter_ignored_results(response)).extract_error()?,
+                        Value::Array(self.finish_replies(response)).extract_error()?,
                     )?)
                 } else {
                     Err(crate::RedisError::pipeline(server_errors))
@@ -632,6 +657,7 @@ impl Pipeline {
             record.cursor = cmd.cursor();
             record.no_response = cmd.is_no_response();
             record.cache = cmd.get_cache_config().clone();
+            record.reply_hint = cmd.reply_hint();
         }
         self
     }
@@ -654,6 +680,7 @@ mod tests {
     };
 
     use super::*;
+    use std::assert_matches;
 
     fn test_pipe() -> Pipeline {
         let mut pipeline = pipe();
@@ -705,10 +732,131 @@ mod tests {
             .unwrap();
 
         assert_eq!(result[0], Ok::<Value, RedisError>(Value::Okay));
-        assert!(
-            result[1]
-                .clone()
-                .is_err_and(|e| e.to_string().contains("CrossSlot"))
+        assert_matches!(&result[1], Err(err) if err.to_string().contains("CrossSlot"));
+    }
+
+    fn hinted_cmd() -> Cmd {
+        let mut cmd = crate::cmd("LRANGE");
+        cmd.arg("list").arg(0).arg(-1);
+        cmd.set_reply_hint(ReplyHint::Test);
+        cmd
+    }
+
+    fn array_of_len(len: i64) -> Value {
+        Value::Array((0..len).map(Value::Int).collect())
+    }
+
+    fn array_with_nested_error() -> Value {
+        Value::Array(vec![Value::Int(1), server_error()])
+    }
+
+    #[test]
+    fn test_pipeline_applies_reply_hint_of_each_command() {
+        let mut pipeline = pipe();
+        pipeline
+            .cmd("SET")
+            .arg("counter")
+            .arg(1)
+            .ignore()
+            .add_command(hinted_cmd())
+            .cmd("LRANGE")
+            .arg("list")
+            .arg(0)
+            .arg(-1);
+        let inputs = vec![Value::Okay, array_of_len(3), array_of_len(2)];
+
+        let (len, plain): (i64, Value) = pipeline.complete_request(inputs).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(plain, array_of_len(2));
+    }
+
+    #[test]
+    fn test_pipeline_with_reply_hints_groups_replies_into_tuples() {
+        let mut pipeline = pipe();
+        pipeline
+            .get("a")
+            .add_command(hinted_cmd())
+            .get("c")
+            .add_command(hinted_cmd());
+        let inputs = vec![
+            Value::SimpleString("a_result".to_string()),
+            array_of_len(1),
+            Value::SimpleString("c_result".to_string()),
+            array_of_len(2),
+        ];
+
+        let replies: Vec<(String, i64)> = pipeline.complete_request(inputs).unwrap();
+        assert_eq!(
+            replies,
+            vec![("a_result".to_string(), 1), ("c_result".to_string(), 2)]
         );
+    }
+
+    #[test]
+    fn test_atomic_pipeline_applies_reply_hints() {
+        let mut pipeline = pipe();
+        pipeline
+            .atomic()
+            .add_command(hinted_cmd())
+            .incr("counter", 1);
+        let exec_reply = Value::Array(vec![array_of_len(3), Value::Int(2)]);
+        let inputs = vec![
+            Value::Okay,
+            Value::SimpleString("QUEUED".to_string()),
+            Value::SimpleString("QUEUED".to_string()),
+            exec_reply,
+        ];
+
+        let (len, count): (i64, i64) = pipeline.complete_request(inputs).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn test_pipeline_ignoring_errors_applies_reply_hints_and_keeps_errors() {
+        let mut pipeline = pipe();
+        pipeline
+            .ignore_errors()
+            .add_command(hinted_cmd())
+            .add_command(hinted_cmd());
+        let inputs = vec![array_of_len(3), server_error()];
+
+        let replies: Vec<RedisResult<i64>> = pipeline.complete_request(inputs).unwrap();
+        assert_eq!(replies[0], Ok(3));
+        replies[1].as_ref().unwrap_err();
+    }
+
+    #[test]
+    fn test_pipeline_reports_nested_error_instead_of_applying_reply_hint() {
+        let mut pipeline = pipe();
+        pipeline.add_command(hinted_cmd());
+
+        let error = pipeline
+            .complete_request::<(i64,)>(vec![array_with_nested_error()])
+            .unwrap_err();
+        assert!(error.to_string().contains("CrossSlot"), "{error}");
+    }
+
+    #[test]
+    fn test_pipeline_ignoring_errors_skips_reply_hint_for_nested_error() {
+        let mut pipeline = pipe();
+        pipeline.ignore_errors().add_command(hinted_cmd());
+
+        let (reply,): (Value,) = pipeline
+            .complete_request(vec![array_with_nested_error()])
+            .unwrap();
+        assert_eq!(reply, array_with_nested_error());
+    }
+
+    #[test]
+    fn test_reply_hint_passes_unknown_reply_through() {
+        let mut pipeline = pipe();
+        pipeline.add_command(hinted_cmd()).incr("counter", 1);
+        let unknown = Value::SimpleString("QUEUED".to_string());
+
+        let replies: Vec<Value> = pipeline
+            .complete_request(vec![unknown.clone(), Value::Int(2)])
+            .unwrap();
+        assert_eq!(replies, vec![unknown, Value::Int(2)]);
     }
 }

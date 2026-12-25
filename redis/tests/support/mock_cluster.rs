@@ -1,8 +1,9 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{
         Arc, LazyLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -21,7 +22,7 @@ use redis::{RedisFuture, aio, cluster_async};
 use futures::future;
 
 #[cfg(feature = "cluster-async")]
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::watch};
 
 type Handler = Arc<dyn Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync>;
 
@@ -42,6 +43,24 @@ pub fn add_mock_delay(id: &str, delay: impl Fn(&[u8], u16) -> Duration + Send + 
         .insert(id.to_string(), Arc::new(delay));
 }
 
+#[cfg(feature = "cluster-async")]
+type ReplyHold = Arc<dyn Fn(&[u8], u16) -> Option<watch::Receiver<bool>> + Send + Sync>;
+
+#[cfg(feature = "cluster-async")]
+static REPLY_HOLDS: LazyLock<RwLock<HashMap<String, ReplyHold>>> = LazyLock::new(Default::default);
+
+/// Holds each reply that `hold` returns a receiver for until the receiver sees `true`.
+#[cfg(feature = "cluster-async")]
+pub fn add_mock_hold(
+    id: &str,
+    hold: impl Fn(&[u8], u16) -> Option<watch::Receiver<bool>> + Send + Sync + 'static,
+) {
+    REPLY_HOLDS
+        .write()
+        .unwrap()
+        .insert(id.to_string(), Arc::new(hold));
+}
+
 #[derive(Clone)]
 pub struct MockConnection {
     pub handler: Handler,
@@ -49,6 +68,19 @@ pub struct MockConnection {
     pub id: String,
     /// Set once the handler fails a request with an IO error, like a real connection does.
     closed: Arc<AtomicBool>,
+    connection_id: usize,
+}
+
+static NEXT_CONNECTION_ID: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static CURRENT_CONNECTION_ID: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The id of the connection that the handler is replying on. Connections made later have greater
+/// ids.
+pub fn current_mock_connection_id() -> usize {
+    CURRENT_CONNECTION_ID.get()
 }
 
 impl MockConnection {
@@ -60,6 +92,7 @@ impl MockConnection {
         let cmd_str = String::from_utf8_lossy(cmd);
         let port = self.port;
         println!("Cmd: `{cmd_str}` port: `{port}`");
+        CURRENT_CONNECTION_ID.set(self.connection_id);
         let result =
             (self.handler)(cmd, self.port).expect_err("Handler did not specify a response");
         if matches!(&result, Err(err) if err.is_io_error()) {
@@ -94,6 +127,7 @@ impl cluster_async::Connect for MockConnection {
             port,
             id: name.clone(),
             closed: Arc::default(),
+            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::SeqCst),
         }))
     }
 }
@@ -119,6 +153,7 @@ impl cluster::Connect for MockConnection {
             port,
             id: name.clone(),
             closed: Arc::default(),
+            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::SeqCst),
         })
     }
 
@@ -262,6 +297,11 @@ impl aio::ConnectionLike for MockConnection {
             .unwrap()
             .get(&self.id)
             .map(|delay| delay(&cmd.get_packed_command(), self.port));
+        let hold = REPLY_HOLDS
+            .read()
+            .unwrap()
+            .get(&self.id)
+            .and_then(|hold| hold(&cmd.get_packed_command(), self.port));
         let result = self.execute_cmd(cmd);
         Box::pin(async move {
             if let Some(delay) = delay {
@@ -270,6 +310,9 @@ impl aio::ConnectionLike for MockConnection {
                 } else {
                     futures_time::task::sleep(delay.into()).await;
                 }
+            }
+            if let Some(mut hold) = hold {
+                hold.wait_for(|&released| released).await.unwrap();
             }
             result
         })
@@ -369,6 +412,8 @@ impl Drop for RemoveHandler {
             HANDLERS.write().unwrap().remove(id);
             #[cfg(feature = "cluster-async")]
             REPLY_DELAYS.write().unwrap().remove(id);
+            #[cfg(feature = "cluster-async")]
+            REPLY_HOLDS.write().unwrap().remove(id);
         }
     }
 }

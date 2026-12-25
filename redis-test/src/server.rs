@@ -3,7 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Formatter};
 use std::io::Write;
 use std::path::Path;
-use std::{env, fs, path::PathBuf, process};
+use std::time::{Duration, Instant};
+use std::{env, fs, path::PathBuf, process, thread::sleep};
 
 use crate::utils::{
     CommandMultiArgs, TlsFilePaths, build_keys_and_certs_for_tls, get_random_available_port,
@@ -393,6 +394,22 @@ impl RedisServer {
 
         cmd_refiner(&mut redis_cmd);
 
+        // If unset, set the server's working directory to the command's current directory, falling
+        // back to the temp dir.
+        // This helps to have dumps and other output files in expected places and avoids accidental
+        // littering of repos.
+        //
+        // Checking for `--dir` is not bullet-proof. If someone used `--dir` as arg for a command
+        // (e.g.: as file name for dumps, as in `redis-server --dbfilename --dir`), the
+        // `contains_arg` would still trigger.
+        if !redis_cmd.contains_arg("--dir") {
+            let working_dir = redis_cmd
+                .get_current_dir()
+                .unwrap_or_else(|| tempdir.path())
+                .to_owned();
+            redis_cmd.arg2("--dir", &working_dir);
+        }
+
         let process = Some(redis_cmd.spawn());
         Self {
             process,
@@ -523,6 +540,59 @@ impl RedisServer {
         self.stop_internal(true)
     }
 
+    /// Waits for a client connection to the server.
+    ///
+    /// See [`Self::wait_until_ready`] for how `retry_after` and `timeout` are used.
+    pub(crate) fn wait_for_connection(
+        &mut self,
+        client: &redis::Client,
+        timeout: Duration,
+        retry_after: impl Fn(&redis::RedisError) -> Option<Duration>,
+    ) -> Result<redis::Connection, String> {
+        self.wait_until_ready(timeout, || client.get_connection(), retry_after)
+    }
+
+    /// Polls `probe` until it succeeds, for as long as the spawned process is alive.
+    ///
+    /// When `probe` fails, `retry_after` decides what happens next: `Some(interval)` sleeps for
+    /// `interval` and probes again, `None` gives up. Probing also stops once `timeout` has passed
+    /// or the process has exited.
+    ///
+    /// A failed wait stops the process and includes its diagnostics in the error.
+    pub(crate) fn wait_until_ready<T, E: std::fmt::Display>(
+        &mut self,
+        timeout: Duration,
+        mut probe: impl FnMut() -> Result<T, E>,
+        retry_after: impl Fn(&E) -> Option<Duration>,
+    ) -> Result<T, String> {
+        let started = Instant::now();
+        let reason = loop {
+            if !self.is_alive() {
+                break "Redis process exited before it was ready".to_owned();
+            }
+
+            match probe() {
+                Ok(value) => {
+                    if self.is_alive() {
+                        return Ok(value);
+                    }
+                    break "Redis process exited before it was ready".to_owned();
+                }
+                Err(err) => match retry_after(&err) {
+                    None => break format!("Redis readiness check failed: {err}"),
+                    Some(_) if started.elapsed() >= timeout => {
+                        break format!("Timed out waiting for Redis to become ready: {err}");
+                    }
+                    Some(interval) => {
+                        sleep(interval.min(timeout.saturating_sub(started.elapsed())));
+                    }
+                },
+            }
+        };
+        let process_info = self.stop_with_info();
+        Err(format!("{reason}\n{process_info}"))
+    }
+
     /// Check if the server is still running
     pub fn is_alive(&mut self) -> bool {
         if let Some(process) = &mut self.process {
@@ -566,10 +636,22 @@ impl RedisServerCommand {
         Self { cmd }
     }
 
+    /// Check if a given argument is present
+    pub fn contains_arg<S: AsRef<OsStr>>(&self, arg: S) -> bool {
+        self.cmd
+            .get_args()
+            .any(|candidate| candidate == arg.as_ref())
+    }
+
     /// Set the directory to run the command in
     pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Self {
         self.cmd.current_dir(dir);
         self
+    }
+
+    /// Gets the directory the command is set to run in
+    pub(crate) fn get_current_dir(&self) -> Option<&Path> {
+        self.cmd.get_current_dir()
     }
 
     /// Runs the command
@@ -697,4 +779,32 @@ fn get_major_version() -> u8 {
     let (_, res) = full_string.split_once(" v=").unwrap();
     let (res, _) = res.split_once(".").unwrap();
     res.parse().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CommandMultiArgs, RedisServerCommand};
+
+    #[test]
+    fn server_command_arg_presence() {
+        let mut command = RedisServerCommand::new();
+
+        // `--foo` is not yet present
+        assert!(!command.contains_arg("--foo"));
+
+        // Add `--bar`
+        command.arg("--bar");
+
+        // `--foo` is still not present, but `--bar` is now present
+        assert!(!command.contains_arg("--foo"));
+        assert!(command.contains_arg("--bar"));
+
+        // Add more arguments
+        command.arg("--bar");
+        command.arg("--foo");
+
+        assert!(command.contains_arg("--foo"));
+        assert!(command.contains_arg("--bar")); // Occurs twice
+        assert!(!command.contains_arg("--baz"));
+    }
 }

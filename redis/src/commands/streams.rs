@@ -35,6 +35,12 @@ impl ToRedisArgs for StreamMaxlen {
         out.write_arg(ch.as_bytes());
         val.write_redis_args(out);
     }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::Equals(_) | Self::Approx(_) => 3,
+        }
+    }
 }
 
 /// Utility enum for passing the trim mode`[=|~]`
@@ -114,6 +120,12 @@ impl ToRedisArgs for StreamTrimStrategy {
         if let Some(limit) = limit {
             out.write_arg(b"LIMIT");
             limit.write_redis_args(out);
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::MaxLen(_, _, limit) | Self::MinId(_, _, limit) => 3 + limit.map_or(0, |_| 2),
         }
     }
 }
@@ -213,6 +225,13 @@ impl ToRedisArgs for StreamIdempotencyMode {
                 out.write_arg(b"IDMPAUTO");
                 out.write_arg(producer_id.as_bytes());
             }
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::Manual { .. } => 3,
+            Self::Automatic { .. } => 2,
         }
     }
 }
@@ -1135,16 +1154,25 @@ type SRRows = Vec<HashMap<String, Vec<HashMap<String, HashMap<String, Value>>>>>
 type SRClaimRows =
     Vec<HashMap<String, Vec<(String, HashMap<String, Value>, Option<usize>, Option<usize>)>>>;
 
+/// Converts `v` without taking it. For a RESP3 map, `from_redis_value_ref`
+/// clones each entry and then copies it again, so clone the map once instead.
+fn parse_borrowed<T: FromRedisValue>(v: &Value) -> Result<T, ParsingError> {
+    match v {
+        Value::Map(_) => from_redis_value(v.clone()),
+        _ => from_redis_value_ref(v),
+    }
+}
+
 impl FromRedisValue for StreamReadReply {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         // Try to parse as the standard format first
-        if let Ok(rows) = from_redis_value::<SRRows>(v.clone()) {
+        if let Ok(rows) = parse_borrowed::<SRRows>(&v) {
             return Ok(Self::from_standard_rows(rows));
         }
 
         // If that fails, try to parse as XREADGROUP with CLAIM format
         // Format: [[stream_name, [[id, [field, value, ...], ms_elapsed, delivery_count], ...]]]
-        if let Ok(rows) = from_redis_value::<SRClaimRows>(v.clone()) {
+        if let Ok(rows) = parse_borrowed::<SRClaimRows>(&v) {
             return Ok(Self::from_claim_rows(rows));
         }
 

@@ -180,41 +180,12 @@ impl TestContext {
             crate::utils::start_tls_crypto_provider();
         }
 
-        let mut con;
-
         let millisecond = Duration::from_millis(1);
-        let mut retries = 0;
-        loop {
-            match client.get_connection() {
-                Err(err) => {
-                    if err.is_connection_refusal() {
-                        // Check if the server is still alive
-                        if !server.is_alive() {
-                            panic_w_server_log_dump!(
-                                server,
-                                "Server exited before we could connect"
-                            );
-                        }
-
-                        // Wait and retry
-                        sleep(millisecond);
-                        retries += 1;
-                        if retries > 100000 {
-                            panic_w_server_log_dump!(
-                                server,
-                                "Tried to connect too many times, last error: {err}"
-                            );
-                        }
-                    } else {
-                        panic_w_server_log_dump!(server, "Could not connect: {err}");
-                    }
-                }
-                Ok(x) => {
-                    con = x;
-                    break;
-                }
-            }
-        }
+        let mut con = server
+            .wait_for_connection(&client, Duration::from_secs(100), |err| {
+                err.is_connection_refusal().then_some(millisecond)
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
 
         // Redis may still be loading its dataset after accepting connections,
         // especially with TLS where the handshake completes before Redis is fully ready.

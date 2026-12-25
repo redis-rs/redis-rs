@@ -21,13 +21,12 @@
 //! use redis::cluster::ClusterClient;
 //! use redis::AsyncTypedCommands;
 //!
-//! async fn fetch_an_integer() -> String {
+//! async fn fetch_a_string() -> redis::RedisResult<Option<String>> {
 //!     let nodes = vec!["redis://127.0.0.1/"];
-//!     let client = ClusterClient::new(nodes).unwrap();
-//!     let mut connection = client.get_async_connection().await.unwrap();
-//!     connection.set("test", "test_data").await.unwrap();
-//!     let rv = connection.get("test").await.unwrap().unwrap();
-//!     return rv;
+//!     let client = ClusterClient::new(nodes)?;
+//!     let mut connection = client.get_async_connection().await?;
+//!     connection.set("test", "test_data").await?;
+//!     connection.get("test").await
 //! }
 //! ```
 //!
@@ -97,7 +96,7 @@
 //! }
 //! ```
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt,
     future::Future,
     io,
@@ -785,7 +784,9 @@ where
                                 results, vec, pattern,
                             )
                         }
-                        _ => crate::cluster_routing::combine_array_results(results),
+                        MultipleNodeRoutingInfo::AllNodes | MultipleNodeRoutingInfo::AllMasters => {
+                            crate::cluster_routing::combine_array_results(results)
+                        }
                     })
             }
             ResponsePolicy::CombineMaps => {
@@ -849,7 +850,7 @@ where
                 epoch,
                 conn.req_packed_command(&cmd).await.map(Response::Single),
             ),
-            (epoch, Err(err)) => (OperationTarget::NotFound, epoch, Err(err)),
+            (epoch, Err((target, err))) => (target, epoch, Err(err)),
         }
     }
 
@@ -872,7 +873,7 @@ where
                     .map(Response::Multiple);
                 (addr.into(), epoch, result)
             }
-            (epoch, Err(err)) => (OperationTarget::NotFound, epoch, Err(err)),
+            (epoch, Err((target, err))) => (target, epoch, Err(err)),
         }
     }
 
@@ -897,20 +898,17 @@ where
         }
     }
 
-    /// Also returns the topology epoch of the slot map and connections the route was resolved by.
-    async fn get_connection(
-        &self,
-        route: InternalSingleNodeRouting<C>,
-    ) -> RedisResult<(NodeAddress, C)> {
+    async fn get_connection(&self, route: InternalSingleNodeRouting<C>) -> ConnectionLookup<C> {
+        let is_user_address = matches!(route, InternalSingleNodeRouting::ByUserAddress(_));
         let route = match route {
             InternalSingleNodeRouting::Random => {
                 let guard = self.conn_lock.lock().unwrap();
-                return match get_random_connection(&guard.0) {
-                    Some((addr, conn)) => Ok((addr, conn)),
-                    None => {
-                        Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into())
-                    }
-                };
+                return get_random_connection(&guard.0).ok_or_else(|| {
+                    (
+                        OperationTarget::NotFound,
+                        (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+                    )
+                });
             }
             InternalSingleNodeRouting::SpecificNode(route) => route,
             InternalSingleNodeRouting::Connection { identifier, conn } => {
@@ -918,19 +916,36 @@ where
             }
             InternalSingleNodeRouting::Redirect { redirect, .. } => {
                 // redirected requests shouldn't use a random connection, so they have a separate codepath.
-                return self.get_redirected_connection(redirect).await;
+                return self
+                    .get_redirected_connection(redirect)
+                    .await
+                    .map_err(|err| (OperationTarget::NotFound, err));
             }
-            InternalSingleNodeRouting::ByAddress(address) => {
+            InternalSingleNodeRouting::ByAddress(address)
+            | InternalSingleNodeRouting::ByUserAddress(address) => {
                 let guard = self.conn_lock.lock().unwrap();
-                return match guard.0.get(&address).and_then(ConnState::connected) {
-                    Some(conn) => Ok((address, conn)),
-                    None => Err((
+                let target = match guard.0.get(&address) {
+                    Some(ConnState::Connected(conn)) => return Ok((address, conn.clone())),
+                    None if is_user_address
+                        && guard
+                            .0
+                            .values()
+                            .any(|state| matches!(state, ConnState::Connected(_)))
+                        && !guard.1.values().flatten().any(|node| node == &address) =>
+                    {
+                        OperationTarget::UnknownUserRequestedAddress
+                    }
+                    _ => OperationTarget::NotFound,
+                };
+                return Err((
+                    target,
+                    (
                         ErrorKind::ClusterConnectionNotFound,
                         "Requested connection not found",
                         address.to_string(),
                     )
-                        .into()),
-                };
+                        .into(),
+                ));
             }
         };
 
@@ -969,7 +984,10 @@ where
             return Ok((random_addr, random_conn));
         }
 
-        Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into())
+        Err((
+            OperationTarget::NotFound,
+            (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+        ))
     }
 
     /// `get_connection`, with the topology epoch read once the connection is found: a refresh that
@@ -977,7 +995,7 @@ where
     async fn get_connection_with_epoch(
         &self,
         route: InternalSingleNodeRouting<C>,
-    ) -> (u64, RedisResult<(NodeAddress, C)>) {
+    ) -> (u64, ConnectionLookup<C>) {
         let connection = self.get_connection(route).await;
         (self.topology_epoch.load(Ordering::Relaxed), connection)
     }
@@ -1009,11 +1027,18 @@ where
             subscription_tracker,
         )
         .await?;
-        self.conn_lock
-            .lock()
-            .unwrap()
-            .0
-            .insert(addr.clone(), ConnState::Connected(conn.clone()));
+        {
+            let mut guard = self.conn_lock.lock().unwrap();
+            // `reconnect_loop` may have installed and resubscribed a connection meanwhile.
+            let entry = guard.0.entry(addr.clone());
+            if let Entry::Occupied(occupied) = &entry
+                && let ConnState::Connected(existing) = occupied.get()
+            {
+                return Ok(existing.clone());
+            }
+            entry.insert_entry(ConnState::Connected(conn.clone()));
+        }
+        self.resubscribe_node(addr);
         Ok(conn)
     }
 
@@ -1041,6 +1066,8 @@ where
         let slots = &mut SlotMap::new();
         let mut found = false;
         let mut last_err = None;
+        // Any error except an I/O error is an answer from the node.
+        let mut node_answered = false;
 
         // First pass is to query previously-known good connections for the new slots.
         for (addr, state) in &mut *connections {
@@ -1052,7 +1079,10 @@ where
                     found = true;
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => {
+                    node_answered |= !err.is_io_error();
+                    last_err = Some(err);
+                }
             }
         }
 
@@ -1072,6 +1102,7 @@ where
                 .await
                 {
                     Ok(mut conn) => {
+                        node_answered = true;
                         let res = Self::query_slots(&mut conn, addr, slots).await;
                         *state = ConnState::Connected(conn);
                         match res {
@@ -1082,15 +1113,25 @@ where
                             Err(err) => last_err = Some(err),
                         }
                     }
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        node_answered |= !err.is_io_error();
+                        last_err = Some(err);
+                    }
                 }
             }
         }
 
         if !found {
-            return Err(last_err.unwrap_or_else(|| {
-                (ErrorKind::ClusterConnectionNotFound, "No connections found").into()
-            }));
+            return Err(match last_err {
+                Some(err) if node_answered => err,
+                Some(err) => (
+                    ErrorKind::ClusterConnectionNotFound,
+                    "No known node can be reached",
+                    err.to_string(),
+                )
+                    .into(),
+                None => (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+            });
         }
         // Bumped before the connections are repaired, which can take a while: a reply to a request
         // sent after this read may show a topology change the read missed.
@@ -1122,11 +1163,18 @@ where
         connections: &mut ConnectionMap<C>,
         nodes: HashSet<NodeAddress>,
     ) {
+        // `connections` lacks a node's current connection when the refresh started from the
+        // initial connections, or when the connection was made after the refresh started. Then the
+        // current map's connection is checked instead, and reused if it still answers.
+        let mut current_connections = self.conn_lock.lock().unwrap().0.clone();
         let nodes_len = nodes.len();
         let addresses_and_connections_iter = nodes
             .into_iter()
             .map(|addr| {
-                let connection = connections.remove(&addr).and_then(ConnState::into_conn);
+                let connection = connections
+                    .remove(&addr)
+                    .or_else(|| current_connections.remove(&addr))
+                    .and_then(ConnState::into_conn);
                 async move {
                     let res = get_or_create_conn(
                         &addr,
@@ -1195,7 +1243,7 @@ where
                 sender: request::ResultExpectation::Internal,
                 cmd: CmdArg::Cmd {
                     cmd: Arc::new(cmd),
-                    routing: InternalSingleNodeRouting::<C>::ByAddress(addr.clone()).into(),
+                    routing: InternalSingleNodeRouting::ByAddress(addr.clone()).into(),
                 },
             };
             let _ = self
@@ -1241,29 +1289,25 @@ where
     let mut attempts = 0;
     loop {
         attempts += 1;
-        if core
-            .cluster_params
-            .max_connection_attempts
-            .is_some_and(|max| max.get() < attempts)
-        {
-            core.conn_lock.lock().unwrap().0.remove(&addr);
-            break;
-        }
         let prev = {
-            let guard = core.conn_lock.lock().unwrap();
-            let in_topology = guard.1.addresses_for_all_nodes().contains(&addr);
-            let entry = guard.0.get(&addr);
-            if matches!(entry, Some(ConnState::Connected(_))) {
-                break;
+            let mut guard = core.conn_lock.lock().unwrap();
+            let (connections, slots) = &mut *guard;
+            let give_up = || {
+                core.cluster_params
+                    .max_connection_attempts
+                    .is_some_and(|max| max.get() < attempts)
+                    || !slots.addresses_for_all_nodes().contains(&addr)
+            };
+            match connections.entry(addr.clone()) {
+                Entry::Occupied(entry) if matches!(entry.get(), ConnState::Connected(_)) => break,
+                Entry::Occupied(entry) if give_up() => {
+                    entry.remove();
+                    break;
+                }
+                Entry::Vacant(_) if give_up() => break,
+                Entry::Occupied(entry) => entry.get().connected_or_reconnecting(),
+                Entry::Vacant(_) => None,
             }
-            let prev_conn = entry.and_then(ConnState::connected_or_reconnecting);
-            drop(guard);
-
-            if !in_topology {
-                core.conn_lock.lock().unwrap().0.remove(&addr);
-                break;
-            }
-            prev_conn
         };
 
         match get_or_create_conn(
@@ -1278,12 +1322,19 @@ where
             Ok(conn) => {
                 let newly_installed = {
                     let mut guard = core.conn_lock.lock().unwrap();
-
-                    if matches!(guard.0.get(&addr), Some(ConnState::Connected(_))) {
-                        false
-                    } else {
-                        guard.0.insert(addr.clone(), ConnState::Connected(conn));
-                        true
+                    let (connections, slots) = &mut *guard;
+                    match connections.entry(addr.clone()) {
+                        Entry::Occupied(entry)
+                            if matches!(entry.get(), ConnState::Connected(_)) =>
+                        {
+                            false
+                        }
+                        // A refresh may have dropped the node while it was connecting.
+                        _ if !slots.addresses_for_all_nodes().contains(&addr) => false,
+                        entry => {
+                            entry.insert_entry(ConnState::Connected(conn));
+                            true
+                        }
                     }
                 };
 
@@ -1317,9 +1368,11 @@ pub(crate) enum Response {
 #[derive(Debug)]
 enum OperationTarget {
     Node { address: NodeAddress },
+    UnknownUserRequestedAddress,
     NotFound,
     FanOut,
 }
+type ConnectionLookup<C> = Result<(NodeAddress, C), (OperationTarget, RedisError)>;
 // The `u64` is the topology epoch the request was routed under.
 type OperationResult = (OperationTarget, u64, Result<Response, RedisError>);
 
@@ -1408,8 +1461,10 @@ where
         inner
     }
 
+    /// Connects to the initial nodes, or keeps a node's current connection if it still answers.
     async fn create_initial_connections(
         initial_nodes: &[ConnectionInfo],
+        current_connections: &ConnectionMap<C>,
         params: &ClusterParams,
         push_sender: &UnboundedSender<(NodeAddress, PushInfo)>,
         subscription_tracker: &SharedSubscriptionTracker,
@@ -1417,9 +1472,18 @@ where
         let (connections, error) = stream::iter(initial_nodes.iter().cloned())
             .map(async move |info| {
                 let addr = NodeAddress::try_from(&info.addr)?;
-                let result =
-                    connect_and_check(&addr, params, push_sender, subscription_tracker.clone())
-                        .await;
+                let current = current_connections
+                    .get(&addr)
+                    .cloned()
+                    .and_then(ConnState::into_conn);
+                let result = get_or_create_conn(
+                    &addr,
+                    current,
+                    params,
+                    push_sender,
+                    subscription_tracker.clone(),
+                )
+                .await;
                 match result {
                     Ok(conn) => Ok((addr, conn)),
                     Err(e) => {
@@ -1467,8 +1531,10 @@ where
         debug!("Received request to reconnect to initial nodes");
         let inner = self.inner.clone();
         async move {
+            let current_connections = inner.conn_lock.lock().unwrap().0.clone();
             let connection_map = Self::create_initial_connections(
                 &inner.initial_nodes,
+                &current_connections,
                 &inner.cluster_params,
                 &inner.push_sender,
                 &inner.subscription_tracker,
@@ -1533,8 +1599,8 @@ where
                 Err(err) => {
                     error!("async cluster client recovery: slot refresh failed: `{err}`");
                     if err.kind() == ErrorKind::ClusterConnectionNotFound {
-                        // With no connections left to refresh from, retrying the refresh fails
-                        // at once, forever. Rediscover the topology through the initial nodes.
+                        // No known node can be reached, so retrying the refresh would fail forever.
+                        // Rediscover the topology through the initial nodes.
                         self.state = ConnectionState::Recover(RecoverFuture::ReconnectInitial(
                             Box::pin(self.reconnect_to_initial_nodes()),
                         ));
@@ -2259,5 +2325,81 @@ mod tests {
             result.now_or_never().unwrap().unwrap_err().code(),
             Some("OOM")
         );
+    }
+
+    /// Connects at once and answers every command with `PONG`.
+    #[derive(Clone)]
+    struct PongConnection;
+
+    impl Connect for PongConnection {
+        fn connect_with_config<'a, T>(
+            _info: T,
+            _config: AsyncConnectionConfig,
+        ) -> RedisFuture<'a, Self>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            Box::pin(future::ok(Self))
+        }
+    }
+
+    impl ConnectionLike for PongConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            Box::pin(future::ok(Value::SimpleString("PONG".into())))
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a crate::Pipeline,
+            _offset: usize,
+            _count: usize,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            Box::pin(future::ok(Vec::new()))
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn connect_check_and_add_resubscribes_the_node_only_when_it_installs_the_connection() {
+        let node = addr("node:6379");
+        let mut tracker = SubscriptionTracker::default();
+        subscribe(&mut tracker, SubscriptionAction::Subscribe, &["foo"]);
+        let (pending_requests_tx, mut pending_requests_rx) = mpsc::unbounded_channel();
+        let core = Core(Arc::new(InnerCore {
+            conn_lock: Mutex::new((
+                HashMap::from([(node.clone(), ConnState::Reconnecting(PongConnection))]),
+                SlotMap::from_slots(vec![SlotRange::new(0, 16_383, node.clone(), vec![])]),
+            )),
+            topology_epoch: AtomicU64::new(0),
+            cluster_params: ClusterParams::default(),
+            pending_requests_tx,
+            initial_nodes: Vec::new(),
+            subscription_tracker: Some(Arc::new(Mutex::new(tracker))),
+            routing_strategy: None,
+            push_sender: futures_channel::mpsc::unbounded().0,
+        }));
+
+        // Like a redirect to a node that `reconnect_loop` is repairing.
+        core.connect_check_and_add(&node)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let CmdArg::Cmd { cmd, .. } = pending_requests_rx.try_recv().unwrap().cmd else {
+            panic!("expected a resubscription command");
+        };
+        assert_eq!(
+            cmd.get_packed_command(),
+            crate::cmd("SUBSCRIBE").arg("foo").get_packed_command()
+        );
+
+        // The node already has a live connection, which was resubscribed when it was installed.
+        core.connect_check_and_add(&node)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(pending_requests_rx.try_recv().is_err());
     }
 }
