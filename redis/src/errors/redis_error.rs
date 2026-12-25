@@ -91,7 +91,8 @@ impl PartialEq for RedisError {
             }
             (ErrorRepr::Parsing(a), ErrorRepr::Parsing(b)) => *a == *b,
             (ErrorRepr::Server(a), ErrorRepr::Server(b)) => *a == *b,
-            (ErrorRepr::Pipeline(a), ErrorRepr::Pipeline(b)) => *a == *b,
+            (ErrorRepr::Pipeline(a), ErrorRepr::Pipeline(b))
+            | (ErrorRepr::TransactionAborted(a), ErrorRepr::TransactionAborted(b)) => *a == *b,
             _ => false,
         }
     }
@@ -614,6 +615,31 @@ mod tests {
             unreachable!("not an error reply");
         };
         RedisError::authentication_failed(err)
+    }
+
+    #[test]
+    fn aborted_transactions_compare_their_server_errors() {
+        let errors = |index, reply: &[u8]| {
+            let Value::ServerError(err) = parse_redis_value(reply).unwrap() else {
+                unreachable!("not an error reply");
+            };
+            vec![(index, err)]
+        };
+        let aborted = RedisError::make_aborted_transaction(errors(0, b"-ERR a\r\n"));
+
+        assert_eq!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(0, b"-ERR a\r\n"))
+        );
+        assert_ne!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(1, b"-ERR a\r\n"))
+        );
+        assert_ne!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(0, b"-ERR b\r\n"))
+        );
+        assert_ne!(aborted, RedisError::pipeline(errors(0, b"-ERR a\r\n")));
     }
 
     #[test]
