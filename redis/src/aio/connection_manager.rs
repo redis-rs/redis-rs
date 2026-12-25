@@ -8,7 +8,7 @@ use crate::{
     AsyncConnectionConfig, Client, Cmd, Pipeline, PushInfo, PushKind, ToRedisArgs,
     aio::{ConnectionLike, MultiplexedConnection, Runtime},
     check_resp3,
-    errors::{ErrorKind, RedisError},
+    errors::{ErrorKind, RedisError, ServerErrorKind},
     subscription_tracker::SubscriptionTracker,
     types::{RedisResult, Value},
 };
@@ -361,14 +361,14 @@ macro_rules! reconnect_if_dropped {
     };
 }
 
-/// Returns `true` for client configuration errors that cannot succeed on retry
-/// without changing the client or connection configuration.
+/// Returns `true` for configuration errors that cannot succeed on retry
+/// without changing the client or server configuration.
 fn is_config_error(err: &RedisError) -> bool {
     matches!(
         err.kind(),
         ErrorKind::InvalidClientConfig
             | ErrorKind::RESP3NotSupported
-            | ErrorKind::EmptySentinelList
+            | ErrorKind::Server(ServerErrorKind::DbIndexOutOfRange)
     )
 }
 

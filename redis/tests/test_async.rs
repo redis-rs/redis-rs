@@ -2590,35 +2590,55 @@ mod basic_async {
         #[async_test]
         async fn test_connection_manager_does_not_retry_config_errors() {
             let ctx = TestContext::default();
-            let config = redis::aio::ConnectionManagerConfig::new()
-                .set_concurrency_limit(0)
+            let invalid_db_client = redis::Client::open(
+                ctx.server
+                    .connection_info()
+                    .set_redis_settings(redis_settings().set_db(100_000)),
+            )
+            .unwrap();
+
+            let base_config = redis::aio::ConnectionManagerConfig::new()
                 .set_min_delay(Duration::from_secs(10))
                 .set_number_of_retries(3);
 
-            let start = std::time::Instant::now();
-            let err = ctx
-                .client
-                .get_connection_manager_with_config(config.clone())
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig);
-            assert!(
-                start.elapsed() < Duration::from_secs(2),
-                "config error should fail immediately without backoff retries (took {:?})",
-                start.elapsed()
-            );
+            let cases = [
+                (
+                    &ctx.client,
+                    base_config.clone().set_concurrency_limit(0),
+                    redis::ErrorKind::InvalidClientConfig,
+                ),
+                (
+                    &invalid_db_client,
+                    base_config,
+                    ServerErrorKind::DbIndexOutOfRange.into(),
+                ),
+            ];
 
-            let mut manager = ctx.client.get_connection_manager_lazy(config).unwrap();
-            let start = std::time::Instant::now();
-            let err1 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
-            let err2 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
-            assert_eq!(err1.kind(), redis::ErrorKind::InvalidClientConfig);
-            assert_eq!(err2.kind(), redis::ErrorKind::InvalidClientConfig);
-            assert!(
-                start.elapsed() < Duration::from_secs(2),
-                "lazy manager should not retry config errors (took {:?})",
-                start.elapsed()
-            );
+            for (client, config, expected_kind) in cases {
+                let start = std::time::Instant::now();
+                let err = client
+                    .get_connection_manager_with_config(config.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), expected_kind, "{err}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "config error should fail immediately without backoff retries (took {:?})",
+                    start.elapsed()
+                );
+
+                let mut manager = client.get_connection_manager_lazy(config).unwrap();
+                let start = std::time::Instant::now();
+                let err1 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+                let err2 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+                assert_eq!(err1.kind(), expected_kind, "{err1}");
+                assert_eq!(err2.kind(), expected_kind, "{err2}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "lazy manager should not retry config errors (took {:?})",
+                    start.elapsed()
+                );
+            }
         }
 
         #[async_test]
