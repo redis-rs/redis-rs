@@ -4518,6 +4518,85 @@ mod cluster_async {
             check_publishing(&mut publish_conn, &mut rx, supports_redis_7).await;
         }
 
+        // `SSUBSCRIBE` only accepts channels that share a slot, so a node that serves channels of
+        // several slots must get a command for each of them when its connection is replaced.
+        #[async_test]
+        async fn test_pub_sub_resubscribe_shard_channels_in_different_slots_after_disconnect() {
+            if !use_protocol().supports_resp3() {
+                return;
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
+                builder.push_sender(tx.clone())
+            });
+            skip_if_context_does_not_support!(ctx, REDIS_CE_7_0);
+
+            let (mut publish_conn, mut pubsub_conn) =
+                join!(ctx.async_connection(), ctx.async_connection());
+
+            // The channels are in slots 8212, 4215, 86 and 12465. The cluster has three primaries, so
+            // at least one of them serves channels of different slots.
+            let channels = [
+                "shard-channel-1",
+                "shard-channel-2",
+                "shard-channel-3",
+                "shard-channel-4",
+            ];
+            for channel in channels {
+                pubsub_conn.ssubscribe(channel).await.unwrap();
+            }
+
+            // The data of the next `count` pushes of `kind`, ignoring any others.
+            async fn collect_pushes(
+                rx: &mut tokio::sync::mpsc::UnboundedReceiver<PushInfo>,
+                kind: PushKind,
+                count: usize,
+            ) -> Vec<Vec<Value>> {
+                let mut pushes = Vec::new();
+                while pushes.len() < count {
+                    let push = get_push_with_timeout(rx, Duration::from_secs(5))
+                        .await
+                        .unwrap_or_else(|err| panic!("{err}, after {kind:?} pushes {pushes:?}"));
+                    if push.kind == kind {
+                        pushes.push(push.data);
+                    }
+                }
+                pushes
+            }
+            collect_pushes(&mut rx, PushKind::SSubscribe, channels.len()).await;
+
+            // Every node closes its connection to the subscriber.
+            let _: Value = publish_conn
+                .route_command(
+                    cmd("CLIENT").arg("KILL").arg("TYPE").arg("pubsub").take(),
+                    RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
+                )
+                .await
+                .unwrap();
+
+            let resubscribed = collect_pushes(&mut rx, PushKind::SSubscribe, channels.len()).await;
+            for channel in channels {
+                assert!(
+                    resubscribed
+                        .iter()
+                        .any(|data| data[0] == redis_value!(channel)),
+                    "{channel} wasn't resubscribed: {resubscribed:?}"
+                );
+            }
+
+            for channel in channels {
+                let _: () = publish_conn.spublish(channel, "banana").await.unwrap();
+            }
+            let messages = collect_pushes(&mut rx, PushKind::SMessage, channels.len()).await;
+            for channel in channels {
+                assert!(
+                    messages.contains(&vec![redis_value!(channel), redis_value!("banana")]),
+                    "no message on {channel}: {messages:?}"
+                );
+            }
+        }
+
         #[async_test]
         async fn test_pub_sub_should_not_reconnect_if_subscription_failed() {
             if !use_protocol().supports_resp3() {
