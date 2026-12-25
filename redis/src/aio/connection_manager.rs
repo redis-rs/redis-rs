@@ -8,7 +8,7 @@ use crate::{
     AsyncConnectionConfig, Client, Cmd, Pipeline, PushInfo, PushKind, ToRedisArgs,
     aio::{ConnectionLike, MultiplexedConnection, Runtime},
     check_resp3,
-    errors::RedisError,
+    errors::{ErrorKind, RedisError, ServerErrorKind},
     subscription_tracker::SubscriptionTracker,
     types::{RedisResult, Value},
 };
@@ -326,8 +326,10 @@ struct Internals {
 ///   or to a `RedisError`
 /// - All commands that are issued after the reconnect process has been
 ///   initiated, will have to await the connection future.
-/// - If reconnecting fails, all pending commands will be failed as well. A
-///   new reconnection attempt will be triggered if the error is an I/O error.
+/// - If reconnecting fails, all pending commands fail with that error. When a
+///   command observes a failed connection future for a non-configuration error,
+///   it triggers a new reconnection attempt in the background and returns the
+///   existing error. Configuration errors fail fast without retrying.
 /// - If the connection manager uses RESP3 connection,it actively listens to updates from the
 ///   server, and so it will cause the manager to reconnect after a disconnection, even if the manager was unused at
 ///   the time of the disconnect.
@@ -359,12 +361,23 @@ macro_rules! reconnect_if_dropped {
     };
 }
 
-/// Handle a connection result. If there's an I/O error, reconnect.
-/// Propagate any error.
-macro_rules! reconnect_if_io_error {
+/// Returns `true` for configuration errors that cannot succeed on retry
+/// without changing the client or server configuration.
+fn is_config_error(err: &RedisError) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::InvalidClientConfig
+            | ErrorKind::RESP3NotSupported
+            | ErrorKind::Server(ServerErrorKind::DbIndexOutOfRange)
+    )
+}
+
+/// Handle a connection result. Reconnect on any non-configuration error.
+/// Propagate the error.
+macro_rules! reconnect_if_connection_failed {
     ($self:expr, $result:expr, $current:expr) => {
         if let Err(e) = $result {
-            if e.is_io_error() {
+            if !is_config_error(&e) {
                 Self::reconnect(Arc::downgrade(&$self.0), $current);
             }
             return Err(e);
@@ -552,6 +565,7 @@ impl ConnectionManager {
         };
         let mut conn = get_conn
             .retry(exponential_backoff)
+            .when(|err| !is_config_error(err))
             .sleep(|duration| async move { Runtime::locate().sleep(duration).await })
             .await?;
         if let Some(pipeline) = additional_commands {
@@ -648,7 +662,7 @@ impl ConnectionManager {
         // Clone connection to avoid having to lock the ArcSwap in write mode
         let guard = self.0.connection.load();
         let connection_result = (**guard).clone().await;
-        reconnect_if_io_error!(self, connection_result, guard);
+        reconnect_if_connection_failed!(self, connection_result, guard);
         let result = connection_result?.send_packed_command(cmd).await;
         reconnect_if_dropped!(self, &result, guard);
         result
@@ -666,7 +680,7 @@ impl ConnectionManager {
         // Clone shared connection future to avoid having to lock the ArcSwap in write mode
         let guard = self.0.connection.load();
         let connection_result = (**guard).clone().await;
-        reconnect_if_io_error!(self, connection_result, guard);
+        reconnect_if_connection_failed!(self, connection_result, guard);
         let result = connection_result?
             .send_packed_commands(cmd, offset, count)
             .await;
