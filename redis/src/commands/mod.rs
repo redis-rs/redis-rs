@@ -3729,6 +3729,10 @@ impl<Db: ToString> ToRedisArgs for CopyOptions<Db> {
             out.write_arg(b"REPLACE");
         }
     }
+
+    fn num_of_args(&self) -> usize {
+        self.db.as_ref().map_or(0, |_| 2) + usize::from(self.replace)
+    }
 }
 
 impl<Db: ToString> ToSingleRedisArg for CopyOptions<Db> {}
@@ -3966,6 +3970,14 @@ impl ToRedisArgs for Expiry {
             Self::PERSIST => {
                 out.write_arg(b"PERSIST");
             }
+        }
+    }
+
+    #[inline]
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::EX(_) | Self::PX(_) | Self::EXAT(_) | Self::PXAT(_) => 2,
+            Self::PERSIST => 1,
         }
     }
 }

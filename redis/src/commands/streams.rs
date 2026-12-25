@@ -35,6 +35,12 @@ impl ToRedisArgs for StreamMaxlen {
         out.write_arg(ch.as_bytes());
         val.write_redis_args(out);
     }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::Equals(_) | Self::Approx(_) => 3,
+        }
+    }
 }
 
 /// Utility enum for passing the trim mode`[=|~]`
@@ -114,6 +120,12 @@ impl ToRedisArgs for StreamTrimStrategy {
         if let Some(limit) = limit {
             out.write_arg(b"LIMIT");
             limit.write_redis_args(out);
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::MaxLen(_, _, limit) | Self::MinId(_, _, limit) => 3 + limit.map_or(0, |_| 2),
         }
     }
 }
@@ -212,6 +224,13 @@ impl ToRedisArgs for StreamIdempotencyMode {
                 out.write_arg(b"IDMPAUTO");
                 out.write_arg(producer_id.as_bytes());
             }
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::Manual { .. } => 3,
+            Self::Automatic { .. } => 2,
         }
     }
 }
