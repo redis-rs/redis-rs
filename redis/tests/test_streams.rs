@@ -46,6 +46,31 @@ fn test_cmd_options() {
     // xread_options
     // maxlen enum
 
+    assert!(
+        StreamGroupCreateOptions::default()
+            .to_redis_args()
+            .is_empty()
+    );
+    assert_args!(StreamGroupCreateOptions::default().mkstream(), "MKSTREAM");
+    assert_args!(
+        StreamGroupCreateOptions::default()
+            .mkstream()
+            .entries_read(0),
+        "MKSTREAM",
+        "ENTRIESREAD",
+        "0"
+    );
+    assert!(
+        StreamGroupSetIdOptions::default()
+            .to_redis_args()
+            .is_empty()
+    );
+    assert_args!(
+        StreamGroupSetIdOptions::default().entries_read(-1),
+        "ENTRIESREAD",
+        "-1"
+    );
+
     // test read options
 
     let empty = StreamClaimOptions::default();
@@ -220,6 +245,70 @@ fn test_xgroup_create() {
     let reply = result.unwrap();
     assert_eq!(&reply.groups.len(), &1);
     assert_eq!(&reply.groups[0].name, &"g1");
+}
+
+fn assert_group_progress(reply: StreamInfoGroupsReply, id: &str, read: usize, lag: usize) {
+    let [group] = reply.groups.as_slice() else {
+        panic!("expected one consumer group, got {:?}", reply.groups);
+    };
+    assert_eq!(group.last_delivered_id, id);
+    assert_eq!(group.entries_read, Some(read));
+    assert_eq!(group.lag, Some(lag));
+}
+
+#[test]
+fn test_xgroup_entries_read() {
+    let ctx = run_test_if_version_supported!(REDIS_CE_7_0);
+    let mut con = ctx.connection();
+    let create = StreamGroupCreateOptions::default()
+        .mkstream()
+        .entries_read(0);
+    con.xgroup_create_options("stream", "group", "0", &create)
+        .unwrap();
+    for id in ["1000-1", "1000-2", "1000-3"] {
+        con.xadd("stream", id, &[("field", "value")]).unwrap();
+    }
+    assert_group_progress(con.xinfo_groups("stream").unwrap(), "0-0", 0, 3);
+
+    let setid = StreamGroupSetIdOptions::default().entries_read(2);
+    con.xgroup_setid_options("stream", "group", "1000-2", &setid)
+        .unwrap();
+    assert_group_progress(con.xinfo_groups("stream").unwrap(), "1000-2", 2, 1);
+}
+
+#[cfg(feature = "tokio-comp")]
+#[tokio::test]
+async fn test_xgroup_entries_read_async() {
+    use redis::AsyncTypedCommands;
+
+    let ctx = run_test_if_version_supported!(REDIS_CE_7_0);
+    let mut con = ctx.async_connection().await.unwrap();
+    for id in ["1000-1", "1000-2", "1000-3", "1000-4"] {
+        con.xadd("stream", id, &[("field", "value")]).await.unwrap();
+    }
+
+    // The old helper cannot supply the counter for an interior ID.
+    con.xgroup_create("stream", "group", "1000-2")
+        .await
+        .unwrap();
+    let reply = con.xinfo_groups("stream").await.unwrap();
+    let [group] = reply.groups.as_slice() else {
+        panic!("expected one consumer group, got {:?}", reply.groups);
+    };
+    assert_eq!(group.lag, None);
+    assert!(con.xgroup_destroy("stream", "group").await.unwrap());
+
+    let create = StreamGroupCreateOptions::default().entries_read(2);
+    con.xgroup_create_options("stream", "group", "1000-2", &create)
+        .await
+        .unwrap();
+    assert_group_progress(con.xinfo_groups("stream").await.unwrap(), "1000-2", 2, 2);
+
+    let setid = StreamGroupSetIdOptions::default().entries_read(3);
+    con.xgroup_setid_options("stream", "group", "1000-3", &setid)
+        .await
+        .unwrap();
+    assert_group_progress(con.xinfo_groups("stream").await.unwrap(), "1000-3", 3, 1);
 }
 
 #[test]
