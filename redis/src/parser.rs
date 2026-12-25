@@ -1759,20 +1759,10 @@ mod tests {
         let val = parse_redis_value(b",1.23\r\n").unwrap();
         assert_eq!(val, Value::Double(1.23));
         let val = parse_redis_value(b",nan\r\n").unwrap();
-        if let Value::Double(val) = val {
-            assert!(val.is_sign_positive());
-            assert!(val.is_nan());
-        } else {
-            panic!("expected double");
-        }
+        assert_matches!(val, Value::Double(val) if val.is_sign_positive() && val.is_nan());
         // -nan is supported prior to redis 7.2
         let val = parse_redis_value(b",-nan\r\n").unwrap();
-        if let Value::Double(val) = val {
-            assert!(val.is_sign_negative());
-            assert!(val.is_nan());
-        } else {
-            panic!("expected double");
-        }
+        assert_matches!(val, Value::Double(val) if val.is_sign_negative() && val.is_nan());
         //Allow doubles in scientific E notation
         let val = parse_redis_value(b",2.67923e+8\r\n").unwrap();
         assert_eq!(val, Value::Double(267923000.0));
@@ -1832,10 +1822,11 @@ mod tests {
         // Blob errors and verbatim strings have no null form: a negative
         // length is malformed, not a payload of `usize::MAX` bytes.
         for input in [&b"!-1\r\n"[..], b"=-1\r\n", b"*1\r\n!-1\r\n"] {
-            match parse_redis_value(input) {
-                Ok(_) => panic!("Expected ParseError for {input:?}"),
-                Err(e) => assert_matches!(e.kind(), ErrorKind::Parse),
-            }
+            assert_matches!(
+                parse_redis_value(input),
+                Err(err) if err.kind() == ErrorKind::Parse,
+                "{input:?}"
+            );
         }
     }
 
@@ -1868,16 +1859,14 @@ mod tests {
     fn decode_resp3_push() {
         let val = parse_redis_value(b">3\r\n+message\r\n+somechannel\r\n+this is the message\r\n")
             .unwrap();
-        if let Value::Push { ref kind, ref data } = val {
-            assert_eq!(&PushKind::Message, kind);
-            assert_eq!(Value::SimpleString("somechannel".to_string()), data[0]);
-            assert_eq!(
-                Value::SimpleString("this is the message".to_string()),
-                data[1]
-            );
-        } else {
-            panic!("Expected Value::Push")
-        }
+        assert_matches!(
+            val,
+            Value::Push { kind: PushKind::Message, data }
+                if data == [
+                    Value::SimpleString("somechannel".to_string()),
+                    Value::SimpleString("this is the message".to_string()),
+                ]
+        );
     }
 
     #[test]
@@ -1888,18 +1877,14 @@ mod tests {
 
             let mut ba = initial.repeat(MAX_RECURSE_DEPTH - 1).to_vec();
             ba.extend(end.clone());
-            match parse_redis_value(&ba) {
-                Ok(Value::Array(a)) => assert_eq!(a.len(), 1),
-                Ok(Value::Set(s)) => assert_eq!(s.len(), 1),
-                _ => panic!("Expected valid array or set"),
-            }
+            assert_matches!(
+                parse_redis_value(&ba),
+                Ok(Value::Array(items) | Value::Set(items)) if items.len() == 1
+            );
 
             let mut ba = initial.repeat(MAX_RECURSE_DEPTH).to_vec();
             ba.extend(end);
-            match parse_redis_value(&ba) {
-                Ok(_) => panic!("Expected ParseError"),
-                Err(e) => assert_matches!(e.kind(), ErrorKind::Parse),
-            }
+            assert_matches!(parse_redis_value(&ba), Err(err) if err.kind() == ErrorKind::Parse);
         }
     }
 
@@ -1910,17 +1895,10 @@ mod tests {
 
         let mut ba = initial.repeat(MAX_RECURSE_DEPTH - 1).to_vec();
         ba.extend(*end);
-        match parse_redis_value(&ba) {
-            Ok(Value::Map(m)) => assert_eq!(m.len(), 1),
-            Ok(Value::Set(s)) => assert_eq!(s.len(), 1),
-            _ => panic!("Expected valid array or set"),
-        }
+        assert_matches!(parse_redis_value(&ba), Ok(Value::Map(map)) if map.len() == 1);
 
         let mut ba = initial.repeat(MAX_RECURSE_DEPTH).to_vec();
         ba.extend(end);
-        match parse_redis_value(&ba) {
-            Ok(_) => panic!("Expected ParseError"),
-            Err(e) => assert_matches!(e.kind(), ErrorKind::Parse),
-        }
+        assert_matches!(parse_redis_value(&ba), Err(err) if err.kind() == ErrorKind::Parse);
     }
 }
