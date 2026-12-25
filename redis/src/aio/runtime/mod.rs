@@ -38,8 +38,9 @@ impl TaskHandle {
         match self {
             #[cfg(feature = "smol-comp")]
             Self::Smol(task) => task.detach(),
+            // Dropping a tokio `JoinHandle` already detaches the task.
             #[cfg(feature = "tokio-comp")]
-            _ => {}
+            Self::Tokio(_) => {}
         }
     }
 }

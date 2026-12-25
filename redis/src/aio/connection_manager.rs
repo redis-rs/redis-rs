@@ -117,7 +117,7 @@ impl ConnectionManagerConfig {
     pub fn cache_config(&self) -> Option<&crate::caching::CacheConfig> {
         match &self.connection_config.cache {
             Some(crate::client::Cache::Config(cache_config)) => Some(cache_config),
-            _ => None,
+            Some(crate::client::Cache::Manager(_)) | None => None,
         }
     }
 
@@ -447,7 +447,7 @@ impl ConnectionManager {
             Some(crate::client::Cache::Config(cache_config)) => {
                 Some(CacheManager::new(*cache_config))
             }
-            _ => None,
+            Some(crate::client::Cache::Manager(_)) | None => None,
         };
         #[cfg(feature = "cache-aio")]
         if let Some(cache_manager) = cache_manager.as_ref() {

@@ -173,7 +173,7 @@ pub(crate) fn get_connection_addr(
             insecure: true,
             tls_params,
         },
-        _ => ConnectionAddr::Tcp(host, port),
+        None => ConnectionAddr::Tcp(host, port),
     }
 }
 

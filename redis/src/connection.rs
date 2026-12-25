@@ -266,7 +266,7 @@ impl PartialEq for ConnectionAddr {
                 },
             ) => port1 == port2 && host1 == host2 && insecure1 == insecure2,
             (Self::Unix(path1), Self::Unix(path2)) => path1 == path2,
-            _ => false,
+            (Self::Tcp(..) | Self::TcpTls { .. } | Self::Unix(_), _) => false,
         }
     }
 }
@@ -326,7 +326,7 @@ impl ConnectionAddr {
                     Some(TlsMode::Secure)
                 }
             }
-            _ => None,
+            Self::Tcp(..) | Self::Unix(_) => None,
         }
     }
 }

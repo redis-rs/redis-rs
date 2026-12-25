@@ -188,7 +188,7 @@ pub(crate) fn choose_response<C>(
                     .iter()
                     .position(|value| value.is_error_that_requires_action())
                     .map(|position| values[position].clone().extract_error().unwrap_err()),
-                _ => None,
+                Response::Single(_) => None,
             } {
                 error
             } else {

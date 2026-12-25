@@ -998,7 +998,7 @@ impl Routable for Cmd {
     fn position(&self, candidate: &[u8]) -> Option<usize> {
         self.args_iter().position(|a| match a {
             Arg::Simple(d) => d.eq_ignore_ascii_case(candidate),
-            _ => false,
+            Arg::Cursor => false,
         })
     }
 }
@@ -1011,7 +1011,7 @@ impl Routable for CmdRef<'_> {
     fn position(&self, candidate: &[u8]) -> Option<usize> {
         self.args_iter().position(|a| match a {
             Arg::Simple(d) => d.eq_ignore_ascii_case(candidate),
-            _ => false,
+            Arg::Cursor => false,
         })
     }
 }

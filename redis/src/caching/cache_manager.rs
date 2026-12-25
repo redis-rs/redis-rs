@@ -170,7 +170,7 @@ impl CacheManager {
             .skip(1) // Skip the command name
             .filter_map(|arg| match arg {
                 crate::cmd::Arg::Simple(simple_arg) => Some(simple_arg),
-                _ => None,
+                crate::cmd::Arg::Cursor => None,
             })
             .collect()
     }

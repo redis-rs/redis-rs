@@ -681,7 +681,15 @@ impl Value {
                 data.first_error().or_else(|| in_pairs(attributes))
             }
             Self::ServerError(err) => Some(err),
-            _ => None,
+            Self::Nil
+            | Self::Int(_)
+            | Self::BulkString(_)
+            | Self::SimpleString(_)
+            | Self::Okay
+            | Self::Double(_)
+            | Self::Boolean(_)
+            | Self::VerbatimString { .. }
+            | Self::BigNumber(_) => None,
         }
     }
 
@@ -2963,7 +2971,7 @@ impl ToRedisArgs for ExpireOption {
             Self::XX => out.write_arg(b"XX"),
             Self::GT => out.write_arg(b"GT"),
             Self::LT => out.write_arg(b"LT"),
-            _ => {}
+            Self::NONE => {}
         }
     }
 
@@ -3225,7 +3233,7 @@ impl PartialEq<usize> for IntegerReplyOrNoOp {
     fn eq(&self, other: &usize) -> bool {
         match self {
             Self::IntegerReply(s) => *s == *other,
-            _ => false,
+            Self::NotExists | Self::ExistsButNotRelevant => false,
         }
     }
 }
@@ -3244,7 +3252,7 @@ impl PartialEq<u32> for IntegerReplyOrNoOp {
     fn eq(&self, other: &u32) -> bool {
         match self {
             Self::IntegerReply(s) => *s as u32 == *other,
-            _ => false,
+            Self::NotExists | Self::ExistsButNotRelevant => false,
         }
     }
 }

@@ -785,7 +785,9 @@ where
                                 results, vec, pattern,
                             )
                         }
-                        _ => crate::cluster_routing::combine_array_results(results),
+                        MultipleNodeRoutingInfo::AllNodes | MultipleNodeRoutingInfo::AllMasters => {
+                            crate::cluster_routing::combine_array_results(results)
+                        }
                     })
             }
             ResponsePolicy::CombineMaps => {
