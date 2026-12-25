@@ -212,6 +212,7 @@ pub(crate) fn get_connection_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn parse_node_address() {
@@ -283,13 +284,10 @@ mod tests {
         };
 
         let info = get_connection_info(&node, &params);
-        match info.addr {
-            ConnectionAddr::Tcp(host, port) => {
-                assert_eq!(host, "node1.westeurope.redis.azure.net");
-                assert_eq!(port, 8501);
-            }
-            _ => panic!("expected Tcp connection addr"),
-        }
+        assert_matches!(
+            info.addr,
+            ConnectionAddr::Tcp(host, 8501) if host == "node1.westeurope.redis.azure.net"
+        );
     }
 
     #[test]
@@ -307,13 +305,7 @@ mod tests {
         };
 
         let info = get_connection_info(&node, &params);
-        match info.addr {
-            ConnectionAddr::Tcp(host, port) => {
-                assert_eq!(host, "10.0.0.1");
-                assert_eq!(port, 8501);
-            }
-            _ => panic!("expected Tcp connection addr"),
-        }
+        assert_matches!(info.addr, ConnectionAddr::Tcp(host, 8501) if host == "10.0.0.1");
     }
 
     #[test]
@@ -322,13 +314,7 @@ mod tests {
         let params = ClusterParams::default();
 
         let info = get_connection_info(&node, &params);
-        match info.addr {
-            ConnectionAddr::Tcp(host, port) => {
-                assert_eq!(host, "10.0.0.1");
-                assert_eq!(port, 6379);
-            }
-            _ => panic!("expected Tcp connection addr"),
-        }
+        assert_matches!(info.addr, ConnectionAddr::Tcp(host, 6379) if host == "10.0.0.1");
     }
 
     #[test]
