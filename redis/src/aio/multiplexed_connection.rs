@@ -45,7 +45,7 @@ type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
 enum ErrorOrErrors {
     Errors(Vec<(usize, ServerError)>),
-    // only set if we receive a transmission error
+    // Set on a transmission error or a failed MULTI command.
     FirstError(RedisError),
 }
 
@@ -66,7 +66,6 @@ struct PipelineResponseExpectation {
     expected: ExpectedConfirmations,
     // How the request's responses are handled, beyond skipping and buffering them.
     kind: RequestKind,
-    seen_responses: usize,
 }
 
 /// The kinds of requests that await a specific number of responses.
@@ -74,9 +73,10 @@ struct PipelineResponseExpectation {
 enum RequestKind {
     /// A pipeline of regular commands.
     Pipeline,
-    /// A transaction: a server error in one of its skipped responses is recorded, since it's
-    /// an error that will cause the transaction to fail.
-    Transaction,
+    /// A transaction with `command_count` queued commands: a server error in a queued command's
+    /// skipped response is recorded because it aborts the transaction, and a server error on
+    /// `MULTI` is returned directly.
+    Transaction { command_count: usize },
     /// A subscription command: the server rejects it with a single error instead of with its
     /// confirmations, so waiting for confirmations that will never arrive would block the
     /// request until it times out.
@@ -89,17 +89,15 @@ impl PipelineResponseExpectation {
     fn pipeline(
         skipped_response_count: usize,
         expected_response_count: usize,
-        is_transaction: bool,
+        transaction_command_count: Option<usize>,
     ) -> Self {
         Self {
             skipped_response_count,
             expected: ExpectedConfirmations::Count(expected_response_count),
-            kind: if is_transaction {
-                RequestKind::Transaction
-            } else {
-                RequestKind::Pipeline
+            kind: match transaction_command_count {
+                Some(command_count) => RequestKind::Transaction { command_count },
+                None => RequestKind::Pipeline,
             },
-            seen_responses: 0,
         }
     }
 
@@ -110,7 +108,6 @@ impl PipelineResponseExpectation {
             skipped_response_count,
             expected,
             kind: RequestKind::SubscribeLike,
-            seen_responses: 0,
         }
     }
 }
@@ -149,8 +146,6 @@ struct PipelineMessage {
     // If `output` is None, then the caller doesn't expect to receive an answer.
     output: Option<PipelineOutput>,
     // If `None`, this is a single request, not a pipeline of multiple requests.
-    // If `Some`, the first value is the number of responses to skip,
-    // the second is the number of responses to keep, and the third is whether the pipeline is a transaction.
     expectation: Option<PipelineResponseExpectation>,
 }
 
@@ -374,16 +369,19 @@ where
                 error_or_errors,
                 expectation,
             } => {
-                expectation.seen_responses += 1;
                 if expectation.skipped_response_count > 0 {
-                    // server errors in skipped values are still counted for errors in transactions, since they're errors that will cause the transaction to fail,
-                    // and we only skip values in transaction.
-                    if matches!(expectation.kind, RequestKind::Transaction)
+                    if let RequestKind::Transaction { command_count } = expectation.kind
                         && let ErrorOrErrors::Errors(errs) = error_or_errors
                     {
                         match result {
                             Ok(Value::ServerError(err)) => {
-                                errs.push((expectation.seen_responses - 2, err)); // - 1 to offset the early increment, and -1 to offset the added MULTI call.
+                                if let Some(idx) =
+                                    command_count.checked_sub(expectation.skipped_response_count)
+                                {
+                                    errs.push((idx, err));
+                                } else if expectation.skipped_response_count == command_count + 1 {
+                                    *error_or_errors = ErrorOrErrors::FirstError(err.into());
+                                }
                             }
                             Err(err) => *error_or_errors = ErrorOrErrors::FirstError(err),
                             _ => {}
@@ -960,7 +958,7 @@ impl MultiplexedConnection {
                             Some(PipelineResponseExpectation::pipeline(
                                 0,
                                 pipeline.len(),
-                                false,
+                                None,
                             )),
                             self.response_timeout,
                             cmd.is_no_response(),
@@ -1021,10 +1019,12 @@ impl MultiplexedConnection {
         };
         #[cfg(feature = "cache-aio")]
         if let Some(cache_manager) = &self.cache_manager
-            && subscription_confirmations.is_none()
+            && let Some((
+                cacheable_pipeline,
+                pipeline,
+                (skipped_response_count, expected_response_count),
+            )) = cache_manager.get_cached_pipeline(cmd)
         {
-            let (cacheable_pipeline, pipeline, (skipped_response_count, expected_response_count)) =
-                cache_manager.get_cached_pipeline(cmd);
             if pipeline.is_empty() {
                 return cacheable_pipeline.resolve(cache_manager, Value::Array(Vec::new()));
             }
@@ -1035,7 +1035,9 @@ impl MultiplexedConnection {
                     Some(PipelineResponseExpectation::pipeline(
                         skipped_response_count,
                         expected_response_count,
-                        cacheable_pipeline.transaction_mode,
+                        cacheable_pipeline
+                            .transaction_mode
+                            .then_some(pipeline.len()),
                     )),
                     self.response_timeout,
                     false,
@@ -1046,7 +1048,11 @@ impl MultiplexedConnection {
         }
         let expectation = match subscription_confirmations {
             Some(expected) => PipelineResponseExpectation::subscribe_like(offset, expected),
-            None => PipelineResponseExpectation::pipeline(offset, count, cmd.is_transaction()),
+            None => PipelineResponseExpectation::pipeline(
+                offset,
+                count,
+                cmd.is_transaction().then_some(cmd.len()),
+            ),
         };
         let value = self
             .pipeline
@@ -1249,6 +1255,117 @@ mod tests {
             skip_set_lib_name: true,
             ..Default::default()
         }
+    }
+
+    #[rstest::rstest]
+    #[case::accepted_asking_tx(
+        true,
+        true,
+        b"+OK\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:42\r\n+OK\r\n",
+        Ok(vec![Value::Array(vec![Value::Int(42), Value::Okay])])
+    )]
+    #[case::denied_asking_tx(
+        true,
+        true,
+        b"-NOPERM ASKING denied\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:42\r\n+OK\r\n",
+        Ok(vec![Value::Array(vec![Value::Int(42), Value::Okay])])
+    )]
+    #[case::denied_multi_with_asking(
+        true,
+        true,
+        b"+OK\r\n-NOPERM MULTI denied\r\n+OK\r\n+OK\r\n-ERR EXEC without MULTI\r\n",
+        Err((ErrorKind::Server(crate::ServerErrorKind::NoPerm), None))
+    )]
+    #[case::denied_multi(
+        false,
+        true,
+        b"-NOPERM MULTI denied\r\n+OK\r\n+OK\r\n-ERR EXEC without MULTI\r\n",
+        Err((ErrorKind::Server(crate::ServerErrorKind::NoPerm), None))
+    )]
+    #[case::queued_error_with_asking(
+        true,
+        true,
+        b"+OK\r\n+OK\r\n+QUEUED\r\n-ERR wrong number of arguments\r\n-EXECABORT Transaction discarded\r\n",
+        Err((ErrorKind::Server(crate::ServerErrorKind::ExecAbort), Some(1)))
+    )]
+    #[case::denied_asking_non_atomic(
+        true,
+        false,
+        b"-NOPERM ASKING denied\r\n$7\r\npayload\r\n",
+        Ok(vec![Value::BulkString(b"payload".to_vec())])
+    )]
+    #[tokio::test]
+    async fn test_asking_prefix_and_transaction_error_handling(
+        #[case] asking_prefix: bool,
+        #[case] atomic: bool,
+        #[case] replies: &[u8],
+        #[case] expected: Result<Vec<Value>, (ErrorKind, Option<usize>)>,
+    ) {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client, server) = tokio::io::duplex(512);
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut reader = FramedRead::new(reader, ValueCodec::default());
+        let config = AsyncConnectionConfig::new()
+            .set_response_timeout(None)
+            .set_connection_timeout(None);
+        let (mut conn, driver) =
+            MultiplexedConnection::new_with_config(&mock_conn_info(), client, config)
+                .await
+                .unwrap();
+        tokio::spawn(driver);
+
+        let expected_cmds: &[&str] = match (asking_prefix, atomic) {
+            (true, true) => &["ASKING", "MULTI", "INCR", "SET", "EXEC", "PING"],
+            (false, true) => &["MULTI", "INCR", "SET", "EXEC", "PING"],
+            (true, false) => &["ASKING", "GET", "PING"],
+            (false, false) => &["GET", "PING"],
+        };
+        let server = async {
+            for &expected_cmd in expected_cmds {
+                let args: Vec<String> =
+                    crate::from_redis_value(reader.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(args.first().map(String::as_str), Some(expected_cmd));
+            }
+            writer.write_all(replies).await.unwrap();
+            writer.write_all(b"+PONG\r\n").await.unwrap();
+        };
+        let mut pipeline = crate::pipe();
+        pipeline.asking_prefix = asking_prefix;
+        let offset = if atomic {
+            pipeline.atomic().cmd("INCR").arg("a").cmd("SET").arg("b");
+            pipeline.len() + 1 + usize::from(asking_prefix)
+        } else {
+            pipeline.cmd("GET").arg("key");
+            usize::from(asking_prefix)
+        };
+        let mut other = conn.clone();
+        let ping = cmd("PING");
+        let (result, pong, ()) = tokio::join!(
+            conn.send_packed_commands(&pipeline, offset, 1),
+            other.send_packed_command(&ping),
+            server,
+        );
+        match (result, expected) {
+            (Ok(values), Ok(expected_values)) => assert_eq!(values, expected_values),
+            (Err(err), Err((expected_kind, expected_index))) => {
+                assert_eq!(err.kind(), expected_kind);
+                if let Some(expected_index) = expected_index {
+                    let server_errors = err.into_server_errors().unwrap();
+                    assert_eq!(server_errors.len(), 1);
+                    assert_eq!(
+                        server_errors.first().map(|(idx, _)| *idx),
+                        Some(expected_index)
+                    );
+                }
+            }
+            (actual, expected) => {
+                panic!("unexpected result: actual={actual:?}, expected={expected:?}")
+            }
+        }
+        assert_eq!(pong, Ok(Value::SimpleString("PONG".into())));
     }
 
     async fn create_mock_connection(

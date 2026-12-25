@@ -319,11 +319,17 @@ impl CacheManager {
     }
 
     /// Creates new Pipeline and stores enough information in CacheablePipeline
-    /// to resolve it when redis responses back.
+    /// to resolve it when redis responses back. Returns `None` when caching must be
+    /// bypassed for the pipeline (e.g. `ASKING`-prefixed or subscription pipelines).
     pub(crate) fn get_cached_pipeline<'a>(
         &self,
         requested_pipeline: &'a Pipeline,
-    ) -> (CacheablePipeline<'a>, Pipeline, (usize, usize)) {
+    ) -> Option<(CacheablePipeline<'a>, Pipeline, (usize, usize))> {
+        if requested_pipeline.asking_prefix
+            || requested_pipeline.subscription_confirmations.is_some()
+        {
+            return None;
+        }
         let mut commands = vec![];
         let transaction_mode = requested_pipeline.transaction_mode;
         let mut packed_pipeline = Pipeline::new();
@@ -358,7 +364,7 @@ impl CacheManager {
             commands,
             transaction_mode,
         };
-        (cp, packed_pipeline, pipeline_response_counts)
+        Some((cp, packed_pipeline, pipeline_response_counts))
     }
 }
 
@@ -666,5 +672,38 @@ mod tests {
             cache_manager_3.get(redis_key_3, cmd_key, cmd_args),
             Some(Value::Int(3))
         );
+    }
+
+    #[rstest]
+    #[case::pipeline(false)]
+    #[case::transaction(true)]
+    fn test_asking_prefix_pipeline_skips_cache(#[case] atomic: bool) {
+        let cache_manager = CacheManager::new(CacheConfig::new());
+        let cached_cmd = crate::cmd("GET").arg("cached_key").clone();
+        let cached_ref = CmdRef::from_cmd(&cached_cmd);
+        let (cached_offsets, cached_base) = cached_ref.arg_offsets();
+        cache_manager.insert(
+            b"cached_key",
+            cached_ref.data(),
+            CmdArgs::new(cached_offsets, cached_base),
+            Value::Int(1),
+            Instant::now().add(Duration::from_secs(10)),
+            &Value::Int(-1),
+            0,
+        );
+
+        let mut requested = Pipeline::new();
+        requested.asking_prefix = true;
+        if atomic {
+            requested.atomic();
+        }
+        requested
+            .cmd("GET")
+            .arg("cached_key")
+            .cmd("GET")
+            .arg("uncached_key");
+
+        assert!(cache_manager.get_cached_pipeline(&requested).is_none());
+        assert_eq!(cache_manager.statistics(), CacheStatistics::default());
     }
 }
