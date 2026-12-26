@@ -119,6 +119,11 @@ impl SubscribeLikeCommand {
         let Arg::Simple(name) = args.next()? else {
             return None;
         };
+        // The names are 9 to 12 bytes long, so other commands are almost always ruled out by
+        // their length before any of their bytes are compared.
+        if !(9..=12).contains(&name.len()) {
+            return None;
+        }
         let command = [
             Self::Subscribe,
             Self::Unsubscribe,
@@ -431,5 +436,36 @@ async fn get_socket_addrs(host: &str, port: u16) -> RedisResult<Vec<SocketAddr>>
         )))
     } else {
         Ok(socket_addrs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubscribeLikeCommand;
+    use crate::cmd;
+
+    #[test]
+    fn test_from_cmd_recognizes_only_subscription_commands() {
+        for command in [
+            SubscribeLikeCommand::Subscribe,
+            SubscribeLikeCommand::Unsubscribe,
+            SubscribeLikeCommand::PSubscribe,
+            SubscribeLikeCommand::PUnsubscribe,
+            SubscribeLikeCommand::SSubscribe,
+            SubscribeLikeCommand::SUnsubscribe,
+        ] {
+            let name = command.name();
+            assert_eq!(
+                SubscribeLikeCommand::from_cmd(cmd(name).arg("a").arg("b")),
+                Some((command, 2))
+            );
+            assert_eq!(
+                SubscribeLikeCommand::from_cmd(&cmd(&name.to_ascii_lowercase())),
+                Some((command, 0))
+            );
+        }
+        for name in ["GET", "PUBSUB", "SUBSCRIBED", "XSUBSCRIBE", "SUBSCRIBERS"] {
+            assert_eq!(SubscribeLikeCommand::from_cmd(cmd(name).arg("a")), None);
+        }
     }
 }
