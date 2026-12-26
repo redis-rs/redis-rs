@@ -1,3 +1,47 @@
+### 2.0.0-rc.7 (2026-12-26)
+
+#### Changes & Bug fixes
+
+* Read pending sync cluster pipeline replies when a send fails ([#2590](https://github.com/redis-rs/redis-rs/pull/2590) by @varun3257)
+* fix(cluster-async): close three reconnect races in reconnect_loop and redirect connects ([#2668](https://github.com/redis-rs/redis-rs/pull/2668) by @praveenc7)
+* fix(cluster-async): skip recovery for uncached explicit addresses ([#2680](https://github.com/redis-rs/redis-rs/pull/2680) by @arthurprs)
+* perf(types): look for errors by reference in Value::extract_error ([#2693](https://github.com/redis-rs/redis-rs/pull/2693) by @nihohit)
+* perf(aio): return buffered AsyncIter items without boxing a future ([#2694](https://github.com/redis-rs/redis-rs/pull/2694) by @nihohit)
+* fix(types): count the arguments of each tuple item in num_of_args ([#2696](https://github.com/redis-rs/redis-rs/pull/2696) by @LindseyZ1205)
+* perf(aio): don't copy large commands into the write buffer ([#2697](https://github.com/redis-rs/redis-rs/pull/2697) by @nihohit)
+* perf(caching): copy large cached values outside the shard's lock ([#2698](https://github.com/redis-rs/redis-rs/pull/2698) by @nihohit)
+* perf(parser): read plain integers without going through str::parse ([#2695](https://github.com/redis-rs/redis-rs/pull/2695) by @nihohit)
+* perf(streams): parse XREAD replies without cloning them ([#2714](https://github.com/redis-rs/redis-rs/pull/2714) by @g4lb)
+* Make TlsConnParams a newtype over a private enum ([#2604](https://github.com/redis-rs/redis-rs/pull/2604) by @chrisstaite-menlo)
+* fix: resubscribe each shard channel with its own SSUBSCRIBE ([#2724](https://github.com/redis-rs/redis-rs/pull/2724) by @DohMoose)
+* Make connection failures' error kinds show whether a retry can help ([#2729](https://github.com/redis-rs/redis-rs/pull/2729) by @nihohit)
+* fix(cluster-async): reconnect to initial nodes when no known node can be reached ([#2676](https://github.com/redis-rs/redis-rs/pull/2676) by @praveenc7)
+* fix(types): use INCRBYFLOAT for Decimal and BigDecimal increments ([#2733](https://github.com/redis-rs/redis-rs/pull/2733) by @NotAFlightRisk)
+* Let a command rewrite its reply before parsing ([#2689](https://github.com/redis-rs/redis-rs/pull/2689) by @nkaradzhov)
+* fix(types): report zero arguments for ExpireOption::NONE ([#2734](https://github.com/redis-rs/redis-rs/pull/2734) by @waw666waw666)
+* Forward `skip_set_lib_name`, `lib_name`, and `lib_ver` in cluster connections ([#2735](https://github.com/redis-rs/redis-rs/pull/2735) by @hiratara)
+* Reject negative RESP3 blob and verbatim lengths ([#2740](https://github.com/redis-rs/redis-rs/pull/2740) by @mikemclintock)
+* Redact passwords in the Debug output of acl::Rule ([#2742](https://github.com/redis-rs/redis-rs/pull/2742) by @izzetemredemir)
+* Various small correctness improvements ([#2749](https://github.com/redis-rs/redis-rs/pull/2749) by @nihohit)
+* Allow `ConnectionManager` to recover after non-I/O reconnect failures ([#2726](https://github.com/redis-rs/redis-rs/pull/2726) by @DaniG2k)
+* fix(entra-id): remove the syn build dependency ([#2763](https://github.com/redis-rs/redis-rs/pull/2763) by @nihohit)
+
+#### CI & operational improvements
+
+* ci: start flag-frenzy earlier in the merge queue, and run semver checks with all features ([#2685](https://github.com/redis-rs/redis-rs/pull/2685) by @nihohit)
+* ci: split flag-frenzy into 3 parallel chunks ([#2686](https://github.com/redis-rs/redis-rs/pull/2686) by @nihohit)
+* Clarify unwind safety changes ([#2692](https://github.com/redis-rs/redis-rs/pull/2692) by @nihohit)
+* RedisServer: If unset, set the server's working dir ([#2720](https://github.com/redis-rs/redis-rs/pull/2720) by @somechris)
+* ci(fuzz): log diagnostics for seeds that crash only in CI ([#2721](https://github.com/redis-rs/redis-rs/pull/2721) by @nihohit)
+* redis-test: Share one server startup wait across the test harnesses ([#2723](https://github.com/redis-rs/redis-rs/pull/2723) by @kccrcodes)
+* test(cluster-async): give the nil fan-out test its own mock name ([#2727](https://github.com/redis-rs/redis-rs/pull/2727) by @praveenc7)
+* README: Fix examples that don't compile on version 2 ([#2688](https://github.com/redis-rs/redis-rs/pull/2688) by @imeerkhurram)
+* Fix test_arc_slice on Rust 1.101 ([#2748](https://github.com/redis-rs/redis-rs/pull/2748) by @nihohit)
+* docs: propagate errors in examples instead of unwrapping ([#2745](https://github.com/redis-rs/redis-rs/pull/2745) by @nihohit)
+* docs: Fix the IntoConnectionInfo URL type and list all URL schemes ([#2741](https://github.com/redis-rs/redis-rs/pull/2741) by @kevinWangSheng)
+* ci: build the fuzz targets for a generic CPU ([#2756](https://github.com/redis-rs/redis-rs/pull/2756) by @nihohit)
+* test: replace matches containing asserts with assert_matches ([#2758](https://github.com/redis-rs/redis-rs/pull/2758) by @nihohit)
+
 ### 2.0.0-rc.6 (2026-12-12)
 
 #### Changes & Bug fixes
