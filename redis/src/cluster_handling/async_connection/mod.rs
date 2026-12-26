@@ -1989,7 +1989,7 @@ where
     config = config.set_response_timeout(params.response_timeout);
 
     if let Some(subscription_tracker) = subscription_tracker {
-        config = config.set_subscription_tracker_internal(subscription_tracker);
+        config = config.set_cluster_subscription_tracker_internal(subscription_tracker);
     }
 
     if info.redis.protocol.supports_resp3() {
