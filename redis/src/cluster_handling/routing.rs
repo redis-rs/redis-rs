@@ -833,6 +833,7 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"COMMAND"
         | b"CONFIG GET"
         | b"ECHO"
+        | b"FT.INFO"
         | b"FUNCTION LIST"
         | b"LASTSAVE"
         | b"LOLWUT"
@@ -1410,6 +1411,15 @@ mod tests_routing {
                 std::str::from_utf8(cmd.arg_idx(0).unwrap()).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn test_ft_info_is_routed_as_a_keyless_command() {
+        // The index name is not a key, so FT.INFO must not be routed by its first argument.
+        assert_eq!(
+            RoutingInfo::for_routable(cmd("FT.INFO").arg("idx")),
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
+        );
     }
 
     #[cfg(feature = "search")]
