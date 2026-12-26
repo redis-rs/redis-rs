@@ -33,6 +33,9 @@
 * Fix test_arc_slice on Rust 1.101 ([#2747](https://github.com/redis-rs/redis-rs/pull/2747) by @nihohit)
 * test: replace matches containing asserts with assert_matches ([#2759](https://github.com/redis-rs/redis-rs/pull/2759) by @nihohit)
 * docs: Fix the IntoConnectionInfo URL type and list all URL schemes ([#2762](https://github.com/redis-rs/redis-rs/pull/2762) by @kevinWangSheng)
+* test(cluster-async): give the nil fan-out test its own mock name ([#2772](https://github.com/redis-rs/redis-rs/pull/2772) by @praveenc7)
+* README: Fix examples that don't compile ([#2772](https://github.com/redis-rs/redis-rs/pull/2772) by @imeerkhurram)
+* docs: propagate errors in examples instead of unwrapping ([#2772](https://github.com/redis-rs/redis-rs/pull/2772) by @nihohit)
 
 ### 1.8.5 (2026-12-12)
 
