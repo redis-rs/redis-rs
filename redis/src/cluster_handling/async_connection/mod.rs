@@ -21,13 +21,12 @@
 //! use redis::cluster::ClusterClient;
 //! use redis::AsyncTypedCommands;
 //!
-//! async fn fetch_an_integer() -> String {
+//! async fn fetch_a_string() -> redis::RedisResult<Option<String>> {
 //!     let nodes = vec!["redis://127.0.0.1/"];
-//!     let client = ClusterClient::new(nodes).unwrap();
-//!     let mut connection = client.get_async_connection().await.unwrap();
-//!     connection.set("test", "test_data").await.unwrap();
-//!     let rv = connection.get("test").await.unwrap().unwrap();
-//!     return rv;
+//!     let client = ClusterClient::new(nodes)?;
+//!     let mut connection = client.get_async_connection().await?;
+//!     connection.set("test", "test_data").await?;
+//!     connection.get("test").await
 //! }
 //! ```
 //!
