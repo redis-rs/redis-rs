@@ -1,3 +1,39 @@
+### 1.8.6 (2026-12-26)
+
+#### Changes & Bug fixes
+
+* fix(cluster-async): reconnect to initial nodes when a slot refresh has no connections ([#2678](https://github.com/redis-rs/redis-rs/pull/2678) by @alexcole)
+* fix(cluster-async): close three reconnect races in reconnect_loop and redirect connects ([#2690](https://github.com/redis-rs/redis-rs/pull/2690) by @praveenc7)
+* perf(caching): copy large cached values outside the shard's lock ([#2704](https://github.com/redis-rs/redis-rs/pull/2704) by @nihohit)
+* perf(types): look for errors by reference in Value::extract_error ([#2702](https://github.com/redis-rs/redis-rs/pull/2702) by @nihohit)
+* perf: Avoid allocating a new Vec when results are ignored ([#2703](https://github.com/redis-rs/redis-rs/pull/2703) by @nihohit)
+* Read the replies already written when a cluster pipeline send fails ([#2707](https://github.com/redis-rs/redis-rs/pull/2707) by @nihohit)
+* perf(aio): return buffered AsyncIter items without boxing a future ([#2705](https://github.com/redis-rs/redis-rs/pull/2705) by @nihohit)
+* perf(types): presize hash maps when converting owned replies ([#2708](https://github.com/redis-rs/redis-rs/pull/2708) by @nihohit)
+* fix(cluster-async): ignore RebuildSlots from requests sent before the last refresh ([#2711](https://github.com/redis-rs/redis-rs/pull/2711) by @nihohit)
+* fix(cluster-async): skip recovery for uncached explicit addresses ([#2712](https://github.com/redis-rs/redis-rs/pull/2712) by @nihohit)
+* fix(types): count the arguments of each tuple item in num_of_args ([#2701](https://github.com/redis-rs/redis-rs/pull/2701) by @nihohit)
+* Keep argument boundaries in client-side cache keys ([#2710](https://github.com/redis-rs/redis-rs/pull/2710) by @nihohit)
+* perf(streams): parse XREAD replies without cloning them ([#2722](https://github.com/redis-rs/redis-rs/pull/2722) by @g4lb)
+* fix(types): use INCRBYFLOAT for Decimal and BigDecimal increments ([#2751](https://github.com/redis-rs/redis-rs/pull/2751) by @nihohit)
+* Reject negative RESP3 blob and verbatim lengths ([#2743](https://github.com/redis-rs/redis-rs/pull/2743) by @mikemclintock)
+* fix(cluster-async): reconnect to initial nodes when no known node can be reached ([#2752](https://github.com/redis-rs/redis-rs/pull/2752) by @nihohit)
+* fix: report an empty DNS result as an I/O error ([#2754](https://github.com/redis-rs/redis-rs/pull/2754) by @nihohit)
+* fix(types): report zero arguments for ExpireOption::NONE ([#2750](https://github.com/redis-rs/redis-rs/pull/2750) by @nihohit)
+* fix(cluster): forward skip_set_lib_name, lib_name, and lib_ver from initial nodes ([#2753](https://github.com/redis-rs/redis-rs/pull/2753) by @nihohit)
+* fix: resubscribe each shard channel with its own SSUBSCRIBE ([#2757](https://github.com/redis-rs/redis-rs/pull/2757) by @nihohit)
+* fix: report the right num_of_args for more ToRedisArgs types ([#2760](https://github.com/redis-rs/redis-rs/pull/2760) by @nihohit)
+* Redact passwords in the Debug output of acl::Rule ([#2761](https://github.com/redis-rs/redis-rs/pull/2761) by @nihohit)
+
+#### CI & operational improvements
+
+* ci: start flag-frenzy earlier in the merge queue, and run semver checks with all features ([#2684](https://github.com/redis-rs/redis-rs/pull/2684) by @nihohit)
+* ci: split flag-frenzy into 3 parallel chunks ([#2687](https://github.com/redis-rs/redis-rs/pull/2687) by @nihohit)
+* ci: remove PR cache cleanup workflow ([#2706](https://github.com/redis-rs/redis-rs/pull/2706) by @nihohit)
+* Fix test_arc_slice on Rust 1.101 ([#2747](https://github.com/redis-rs/redis-rs/pull/2747) by @nihohit)
+* test: replace matches containing asserts with assert_matches ([#2759](https://github.com/redis-rs/redis-rs/pull/2759) by @nihohit)
+* docs: Fix the IntoConnectionInfo URL type and list all URL schemes ([#2762](https://github.com/redis-rs/redis-rs/pull/2762) by @nihohit)
+
 ### 1.8.5 (2026-12-12)
 
 #### Changes & Bug fixes
