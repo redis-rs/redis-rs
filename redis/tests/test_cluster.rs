@@ -56,6 +56,157 @@ mod cluster {
     }
 
     #[test]
+    fn test_multi_slot_mget_follows_moved_slot() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        con.set::<_, _, ()>("bar", "present").unwrap();
+
+        // Leave the client's slot map stale for foo, but not for bar.
+        cluster.move_key_slot("foo");
+        let values: Vec<Option<String>> = cmd("MGET")
+            .arg(&["bar", "foo", "bar"])
+            .query(&mut con)
+            .unwrap();
+        assert_eq!(
+            values,
+            [Some("present".into()), None, Some("present".into())]
+        );
+
+        // There are two requested slots, hence exactly two accepted MGETs.
+        // Redis counts MOVED rejections separately from executed commands.
+        let calls: usize = cluster
+            .cluster
+            .iter_servers()
+            .map(|server| {
+                let mut con = cluster.build_single_client_connection(server).unwrap();
+                let info: redis::InfoDict =
+                    cmd("INFO").arg("commandstats").query(&mut con).unwrap();
+                info.get::<String>("cmdstat_mget").map_or(0, |stats| {
+                    let (calls, _) = stats.split_once(',').unwrap();
+                    calls
+                        .strip_prefix("calls=")
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap()
+                })
+            })
+            .sum();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn test_multi_slot_del_follows_ask() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        con.set::<_, _, ()>("bar", "present").unwrap();
+        cluster.start_key_slot_migration("foo");
+
+        let deleted: usize = cmd("DEL").arg(&["bar", "foo"]).query(&mut con).unwrap();
+        assert_eq!(deleted, 1);
+        assert!(!con.exists::<_, bool>("bar").unwrap());
+    }
+
+    #[test]
+    fn test_multi_slot_del_does_not_retry_an_ambiguous_write() {
+        let name = "multi_slot_del_ambiguous_write";
+        let seen = Arc::new([AtomicI32::new(0), AtomicI32::new(0)]);
+        let attempts = seen.clone();
+        let MockEnv { mut connection, .. } = MockEnv::new(name, move |cmd, port| {
+            respond_startup_two_nodes(name, cmd)?;
+            assert!(contains_slice(cmd, b"DEL"));
+            let index = usize::from(port != 6379);
+            attempts[index].fetch_add(1, Ordering::SeqCst);
+            if index == 0 {
+                Err(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )
+                .into()))
+            } else {
+                Err(Ok(Value::Int(1)))
+            }
+        });
+        let err = cmd("DEL")
+            .arg(&["test", "{foo}test"])
+            .query::<usize>(&mut connection)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(seen.each_ref().map(|n| n.load(Ordering::SeqCst)), [1, 1]);
+    }
+
+    #[test]
+    fn test_multi_slot_does_not_guess_an_unmapped_destination() {
+        let name = "multi_slot_unmapped_destination";
+        let MockEnv { mut connection, .. } = MockEnv::new(name, move |cmd, _| {
+            respond_startup_with_replica_using_config(
+                name,
+                cmd,
+                Some(vec![MockSlotRange {
+                    primary_port: 6379,
+                    replica_ports: vec![],
+                    slot_range: 0..8191,
+                }]),
+            )?;
+            assert!(!contains_slice(cmd, b"foo")); // slot 12182 is not covered
+            Err(Ok(Value::Int(1)))
+        });
+        let err = cmd("DEL")
+            .arg(&["test", "foo"])
+            .query::<usize>(&mut connection)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+    }
+
+    #[test]
+    fn test_multi_slot_exhausted_redirect_keeps_special_reply() {
+        let name = "multi_slot_exhausted_redirect";
+        let attempts = Arc::new(AtomicI32::new(0));
+        let rejected = attempts.clone();
+        let MockEnv { mut connection, .. } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            move |cmd, port| {
+                respond_startup_two_nodes(name, cmd)?;
+                if contains_slice(cmd, b"ASKING") {
+                    return Err(Ok(Value::Okay));
+                }
+                if contains_slice(cmd, b"DEL") && port == 6379 {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                    return Err(parse_redis_value(
+                        format!("-ASK 6918 {name}:6379\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::Int(1)))
+            },
+        );
+        let mut command = cmd("DEL");
+        command.arg(&["test", "{foo}test"]);
+        let routes = MultipleNodeRoutingInfo::MultiSlot((
+            vec![
+                (Route::new(6918, SlotAddr::Master), vec![0]),
+                (Route::new(12182, SlotAddr::Master), vec![1]),
+            ],
+            MultiSlotArgPattern::KeysOnly,
+        ));
+        let Value::Map(replies) = connection
+            .route_command(&command, RoutingInfo::MultiNode((routes, None)))
+            .unwrap()
+        else {
+            panic!("expected an address-keyed map")
+        };
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(replies.len(), 2);
+        let redirect = parse_redis_value(format!("-ASK 6918 {name}:6379\r\n").as_bytes()).unwrap();
+        assert!(replies.contains(&(
+            Value::BulkString(format!("{name}:6379").into_bytes()),
+            redirect
+        )));
+        assert!(replies.contains(&(
+            Value::BulkString(format!("{name}:6380").into_bytes()),
+            Value::Int(1)
+        )));
+    }
+
+    #[test]
     fn test_cluster_transaction_follows_moved_slot() {
         let cluster = TestClusterContext::new();
         let mut con = cluster.connection();
