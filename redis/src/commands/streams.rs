@@ -373,6 +373,66 @@ impl ToRedisArgs for StreamConfigOptions {
     }
 }
 
+/// Optional arguments for `XGROUP CREATE`.
+#[derive(Default, Debug)]
+pub struct StreamGroupCreateOptions {
+    mkstream: bool,
+    entries_read: Option<i64>,
+}
+
+impl StreamGroupCreateOptions {
+    /// Create an empty stream if the key does not exist.
+    pub fn mkstream(mut self) -> Self {
+        self.mkstream = true;
+        self
+    }
+
+    /// Set the group's logical entries-read count for lag tracking (Redis 7.0+).
+    ///
+    /// Use `-1` if the count is unknown.
+    pub fn entries_read(mut self, entries_read: i64) -> Self {
+        self.entries_read = Some(entries_read);
+        self
+    }
+}
+
+impl ToRedisArgs for StreamGroupCreateOptions {
+    fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
+        if self.mkstream {
+            out.write_arg(b"MKSTREAM");
+        }
+        if let Some(entries_read) = self.entries_read {
+            out.write_arg(b"ENTRIESREAD");
+            entries_read.write_redis_args(out);
+        }
+    }
+}
+
+/// Optional arguments for `XGROUP SETID`.
+#[derive(Default, Debug)]
+pub struct StreamGroupSetIdOptions {
+    entries_read: Option<i64>,
+}
+
+impl StreamGroupSetIdOptions {
+    /// Set the group's logical entries-read count for lag tracking (Redis 7.0+).
+    ///
+    /// Use `-1` if the count is unknown.
+    pub fn entries_read(mut self, entries_read: i64) -> Self {
+        self.entries_read = Some(entries_read);
+        self
+    }
+}
+
+impl ToRedisArgs for StreamGroupSetIdOptions {
+    fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
+        if let Some(entries_read) = self.entries_read {
+            out.write_arg(b"ENTRIESREAD");
+            entries_read.write_redis_args(out);
+        }
+    }
+}
+
 /// Builder options for [`xadd_options`] command
 ///
 /// [`xadd_options`]: ../trait.Commands.html#method.xadd_options

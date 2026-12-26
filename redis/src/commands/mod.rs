@@ -2353,6 +2353,21 @@ implement_commands! {
         ready_cmd!("XGROUP", "CREATE", key, group, id).take()
     }
 
+    /// Create a consumer group with optional stream creation or an entries-read
+    /// count for lag tracking.
+    ///
+    /// [Redis Docs](https://redis.io/commands/xgroup-create/)
+    #[cfg(feature = "streams")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "streams")))]
+    fn xgroup_create_options<K: ToSingleRedisArg, G: ToSingleRedisArg, ID: ToSingleRedisArg>(
+        key: K,
+        group: G,
+        id: ID,
+        options: &streams::StreamGroupCreateOptions
+    ) -> () {
+        ready_cmd!("XGROUP", "CREATE", key, group, id, options).take()
+    }
+
     /// This creates a `consumer` explicitly (vs implicit via XREADGROUP)
     /// for given stream `key.
     ///
@@ -2412,6 +2427,21 @@ implement_commands! {
         ready_cmd!("XGROUP", "SETID", key, group, id).take()
     }
 
+
+    /// Set the last delivered ID of a consumer group, optionally updating its
+    /// entries-read count for lag tracking.
+    ///
+    /// [Redis Docs](https://redis.io/commands/xgroup-setid/)
+    #[cfg(feature = "streams")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "streams")))]
+    fn xgroup_setid_options<K: ToSingleRedisArg, G: ToSingleRedisArg, ID: ToSingleRedisArg>(
+        key: K,
+        group: G,
+        id: ID,
+        options: &streams::StreamGroupSetIdOptions
+    ) -> () {
+        ready_cmd!("XGROUP", "SETID", key, group, id, options).take()
+    }
 
     /// Destroy an existing consumer `group` for a given stream `key`
     ///
