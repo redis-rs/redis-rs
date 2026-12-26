@@ -348,13 +348,7 @@ impl RedisError {
 
     /// Indicates that this is a cluster error.
     pub fn is_cluster_error(&self) -> bool {
-        matches!(
-            self.kind(),
-            ErrorKind::Server(ServerErrorKind::Moved)
-                | ErrorKind::Server(ServerErrorKind::Ask)
-                | ErrorKind::Server(ServerErrorKind::TryAgain)
-                | ErrorKind::Server(ServerErrorKind::ClusterDown)
-        )
+        matches!(self.kind(), ErrorKind::Server(kind) if kind.is_cluster_error())
     }
 
     /// Returns true if this error indicates that the connection was

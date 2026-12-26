@@ -93,7 +93,6 @@ use crate::cluster_routing::{
 };
 use crate::cmd::{Cmd, cmd};
 use crate::connection::{Connection, ConnectionInfo, ConnectionLike, connect};
-use crate::errors::ServerErrorKind;
 use crate::errors::{ErrorKind, RedisError, RetryMethod};
 use crate::parser::parse_redis_value;
 #[cfg(feature = "cluster-async")]
@@ -1055,7 +1054,8 @@ where
             let routing = RoutingInfo::for_routable(cmd);
             match self.request(Input::Cmd(cmd), routing) {
                 Ok(output) => results[retry_idx] = output.into(),
-                // The other commands still run, as they do when nothing needs a retry.
+                // The other commands are still retried, so the first error that can't be a result
+                // is only returned at the end.
                 Err(err) => match ServerError::try_from(err) {
                     Ok(err) => results[retry_idx] = Value::ServerError(err),
                     Err(err) => first_err = first_err.or(Some(err)),
@@ -1130,7 +1130,11 @@ where
                     break;
                 }
                 match conn.recv_response() {
-                    Ok(Value::ServerError(err)) if is_cluster_error(&err) => {
+                    // `requires_action` would also match errors like `LOADING`. Their sleeps add up
+                    // here, because the commands are retried one after the other.
+                    Ok(Value::ServerError(err))
+                        if err.kind().is_some_and(|kind| kind.is_cluster_error()) =>
+                    {
                         to_retry.push(*cmd_idx);
                     }
                     Ok(item) => results[*cmd_idx] = item,
@@ -1151,20 +1155,6 @@ where
         self.request(Input::Cmd(cmd), Some(routing))
             .map(|res| res.into())
     }
-}
-
-/// The errors that a pipeline's reply can carry when the slot moved, so that the command is sent
-/// again on its own. Other errors that need a wait or a reconnect would add their sleeps up.
-fn is_cluster_error(err: &ServerError) -> bool {
-    matches!(
-        err.kind(),
-        Some(
-            ServerErrorKind::Moved
-                | ServerErrorKind::Ask
-                | ServerErrorKind::TryAgain
-                | ServerErrorKind::ClusterDown
-        )
-    )
 }
 
 const MULTI: &[u8] = "*1\r\n$5\r\nMULTI\r\n".as_bytes();
