@@ -400,6 +400,89 @@ mod cluster {
     }
 
     #[test]
+    fn test_cluster_pipeline_follows_moved_slot() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        // `bar` stays on its node, so only a part of the pipeline is redirected.
+        cluster.move_key_slot("foo");
+
+        let result = cluster_pipe()
+            .set("foo", 1)
+            .ignore()
+            .set("bar", 2)
+            .ignore()
+            .get("foo")
+            .get("bar")
+            .query(&mut con);
+
+        assert_eq!(result, Ok((1, 2)));
+    }
+
+    #[test]
+    fn test_cluster_pipeline_follows_ask_redirect() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        cluster.start_key_slot_migration("foo");
+
+        let result = cluster_pipe()
+            .set("foo", 1)
+            .ignore()
+            .set("bar", 2)
+            .ignore()
+            .get("foo")
+            .get("bar")
+            .query(&mut con);
+
+        assert_eq!(result, Ok((1, 2)));
+    }
+
+    #[test]
+    fn test_cluster_pipeline_runs_all_commands_after_a_redirected_one_fails() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        cluster.move_key_slot("foo");
+
+        let err = cluster_pipe()
+            .set("foo", 1)
+            .lpush("foo", 2)
+            .incr("foo", 2)
+            .exec(&mut con)
+            .unwrap_err();
+
+        let errors = err.into_server_errors().unwrap();
+        assert_matches!(&*errors, [(1, error)] if error.code() == "WRONGTYPE");
+        assert_eq!(con.get("foo"), Ok(3));
+    }
+
+    #[test]
+    fn test_cluster_pipeline_retries_all_commands_after_a_retry_loses_its_connection() {
+        let cluster = TestClusterContext::new();
+        let mut con = cluster.connection();
+        // Both keys are in the same slot, so their commands are retried in the pipeline's order.
+        let [large, small] = ["{foo}large", "{foo}small"];
+        cluster.move_key_slot(large);
+        // The new owner closes the connection when it gets a large command.
+        for server in cluster.cluster.iter_servers() {
+            let mut node = cluster.build_single_client_connection(server).unwrap();
+            if node.exists::<_, bool>(large).is_ok() {
+                cmd("CONFIG")
+                    .arg(&["SET", "client-query-buffer-limit", "1mb"])
+                    .exec(&mut node)
+                    .unwrap();
+            }
+        }
+
+        let err = cluster_pipe()
+            .set(large, vec![b'x'; 2 * 1024 * 1024])
+            .set(small, 1)
+            .exec(&mut con)
+            .unwrap_err();
+
+        assert!(err.is_connection_dropped(), "{err}");
+        assert_eq!(con.get(small), Ok(1));
+    }
+
+    #[test]
     fn test_cluster_pipeline_does_not_read_replies_from_a_new_connection() {
         use redis::cluster_routing::{Route, SlotAddr};
         use std::time::{Duration, Instant};
