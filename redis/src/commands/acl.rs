@@ -232,9 +232,11 @@ pub struct AclInfo {
     /// [4]: ./enum.Rule.html#variant.RemoveCategory
     pub commands: Vec<Rule>,
     /// Describes patterns of keys which the user can access. Represented by
-    /// [`Rule::Pattern`][1].
+    /// [`Rule::Pattern`][1]. Read-only and write-only patterns (`%R~pattern` and
+    /// `%W~pattern`) are represented by [`Rule::Other`][2].
     ///
     /// [1]: ./enum.Rule.html#variant.Pattern
+    /// [2]: ./enum.Rule.html#variant.Other
     pub keys: Vec<Rule>,
     /// Describes pub/sub channel patterns. Represented by [`Rule::Channel`][1].
     ///
@@ -347,14 +349,15 @@ impl AclInfo {
                         }
                         s.split_whitespace()
                             .map(|tok| {
-                                let tok = if let Some(tok) = tok.strip_prefix('~') {
-                                    tok
+                                // `%R~pattern` and `%W~pattern` only allow reading or writing.
+                                // `Pattern` is sent behind a `~`, so these are kept as raw rules.
+                                if tok.starts_with('%') {
+                                    Ok(Rule::Other(tok.to_owned()))
                                 } else {
-                                    tok
-                                };
-                                match tok {
-                                    "*" => Ok(Rule::AllKeys),
-                                    _ => Ok(Rule::Pattern(tok.to_owned())),
+                                    match tok.strip_prefix('~').unwrap_or(tok) {
+                                        "*" => Ok(Rule::AllKeys),
+                                        pattern => Ok(Rule::Pattern(pattern.to_owned())),
+                                    }
                                 }
                             })
                             .collect::<Result<_, ParsingError>>()?
@@ -602,6 +605,40 @@ mod tests {
                     Rule::Pattern("key2".to_owned()),
                 ],
             }
+        );
+    }
+
+    #[test]
+    fn test_read_and_write_only_key_patterns() {
+        let redis_value = Value::Array(vec![
+            Value::BulkString("keys".into()),
+            Value::BulkString("~app:* %R~config:* %W~* ~%odd".into()),
+            Value::BulkString("selectors".into()),
+            Value::Array(vec![Value::Array(vec![
+                Value::BulkString("keys".into()),
+                Value::BulkString("%R~key2".into()),
+            ])]),
+        ]);
+        let acl_info = AclInfo::from_redis_value_ref(&redis_value).unwrap();
+
+        assert_eq!(
+            acl_info.keys,
+            vec![
+                Rule::Pattern("app:*".to_owned()),
+                Rule::Other("%R~config:*".to_owned()),
+                Rule::Other("%W~*".to_owned()),
+                Rule::Pattern("%odd".to_owned()),
+            ]
+        );
+        assert_eq!(acl_info.selectors, vec![Rule::Other("%R~key2".to_owned())]);
+        assert_eq!(
+            acl_info.keys.to_redis_args(),
+            vec![
+                b"~app:*".to_vec(),
+                b"%R~config:*".to_vec(),
+                b"%W~*".to_vec(),
+                b"~%odd".to_vec(),
+            ]
         );
     }
 
