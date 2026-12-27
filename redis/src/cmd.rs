@@ -49,10 +49,14 @@ pub struct CmdRef<'a> {
     reply_hint: Option<ReplyHint>,
 }
 
-/// Renders command arguments for `Debug`, redacting values that Redis defines
-/// as credentials. Other arguments stay visible so the output remains useful
-/// for debugging, matching the redaction already applied to connection
-/// configuration and ACL rules elsewhere in the crate.
+/// Renders command arguments for `Debug`.
+///
+/// Anything that might hold credentials is not printed: printing stops at
+/// the first argument that may introduce credentials, and everything after
+/// it is replaced by a single `<redacted>`, so neither the values nor their
+/// count or length leak. This matches the redaction already applied to
+/// connection configuration and ACL rules elsewhere in the crate. Commands
+/// without credentials print in full, so the output stays useful.
 pub(crate) fn debug_command_args<'a>(args: impl Iterator<Item = Arg<&'a [u8]>>) -> Vec<String> {
     let args: Vec<Option<&[u8]>> = args
         .map(|arg| match arg {
@@ -60,106 +64,54 @@ pub(crate) fn debug_command_args<'a>(args: impl Iterator<Item = Arg<&'a [u8]>>) 
             Arg::Cursor => None,
         })
         .collect();
-    let name = args
-        .first()
-        .copied()
-        .flatten()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let subcommand = args
-        .get(1)
-        .copied()
-        .flatten()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let mut redacted = vec![false; args.len()];
-
-    let eq = |idx: usize, expected: &[u8]| {
+    let upper = |idx: usize| {
         args.get(idx)
             .copied()
             .flatten()
-            .is_some_and(|arg| arg.eq_ignore_ascii_case(expected))
+            .unwrap_or_default()
+            .to_ascii_uppercase()
     };
-    let redact = |redacted: &mut Vec<bool>, idx: usize| {
-        if let Some(slot) = redacted.get_mut(idx) {
-            *slot = true;
-        }
-    };
+    let name = upper(0);
 
-    match name.as_slice() {
-        b"AUTH" => {
-            // AUTH password, or AUTH username password.
-            if args.len() > 1 {
-                redact(&mut redacted, args.len() - 1);
-            }
-        }
-        b"HELLO" => {
-            // HELLO proto [AUTH username password] [SETNAME name]
-            for idx in 1..args.len() {
-                if eq(idx, b"AUTH") {
-                    redact(&mut redacted, idx + 2);
-                }
-            }
-        }
-        b"ACL" if subcommand == b"SETUSER" => {
-            // Password and password-hash rules are prefixed with >, <, # or !.
-            for (idx, arg) in args.iter().enumerate().skip(3) {
-                if arg.is_some_and(|arg| matches!(arg.first(), Some(b'>' | b'<' | b'#' | b'!'))) {
-                    redact(&mut redacted, idx);
-                }
-            }
-        }
-        b"CONFIG" if subcommand == b"SET" => {
-            // CONFIG SET parameter value [parameter value ...]
-            let mut idx = 2;
-            while idx + 1 < args.len() {
-                if eq(idx, b"requirepass")
-                    || eq(idx, b"masterauth")
-                    || eq(idx, b"tls-key-file-pass")
-                    || eq(idx, b"tls-client-key-file-pass")
-                    || eq(idx, b"user")
-                {
-                    redact(&mut redacted, idx + 1);
-                }
-                idx += 2;
-            }
-        }
-        b"MIGRATE" => {
-            // MIGRATE ... [AUTH password | AUTH2 username password]
-            for idx in 1..args.len() {
-                if eq(idx, b"AUTH") {
-                    redact(&mut redacted, idx + 1);
-                } else if eq(idx, b"AUTH2") {
-                    redact(&mut redacted, idx + 2);
-                }
-            }
-        }
-        b"SENTINEL" if subcommand == b"SET" => {
-            // SENTINEL SET master option value [option value ...]
-            let mut idx = 3;
-            while idx + 1 < args.len() {
-                if eq(idx, b"auth-pass") {
-                    redact(&mut redacted, idx + 1);
-                }
-                idx += 2;
-            }
-        }
-        _ => {}
+    // How many leading arguments can be printed.
+    let printed = match name.as_slice() {
+        // AUTH password, or AUTH username password. Neither is printed.
+        b"AUTH" => 1,
+        // ACL SETUSER username rule... The username is printed, the rules
+        // are not, since they may hold passwords and password hashes.
+        b"ACL" if upper(1) == b"SETUSER" => 3,
+        // The credentials follow an option or a parameter such as `AUTH`,
+        // `AUTH2`, `requirepass`, `masterauth`, `auth-pass` or a `user`
+        // definition. A key or a name may match too, which only hides more.
+        b"HELLO" | b"MIGRATE" | b"CONFIG" | b"SENTINEL" => args
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, arg)| {
+                arg.is_some_and(|arg| {
+                    let arg = arg.to_ascii_uppercase();
+                    arg.windows(4)
+                        .any(|window| window == b"AUTH" || window == b"PASS")
+                        || (name == b"CONFIG" && arg == b"USER")
+                })
+            })
+            // The matching argument itself is printed, nothing after it.
+            .map_or(args.len(), |(idx, _)| idx + 1),
+        _ => args.len(),
     }
+    .min(args.len());
 
-    args.iter()
-        .enumerate()
-        .map(|(idx, arg)| {
-            if redacted[idx] {
-                "<redacted>".to_string()
-            } else {
-                match arg {
-                    Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                    None => "<cursor>".to_string(),
-                }
-            }
+    let mut rendered: Vec<String> = args[..printed]
+        .iter()
+        .map(|arg| match arg {
+            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            None => "<cursor>".to_string(),
         })
-        .collect()
+        .collect();
+    if printed < args.len() {
+        rendered.push("<redacted>".to_string());
+    }
+    rendered
 }
 
 impl fmt::Debug for CmdRef<'_> {
@@ -1580,55 +1532,64 @@ mod tests {
 
         assert!(cmd.reply_hint().is_none());
     }
-    #[test]
-    fn test_debug_redacts_credentials() {
-        let secret = "s3cr3t-poc-431";
-        let cases: Vec<Cmd> = vec![
-            {
-                let mut cmd = cmd("AUTH");
-                cmd.arg("alice").arg(secret);
-                cmd
-            },
-            {
-                let mut cmd = cmd("HELLO");
-                cmd.arg("3").arg("AUTH").arg("alice").arg(secret);
-                cmd
-            },
-            {
-                let mut cmd = cmd("ACL");
-                cmd.arg("SETUSER")
-                    .arg("alice")
-                    .arg(format!(">{secret}"))
-                    .arg("~*");
-                cmd
-            },
-            {
-                let mut cmd = cmd("CONFIG");
-                cmd.arg("SET").arg("requirepass").arg(secret);
-                cmd
-            },
-            {
-                let mut cmd = cmd("MIGRATE");
-                cmd.arg("host")
-                    .arg("6379")
-                    .arg("key")
-                    .arg("0")
-                    .arg("1000")
-                    .arg("AUTH2")
-                    .arg("alice")
-                    .arg(secret);
-                cmd
-            },
-        ];
-        for cmd in cases {
-            let debug = format!("{cmd:?}");
-            assert!(!debug.contains(secret), "{debug}");
-            assert!(debug.contains("<redacted>"), "{debug}");
-        }
+    #[rstest::rstest]
+    // AUTH: neither the password nor the username is printed.
+    #[case::auth_password(&["AUTH", "s3cr3t"], &["AUTH", "<redacted>"])]
+    #[case::auth_username_password(&["auth", "alice", "s3cr3t"], &["auth", "<redacted>"])]
+    #[case::auth_no_password(&["AUTH"], &["AUTH"])]
+    // HELLO: AUTH may come before or after SETNAME.
+    #[case::hello_auth(&["HELLO", "3", "AUTH", "alice", "s3cr3t"], &["HELLO", "3", "AUTH", "<redacted>"])]
+    #[case::hello_setname_then_auth(&["HELLO", "3", "SETNAME", "name", "AUTH", "alice", "s3cr3t"], &["HELLO", "3", "SETNAME", "name", "AUTH", "<redacted>"])]
+    #[case::hello_auth_then_setname(&["HELLO", "3", "AUTH", "alice", "s3cr3t", "SETNAME", "name"], &["HELLO", "3", "AUTH", "<redacted>"])]
+    #[case::hello_no_auth(&["HELLO", "3", "SETNAME", "name"], &["HELLO", "3", "SETNAME", "name"])]
+    // ACL SETUSER: the username is printed, no rule is, whatever its form.
+    #[case::acl_setuser_password(&["ACL", "SETUSER", "alice", "on", ">s3cr3t", "~*"], &["ACL", "SETUSER", "alice", "<redacted>"])]
+    #[case::acl_setuser_all_rule_forms(&["ACL", "SETUSER", "alice", "reset", "#s3cr3t", "<s3cr3t", "!s3cr3t", "&chan", "+@all"], &["ACL", "SETUSER", "alice", "<redacted>"])]
+    #[case::acl_setuser_no_rules(&["ACL", "SETUSER", "alice"], &["ACL", "SETUSER", "alice"])]
+    #[case::acl_getuser(&["ACL", "GETUSER", "alice"], &["ACL", "GETUSER", "alice"])]
+    // CONFIG SET: every credential parameter, in any position, and a user
+    // definition, which embeds password rules.
+    #[case::config_requirepass(&["CONFIG", "SET", "requirepass", "s3cr3t"], &["CONFIG", "SET", "requirepass", "<redacted>"])]
+    #[case::config_masterauth_after_others(&["CONFIG", "SET", "maxclients", "9", "masterauth", "s3cr3t", "timeout", "0"], &["CONFIG", "SET", "maxclients", "9", "masterauth", "<redacted>"])]
+    #[case::config_tls_key_file_pass(&["CONFIG", "SET", "tls-key-file-pass", "s3cr3t"], &["CONFIG", "SET", "tls-key-file-pass", "<redacted>"])]
+    #[case::config_tls_client_key_file_pass(&["CONFIG", "SET", "tls-client-key-file-pass", "s3cr3t"], &["CONFIG", "SET", "tls-client-key-file-pass", "<redacted>"])]
+    #[case::config_user_definition(&["CONFIG", "SET", "user", "alice on >s3cr3t ~*"], &["CONFIG", "SET", "user", "<redacted>"])]
+    #[case::config_set_no_credentials(&["CONFIG", "SET", "maxclients", "9"], &["CONFIG", "SET", "maxclients", "9"])]
+    #[case::config_get_requirepass(&["CONFIG", "GET", "requirepass"], &["CONFIG", "GET", "requirepass"])]
+    // MIGRATE: AUTH and AUTH2, with options on either side.
+    #[case::migrate_auth(&["MIGRATE", "host", "6379", "key", "0", "1000", "AUTH", "s3cr3t"], &["MIGRATE", "host", "6379", "key", "0", "1000", "AUTH", "<redacted>"])]
+    #[case::migrate_auth2(&["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "AUTH2", "alice", "s3cr3t", "REPLACE"], &["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "AUTH2", "<redacted>"])]
+    #[case::migrate_no_auth(&["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "REPLACE"], &["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "REPLACE"])]
+    // SENTINEL SET: auth-user and auth-pass, in any position.
+    #[case::sentinel_auth_pass(&["SENTINEL", "SET", "master", "auth-pass", "s3cr3t"], &["SENTINEL", "SET", "master", "auth-pass", "<redacted>"])]
+    #[case::sentinel_auth_user_and_pass(&["SENTINEL", "SET", "master", "down-after-milliseconds", "1000", "auth-user", "alice", "auth-pass", "s3cr3t"], &["SENTINEL", "SET", "master", "down-after-milliseconds", "1000", "auth-user", "<redacted>"])]
+    #[case::sentinel_no_credentials(&["SENTINEL", "SET", "master", "down-after-milliseconds", "1000"], &["SENTINEL", "SET", "master", "down-after-milliseconds", "1000"])]
+    // Commands without credentials print in full, even when a key or a
+    // value happens to read like a credential keyword.
+    #[case::get(&["GET", "mykey"], &["GET", "mykey"])]
+    #[case::set_auth_pass_keys(&["SET", "auth", "pass"], &["SET", "auth", "pass"])]
+    #[case::empty(&[], &[])]
+    fn test_debug_redacts_credentials(#[case] args: &[&str], #[case] printed: &[&str]) {
+        let mut command = Cmd::new();
+        command.arg(args);
+        // The command is not first in the pipeline, so its CmdRef offsets
+        // do not start at zero.
+        let mut pipeline = crate::pipe();
+        pipeline.cmd("GET").arg("key").add_command(command.clone());
+        let cmd_ref = pipeline.cmd_iter().nth(1).unwrap();
 
-        // Negative control: ordinary arguments remain visible for debugging.
-        let mut cmd = cmd("GET");
-        cmd.arg("mykey");
-        assert!(format!("{cmd:?}").contains("mykey"));
+        let expected = format!("args: {printed:?}");
+        for debug in [
+            format!("{command:?}"),
+            format!("{cmd_ref:?}"),
+            format!("{pipeline:?}"),
+        ] {
+            assert!(!debug.contains("s3cr3t"), "{debug}");
+            if debug.starts_with("Pipeline") {
+                assert!(debug.contains(&format!("{printed:?}")), "{debug}");
+            } else {
+                assert!(debug.contains(&expected), "{debug}");
+            }
+        }
     }
 }
