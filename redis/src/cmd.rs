@@ -33,7 +33,7 @@ pub enum Arg<D> {
 ///
 /// The type is intentionally opaque: it exposes a curated set of read-only accessors so that
 /// the underlying storage can evolve without breaking callers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct CmdRef<'a> {
     // The contiguous argument bytes belonging to this command.
     data: &'a [u8],
@@ -47,6 +47,133 @@ pub struct CmdRef<'a> {
     #[cfg(feature = "cache-aio")]
     cache: &'a Option<CommandCacheConfig>,
     reply_hint: Option<ReplyHint>,
+}
+
+/// Renders command arguments for `Debug`, redacting values that Redis defines
+/// as credentials. Other arguments stay visible so the output remains useful
+/// for debugging, matching the redaction already applied to connection
+/// configuration and ACL rules elsewhere in the crate.
+pub(crate) fn debug_command_args<'a>(args: impl Iterator<Item = Arg<&'a [u8]>>) -> Vec<String> {
+    let args: Vec<Option<&[u8]>> = args
+        .map(|arg| match arg {
+            Arg::Simple(bytes) => Some(bytes),
+            Arg::Cursor => None,
+        })
+        .collect();
+    let name = args
+        .first()
+        .copied()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let subcommand = args
+        .get(1)
+        .copied()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let mut redacted = vec![false; args.len()];
+
+    let eq = |idx: usize, expected: &[u8]| {
+        args.get(idx)
+            .copied()
+            .flatten()
+            .is_some_and(|arg| arg.eq_ignore_ascii_case(expected))
+    };
+    let redact = |redacted: &mut Vec<bool>, idx: usize| {
+        if let Some(slot) = redacted.get_mut(idx) {
+            *slot = true;
+        }
+    };
+
+    match name.as_slice() {
+        b"AUTH" => {
+            // AUTH password, or AUTH username password.
+            if args.len() > 1 {
+                redact(&mut redacted, args.len() - 1);
+            }
+        }
+        b"HELLO" => {
+            // HELLO proto [AUTH username password] [SETNAME name]
+            for idx in 1..args.len() {
+                if eq(idx, b"AUTH") {
+                    redact(&mut redacted, idx + 2);
+                }
+            }
+        }
+        b"ACL" if subcommand == b"SETUSER" => {
+            // Password and password-hash rules are prefixed with >, <, # or !.
+            for (idx, arg) in args.iter().enumerate().skip(3) {
+                if arg.is_some_and(|arg| matches!(arg.first(), Some(b'>' | b'<' | b'#' | b'!'))) {
+                    redact(&mut redacted, idx);
+                }
+            }
+        }
+        b"CONFIG" if subcommand == b"SET" => {
+            // CONFIG SET parameter value [parameter value ...]
+            let mut idx = 2;
+            while idx + 1 < args.len() {
+                if eq(idx, b"requirepass")
+                    || eq(idx, b"masterauth")
+                    || eq(idx, b"tls-key-file-pass")
+                    || eq(idx, b"tls-client-key-file-pass")
+                    || eq(idx, b"user")
+                {
+                    redact(&mut redacted, idx + 1);
+                }
+                idx += 2;
+            }
+        }
+        b"MIGRATE" => {
+            // MIGRATE ... [AUTH password | AUTH2 username password]
+            for idx in 1..args.len() {
+                if eq(idx, b"AUTH") {
+                    redact(&mut redacted, idx + 1);
+                } else if eq(idx, b"AUTH2") {
+                    redact(&mut redacted, idx + 2);
+                }
+            }
+        }
+        b"SENTINEL" if subcommand == b"SET" => {
+            // SENTINEL SET master option value [option value ...]
+            let mut idx = 3;
+            while idx + 1 < args.len() {
+                if eq(idx, b"auth-pass") {
+                    redact(&mut redacted, idx + 1);
+                }
+                idx += 2;
+            }
+        }
+        _ => {}
+    }
+
+    args.iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            if redacted[idx] {
+                "<redacted>".to_string()
+            } else {
+                match arg {
+                    Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                    None => "<cursor>".to_string(),
+                }
+            }
+        })
+        .collect()
+}
+
+impl fmt::Debug for CmdRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug_struct = f.debug_struct("CmdRef");
+        debug_struct
+            .field("args", &debug_command_args(self.args_iter()))
+            .field("cursor", &self.cursor)
+            .field("no_response", &self.no_response)
+            .field("ignored", &self.ignored);
+        #[cfg(feature = "cache-aio")]
+        debug_struct.field("cache", &self.cache);
+        debug_struct.finish()
+    }
 }
 
 /// Rewrites a command's reply, [`Value`] to [`Value`], before [`FromRedisValue`] parses it.
@@ -294,8 +421,7 @@ impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug_struct = f.debug_struct("Cmd");
         debug_struct
-            .field("data", &String::from_utf8_lossy(&self.data).as_ref())
-            .field("args", &self.args)
+            .field("args", &debug_command_args(self.args_iter()))
             .field("cursor", &self.cursor)
             .field("no_response", &self.no_response);
 
@@ -1453,5 +1579,56 @@ mod tests {
         cmd.clear();
 
         assert!(cmd.reply_hint().is_none());
+    }
+    #[test]
+    fn test_debug_redacts_credentials() {
+        let secret = "s3cr3t-poc-431";
+        let cases: Vec<Cmd> = vec![
+            {
+                let mut cmd = cmd("AUTH");
+                cmd.arg("alice").arg(secret);
+                cmd
+            },
+            {
+                let mut cmd = cmd("HELLO");
+                cmd.arg("3").arg("AUTH").arg("alice").arg(secret);
+                cmd
+            },
+            {
+                let mut cmd = cmd("ACL");
+                cmd.arg("SETUSER")
+                    .arg("alice")
+                    .arg(format!(">{secret}"))
+                    .arg("~*");
+                cmd
+            },
+            {
+                let mut cmd = cmd("CONFIG");
+                cmd.arg("SET").arg("requirepass").arg(secret);
+                cmd
+            },
+            {
+                let mut cmd = cmd("MIGRATE");
+                cmd.arg("host")
+                    .arg("6379")
+                    .arg("key")
+                    .arg("0")
+                    .arg("1000")
+                    .arg("AUTH2")
+                    .arg("alice")
+                    .arg(secret);
+                cmd
+            },
+        ];
+        for cmd in cases {
+            let debug = format!("{cmd:?}");
+            assert!(!debug.contains(secret), "{debug}");
+            assert!(debug.contains("<redacted>"), "{debug}");
+        }
+
+        // Negative control: ordinary arguments remain visible for debugging.
+        let mut cmd = cmd("GET");
+        cmd.arg("mykey");
+        assert!(format!("{cmd:?}").contains("mykey"));
     }
 }
