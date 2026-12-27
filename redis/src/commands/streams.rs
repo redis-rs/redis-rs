@@ -820,7 +820,7 @@ impl StreamPendingReply {
 #[non_exhaustive]
 #[derive(Default, Debug, Clone)]
 pub struct StreamPendingData {
-    /// Limit on the number of messages to return per call.
+    /// Total number of pending messages in the consumer group.
     pub count: usize,
     /// ID for the first pending record.
     pub start_id: String,
@@ -951,7 +951,7 @@ pub struct StreamInfoGroupsReply {
 #[non_exhaustive]
 #[derive(Default, Debug, Clone)]
 pub struct StreamInfoConsumer {
-    /// Name of the consumer group.
+    /// Name of the consumer.
     pub name: String,
     /// Number of pending messages for this specific consumer.
     pub pending: usize,
@@ -1515,7 +1515,7 @@ impl FromRedisValue for XDelExStatusCode {
                 2 => Ok(Self::NotDeletedUnacknowledgedOrStillReferenced),
                 _ => Err(format!("Invalid XDelExStatusCode status code: {code}").into()),
             },
-            _ => Err(arcstr::literal!("Response type not XAckDelStatusCode compatible").into()),
+            _ => Err(arcstr::literal!("Response type not XDelExStatusCode compatible").into()),
         }
     }
 }
@@ -1623,7 +1623,7 @@ impl FromRedisValue for XAckDelStatusCode {
                 -1 => Ok(Self::IdNotFound),
                 1 => Ok(Self::AcknowledgedAndDeleted),
                 2 => Ok(Self::AcknowledgedNotDeletedStillReferenced),
-                _ => Err(arcstr::literal!("Invalid XAckDelStatusCode status code: {code}").into()),
+                _ => Err(format!("Invalid XAckDelStatusCode status code: {code}").into()),
             },
             _ => Err(arcstr::literal!("Response type not XAckDelStatusCode compatible").into()),
         }
@@ -1823,6 +1823,34 @@ mod tests {
             assert_eq!(reply.length, 1000);
             assert_eq!(reply.radix_tree_keys, 10);
             assert_eq!(reply.radix_tree_nodes, 26);
+        }
+    }
+
+    mod status_codes {
+        use super::*;
+        use crate::{ErrorKind, RedisError, Value};
+
+        #[test]
+        fn xackdel_unknown_code() {
+            let err =
+                RedisError::from(XAckDelStatusCode::from_redis_value(Value::Int(3)).unwrap_err());
+            assert_eq!(err.kind(), ErrorKind::Parse);
+            assert!(
+                err.to_string()
+                    .contains("Invalid XAckDelStatusCode status code: 3"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn xdelex_non_integer_reply() {
+            let err = RedisError::from(XDelExStatusCode::from_redis_value(Value::Nil).unwrap_err());
+            assert_eq!(err.kind(), ErrorKind::Parse);
+            assert!(
+                err.to_string()
+                    .contains("Response type not XDelExStatusCode compatible"),
+                "unexpected error: {err}"
+            );
         }
     }
 
