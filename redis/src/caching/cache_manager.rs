@@ -117,7 +117,27 @@ impl CacheManager {
         }
     }
 
+    /// Drop every cached reply. A command that may write, or that changes
+    /// the connection context (database, authenticated user, tracking),
+    /// makes replies cached before it unsafe to serve after it, including
+    /// later in the same pipeline, where the server has not yet had a
+    /// chance to send an invalidation for the write.
+    fn invalidate_if_state_changing(&self, cmd: CmdRef<'_>) {
+        let Some(name) = cmd.arg_idx(0) else {
+            return;
+        };
+        // SELECT, AUTH and friends are classified read-only for cluster
+        // routing, but they change which data later reads may see.
+        let changes_context = matches!(name, b"SELECT" | b"AUTH" | b"RESET" | b"HELLO" | b"CLIENT");
+        let may_write = KnownCommand::from_parts(name, cmd.arg_idx(1))
+            .is_none_or(|known| known.access() == Access::Write);
+        if changes_context || may_write {
+            self.lru.invalidate_all();
+        }
+    }
+
     pub(crate) fn get_cached_cmd<'a>(&self, cmd: CmdRef<'a>) -> PrepCacheItem<'a> {
+        self.invalidate_if_state_changing(cmd);
         match self.cache_config.mode {
             CacheMode::All => self.get_cached_cmd_inner(cmd),
             CacheMode::OptIn => {
@@ -329,6 +349,7 @@ impl CacheManager {
 
         for cmd in requested_pipeline.cmd_iter() {
             if cmd.is_ignored() {
+                self.invalidate_if_state_changing(cmd);
                 commands.push(CachingResult::Ignored);
                 packed_pipeline.add_command_ref(cmd);
                 continue;
@@ -700,5 +721,56 @@ mod tests {
             cache_manager_3.get(redis_key_3, cmd_key, cmd_args),
             Some(Value::Int(3))
         );
+    }
+
+    #[test]
+    fn test_pipeline_read_after_write_is_not_served_from_cache() {
+        let cache_manager = CacheManager::new(CacheConfig::new());
+        let expire = Instant::now().add(Duration::from_secs(10));
+
+        // Prime the cache as an earlier GET would.
+        let get = crate::cmd("GET").arg("key").clone();
+        let PrepCacheItem::NotCached(CacheableCommand::Single(scc)) =
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&get))
+        else {
+            panic!("GET must be cacheable and not cached yet");
+        };
+        cache_manager.insert(
+            scc.redis_key,
+            scc.cmd_key,
+            scc.cmd_args,
+            Value::Int(1),
+            expire,
+            &Value::Nil,
+            scc.invalidation_count,
+        );
+
+        // Negative control: a pipeline of reads only may use the cache.
+        let mut reads = crate::pipe();
+        reads.cmd("GET").arg("key");
+        let (cacheable, packed, _) = cache_manager.get_cached_pipeline(&reads);
+        assert!(packed.is_empty());
+        assert!(matches!(
+            cacheable.commands[0],
+            CachingResult::Item(PrepCacheItem::Cached(Value::Int(1)))
+        ));
+
+        // A read after a write in the same pipeline must go to the server:
+        // the cached value predates the write the pipeline itself performs.
+        for write in ["SET", "DEL", "SELECT", "AUTH"] {
+            let mut pipeline = crate::pipe();
+            pipeline.cmd(write).arg("key").arg(2).ignore();
+            pipeline.cmd("GET").arg("key");
+            let (cacheable, packed, _) = cache_manager.get_cached_pipeline(&pipeline);
+            assert!(
+                !matches!(
+                    cacheable.commands[1],
+                    CachingResult::Item(PrepCacheItem::Cached(_))
+                ),
+                "GET after {write} in one pipeline must not be served from cache"
+            );
+            // Both the write and the GET are sent to the server.
+            assert_eq!(packed.len(), 3, "GET after {write} must be packed");
+        }
     }
 }
