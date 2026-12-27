@@ -254,6 +254,86 @@ fn test_acl_selector_rule_stays_one_rule() {
 }
 
 #[test]
+fn test_acl_read_and_write_only_key_patterns() {
+    let ctx = run_test_if_version_supported!(REDIS_CE_7_2);
+    let mut con = ctx.connection();
+    con.acl_setuser_rules(
+        "read_write_user",
+        &[
+            Rule::On,
+            Rule::AllCommands,
+            Rule::ReadPattern("config:*".to_string()),
+            Rule::WritePattern("log:*".to_string()),
+            Rule::Pattern("app:*".to_string()),
+        ],
+    )
+    .unwrap();
+    let keys = con.acl_getuser("read_write_user").unwrap().unwrap().keys;
+    assert_eq!(
+        keys,
+        vec![
+            Rule::ReadPattern("config:*".to_string()),
+            Rule::WritePattern("log:*".to_string()),
+            Rule::Pattern("app:*".to_string()),
+        ]
+    );
+
+    // The keys read from one user grant the same access to another.
+    let mut rules = vec![Rule::On, Rule::AllCommands];
+    rules.extend(keys);
+    con.acl_setuser_rules("copied_user", &rules).unwrap();
+
+    assert_eq!(
+        con.acl_dryrun(b"copied_user", String::from("GET"), "config:a")
+            .unwrap(),
+        "OK"
+    );
+    assert_eq!(
+        con.acl_dryrun(b"copied_user", String::from("SET"), &["config:a", "1"])
+            .unwrap(),
+        "User copied_user has no permissions to access the 'config:a' key"
+    );
+    assert_eq!(
+        con.acl_dryrun(b"copied_user", String::from("SET"), &["log:a", "1"])
+            .unwrap(),
+        "OK"
+    );
+    assert_eq!(
+        con.acl_dryrun(b"copied_user", String::from("GET"), "log:a")
+            .unwrap(),
+        "User copied_user has no permissions to access the 'log:a' key"
+    );
+}
+
+#[test]
+fn test_acl_parsed_key_pattern_with_quote_keeps_its_quote_in_a_selector() {
+    let ctx = run_test_if_version_supported!(REDIS_CE_7_2);
+    let mut con = ctx.connection();
+    con.acl_setuser_rules(
+        "quoted_source",
+        &[Rule::On, Rule::Other(r#"%R~a"b""#.to_string())],
+    )
+    .unwrap();
+    let keys = con.acl_getuser("quoted_source").unwrap().unwrap().keys;
+
+    let mut selector = vec![Rule::AddCommand("GET".to_string())];
+    selector.extend(keys);
+    con.acl_setuser_rules("quoted_copy", &[Rule::On, Rule::Selector(selector)])
+        .unwrap();
+
+    assert_eq!(
+        con.acl_dryrun(b"quoted_copy", String::from("GET"), r#"a"b""#)
+            .unwrap(),
+        "OK"
+    );
+    assert_eq!(
+        con.acl_dryrun(b"quoted_copy", String::from("GET"), "ab")
+            .unwrap(),
+        "User quoted_copy has no permissions to access the 'ab' key"
+    );
+}
+
+#[test]
 fn test_acl_info() {
     let ctx = run_test_if_version_supported!(REDIS_CE_7_2);
     let mut conn = ctx.connection();

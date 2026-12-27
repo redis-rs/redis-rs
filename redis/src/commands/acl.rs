@@ -53,6 +53,12 @@ pub enum Rule {
 
     /// Add a pattern of keys that can be mentioned as part of commands.
     Pattern(String),
+    /// Add a pattern of keys that can only be read from (`%R~pattern`).
+    /// Only supported in Redis 7.0 and later.
+    ReadPattern(String),
+    /// Add a pattern of keys that can only be written to (`%W~pattern`).
+    /// Only supported in Redis 7.0 and later.
+    WritePattern(String),
     /// Alias for `~*`.
     AllKeys,
     /// Flush the list of allowed keys patterns.
@@ -102,6 +108,8 @@ impl fmt::Debug for Rule {
             AddCategory(cat) => ("AddCategory", cat),
             RemoveCategory(cat) => ("RemoveCategory", cat),
             Pattern(pat) => ("Pattern", pat),
+            ReadPattern(pat) => ("ReadPattern", pat),
+            WritePattern(pat) => ("WritePattern", pat),
             Channel(pat) => ("Channel", pat),
             Selector(rules) => ("Selector", rules),
             Other(raw) => ("Other", raw),
@@ -147,6 +155,8 @@ impl ToRedisArgs for Rule {
             ResetPass => out.write_arg(b"resetpass"),
 
             Pattern(pat) => out.write_arg_fmt(format_args!("~{pat}")),
+            ReadPattern(pat) => out.write_arg_fmt(format_args!("%R~{pat}")),
+            WritePattern(pat) => out.write_arg_fmt(format_args!("%W~{pat}")),
             AllKeys => out.write_arg(b"allkeys"),
             ResetKeys => out.write_arg(b"resetkeys"),
             Channel(pat) => out.write_arg_fmt(format_args!("&{pat}")),
@@ -232,11 +242,12 @@ pub struct AclInfo {
     /// [4]: ./enum.Rule.html#variant.RemoveCategory
     pub commands: Vec<Rule>,
     /// Describes patterns of keys which the user can access. Represented by
-    /// [`Rule::Pattern`][1]. Read-only and write-only patterns (`%R~pattern` and
-    /// `%W~pattern`) are represented by [`Rule::Other`][2].
+    /// [`Rule::Pattern`][1], or by [`Rule::ReadPattern`][2] and
+    /// [`Rule::WritePattern`][3] for read-only and write-only patterns.
     ///
     /// [1]: ./enum.Rule.html#variant.Pattern
-    /// [2]: ./enum.Rule.html#variant.Other
+    /// [2]: ./enum.Rule.html#variant.ReadPattern
+    /// [3]: ./enum.Rule.html#variant.WritePattern
     pub keys: Vec<Rule>,
     /// Describes pub/sub channel patterns. Represented by [`Rule::Channel`][1].
     ///
@@ -349,9 +360,12 @@ impl AclInfo {
                         }
                         s.split_whitespace()
                             .map(|tok| {
-                                // `%R~pattern` and `%W~pattern` only allow reading or writing.
-                                // `Pattern` is sent behind a `~`, so these are kept as raw rules.
-                                if tok.starts_with('%') {
+                                if let Some(pattern) = tok.strip_prefix("%R~") {
+                                    Ok(Rule::ReadPattern(pattern.to_owned()))
+                                } else if let Some(pattern) = tok.strip_prefix("%W~") {
+                                    Ok(Rule::WritePattern(pattern.to_owned()))
+                                } else if tok.starts_with('%') {
+                                    // Sent as written, unlike `Pattern`, which gets a `~`.
                                     Ok(Rule::Other(tok.to_owned()))
                                 } else {
                                     match tok.strip_prefix('~').unwrap_or(tok) {
@@ -507,6 +521,8 @@ mod tests {
         );
         assert_args!(NoPass, b"nopass");
         assert_args!(Pattern("pat:*".to_owned()), b"~pat:*");
+        assert_args!(ReadPattern("pat:*".to_owned()), b"%R~pat:*");
+        assert_args!(WritePattern("pat:*".to_owned()), b"%W~pat:*");
         assert_args!(AllKeys, b"allkeys");
         assert_args!(ResetKeys, b"resetkeys");
         assert_args!(Reset, b"reset");
@@ -625,12 +641,15 @@ mod tests {
             acl_info.keys,
             vec![
                 Rule::Pattern("app:*".to_owned()),
-                Rule::Other("%R~config:*".to_owned()),
-                Rule::Other("%W~*".to_owned()),
+                Rule::ReadPattern("config:*".to_owned()),
+                Rule::WritePattern("*".to_owned()),
                 Rule::Pattern("%odd".to_owned()),
             ]
         );
-        assert_eq!(acl_info.selectors, vec![Rule::Other("%R~key2".to_owned())]);
+        assert_eq!(
+            acl_info.selectors,
+            vec![Rule::ReadPattern("key2".to_owned())]
+        );
         assert_eq!(
             acl_info.keys.to_redis_args(),
             vec![
