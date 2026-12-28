@@ -272,7 +272,10 @@ mod tests {
         feature = "smol-rustls-comp"
     ))]
     mod tls_handshake {
-        use crate::{RedisError, aio::RedisRuntime};
+        use crate::{RedisError, RetryMethod, aio::RedisRuntime};
+        use std::assert_matches;
+        #[cfg(all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")))]
+        use std::error::Error;
 
         /// The error from a server that closes the connection instead of answering the handshake.
         async fn handshake_error<T: RedisRuntime>() -> RedisError {
@@ -286,18 +289,32 @@ mod tests {
                 .unwrap()
         }
 
+        /// The results must be the same with native-TLS and rustls.
+        fn assert_connection_dropped(err: &RedisError) {
+            assert!(err.is_io_error(), "{err:?}");
+            assert!(err.is_connection_dropped(), "{err:?}");
+            assert!(err.is_unrecoverable_error(), "{err:?}");
+            assert_matches!(err.retry_method(), RetryMethod::Reconnect);
+        }
+
         #[cfg(any(feature = "tokio-native-tls-comp", feature = "tokio-rustls-comp"))]
         #[tokio::test]
-        async fn test_failed_tls_handshake_is_an_io_error_on_tokio() {
-            let err = handshake_error::<crate::aio::tokio::Tokio>().await;
-            assert!(err.is_io_error(), "{err:?}");
+        async fn test_failed_tls_handshake_is_a_dropped_connection_on_tokio() {
+            assert_connection_dropped(&handshake_error::<crate::aio::tokio::Tokio>().await);
         }
 
         #[cfg(any(feature = "smol-native-tls-comp", feature = "smol-rustls-comp"))]
         #[test]
-        fn test_failed_tls_handshake_is_an_io_error_on_smol() {
-            let err = smol::block_on(handshake_error::<crate::aio::smol::Smol>());
-            assert!(err.is_io_error(), "{err:?}");
+        fn test_failed_tls_handshake_is_a_dropped_connection_on_smol() {
+            assert_connection_dropped(&smol::block_on(handshake_error::<crate::aio::smol::Smol>()));
+        }
+
+        #[cfg(all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")))]
+        #[tokio::test]
+        async fn test_failed_native_tls_handshake_has_the_original_error_as_a_source() {
+            let err = handshake_error::<crate::aio::tokio::Tokio>().await;
+            let mut sources = std::iter::successors(err.source(), |&err| err.source());
+            assert!(sources.any(|err| err.is::<native_tls::Error>()), "{err:?}");
         }
     }
 }

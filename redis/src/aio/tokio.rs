@@ -13,7 +13,7 @@ use tokio::{
 };
 
 #[cfg(all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")))]
-use crate::connection::create_native_tls_connector_builder;
+use crate::connection::{create_native_tls_connector_builder, native_tls_handshake_error};
 
 #[cfg(feature = "tokio-rustls-comp")]
 use crate::connection::create_rustls_config;
@@ -131,8 +131,7 @@ impl RedisRuntime for Tokio {
         Ok(tls_connector
             .connect(hostname, connect_tcp(&socket_addr, tcp_settings).await?)
             .await
-            // Another attempt may succeed, so this is an I/O error, as it is with rustls.
-            .map_err(io::Error::other)
+            .map_err(native_tls_handshake_error)
             .map(|con| Tokio::TcpTls(Box::new(con)))?)
     }
 
