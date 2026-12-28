@@ -625,3 +625,9 @@ For errors that wrap another error (I/O, TLS, JSON, and a refused RESP2 `AUTH`),
 The async connections now use `futures-channel`'s channels instead of tokio's (to allow dropping the `tokio::sync` dependency later), and `MultiplexedConnection` uses tokio's semaphore instead of `async-lock`'s when running on tokio. Neither `futures-channel`'s `mpsc::Sender` nor tokio's `Semaphore` (when tokio's `parking_lot` feature is enabled) implements these auto traits, so `MultiplexedConnection` and `PubSub` lost them too. No API changed and the connections behave the same after a caught panic: they remain cancellation-safe, so unwinding through a request is the same as dropping its future. `ConnectionManager`, the cluster connections and the sync `Connection` never implemented these traits, so they're unaffected.
 
 **Migration:** If you pass one of these connections into `std::panic::catch_unwind` or another API that requires `UnwindSafe`, wrap it, or the closure that captures it, in `std::panic::AssertUnwindSafe`.
+
+### ACL key patterns limited to reading or writing have their own `Rule` variants
+
+`AclInfo` used to report a `%R~pattern` or `%W~pattern` key rule as `Rule::Pattern` holding the text with its prefix, so passing it back to `ACL SETUSER` added a `~` in front of it. They are now reported as `Rule::ReadPattern(pattern)` and `Rule::WritePattern(pattern)`, and any other `%` form as `Rule::Other` with the text as the server sent it.
+
+**Migration:** If you matched `Rule::Pattern` values starting with `%R~` or `%W~`, match `Rule::ReadPattern` and `Rule::WritePattern` instead.
