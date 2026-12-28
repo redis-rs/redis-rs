@@ -130,6 +130,8 @@
 //!
 //! `unix:///<path>[?db=<db>][&pass=<password>][&user=<username>][&protocol=<protocol>]]`
 //!
+//! A username without a password causes the client to send an empty password.
+//!
 //! ## Executing Low-Level Commands
 //!
 //! To execute low-level commands you can use the [cmd::cmd] function which allows

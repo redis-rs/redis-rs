@@ -1,7 +1,7 @@
 #![cfg(feature = "acl")]
 
 use redis::acl::Rule;
-use redis::{TypedCommands, Value};
+use redis::{Client, ConnectionAddr, TypedCommands, Value};
 use redis_test::REDIS_CE_7_2;
 use redis_test::TestContext;
 use redis_test::run_test_if_version_supported;
@@ -63,6 +63,93 @@ fn test_acl_whoami() {
     let ctx = TestContext::default();
     let mut con = ctx.connection();
     assert_eq!(con.acl_whoami(), Ok("default".to_owned()));
+}
+
+const NOPASS_USER: &str = "nopass_user";
+
+fn clients_without_url_passwords(ctx: &TestContext) -> ([Client; 2], Client) {
+    let mut con = ctx.connection();
+    let password_user = "password_user";
+    for (user, password_rule) in [(NOPASS_USER, "nopass"), (password_user, ">secret")] {
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(user)
+            .arg(&[
+                "on",
+                password_rule,
+                "+@connection",
+                "+acl|whoami",
+                "+get",
+                "~test:*",
+            ])
+            .exec(&mut con)
+            .unwrap();
+    }
+
+    let protocol = if ctx.protocol.supports_resp3() {
+        "resp3"
+    } else {
+        "resp2"
+    };
+    let addr = ctx.server.client_addr();
+    let client = |user, explicit_empty_password| {
+        let (colon, pass) = if explicit_empty_password {
+            (":", "&pass=")
+        } else {
+            ("", "")
+        };
+        let url = match addr {
+            ConnectionAddr::Tcp(..) => format!("redis://{user}{colon}@{addr}/?protocol={protocol}"),
+            ConnectionAddr::TcpTls { insecure, .. } => {
+                let fragment = if *insecure { "#insecure" } else { "" };
+                format!("rediss://{user}{colon}@{addr}/?protocol={protocol}{fragment}")
+            }
+            ConnectionAddr::Unix(_) => {
+                format!("redis+unix://{addr}?user={user}{pass}&protocol={protocol}")
+            }
+            _ => unreachable!(),
+        };
+        redis_test::utils::build_single_client(url, &ctx.server.tls_paths, ctx.server.mtls).unwrap()
+    };
+
+    (
+        [client(NOPASS_USER, false), client(NOPASS_USER, true)],
+        client(password_user, false),
+    )
+}
+
+#[test]
+fn test_acl_auth_with_username_only_url() {
+    let ctx = TestContext::default();
+    let (nopass_clients, password_client) = clients_without_url_passwords(&ctx);
+
+    for client in nopass_clients {
+        let mut con = client.get_connection().unwrap();
+        assert_eq!(con.acl_whoami().unwrap(), NOPASS_USER);
+    }
+
+    let err = password_client.get_connection().err().unwrap();
+    assert_eq!(err.code(), Some("WRONGPASS"), "{err}");
+}
+
+#[cfg(feature = "aio")]
+#[test_macros::async_test]
+async fn test_acl_async_auth_with_username_only_url() {
+    use redis::AsyncTypedCommands;
+
+    let ctx = TestContext::default();
+    let (nopass_clients, password_client) = clients_without_url_passwords(&ctx);
+
+    for client in nopass_clients {
+        let mut con = client.get_multiplexed_async_connection().await.unwrap();
+        assert_eq!(con.acl_whoami().await.unwrap(), NOPASS_USER);
+    }
+
+    let err = password_client
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("WRONGPASS"), "{err}");
 }
 
 #[test]
