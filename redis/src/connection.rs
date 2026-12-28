@@ -557,10 +557,33 @@ impl IntoConnectionInfo for ConnectionAddr {
 /// - Enabling RESP3: `redis://127.0.0.1:6379/?protocol=resp3`
 impl IntoConnectionInfo for &str {
     fn into_connection_info(self) -> RedisResult<ConnectionInfo> {
-        match parse_redis_url(self) {
-            Some(u) => u.into_connection_info(),
-            None => fail!((ErrorKind::InvalidClientConfig, "Redis URL did not parse")),
+        let Some(url) = parse_redis_url(self) else {
+            fail!((ErrorKind::InvalidClientConfig, "Redis URL did not parse"));
+        };
+        let mut info = url.into_connection_info()?;
+        // rust-url drops an empty password. Recover it only when the URL's
+        // authority explicitly includes the password separator.
+        if matches!(
+            info.addr,
+            ConnectionAddr::Tcp(..) | ConnectionAddr::TcpTls { .. }
+        ) && info.redis.username.is_some()
+            && info.redis.password.is_none()
+        {
+            let normalized: String = self
+                .chars()
+                .filter(|&c| !matches!(c, '\t' | '\r' | '\n'))
+                .collect();
+            if normalized
+                .split_once(':')
+                .and_then(|(_, rest)| rest.strip_prefix("//"))
+                .and_then(|rest| rest.split(['/', '?', '#']).next())
+                .and_then(|authority| authority.rsplit_once('@'))
+                .is_some_and(|(userinfo, _)| userinfo.ends_with(':'))
+            {
+                info.redis.password = Some("".into());
+            }
         }
+        Ok(info)
     }
 }
 
@@ -588,10 +611,7 @@ where
 /// - Enabling RESP3: `redis://127.0.0.1:6379/?protocol=resp3`
 impl IntoConnectionInfo for String {
     fn into_connection_info(self) -> RedisResult<ConnectionInfo> {
-        match parse_redis_url(&self) {
-            Some(u) => u.into_connection_info(),
-            None => fail!((ErrorKind::InvalidClientConfig, "Redis URL did not parse")),
-        }
+        self.as_str().into_connection_info()
     }
 }
 
@@ -2677,6 +2697,44 @@ mod tests {
 
     use super::*;
     use util::assert_lib_name_in_connection_setup_pipeline;
+
+    #[test]
+    fn test_connection_url_preserves_explicit_empty_password() {
+        for (url, expected) in [
+            (
+                "redis://myuser:@127.0.0.1",
+                cmd("AUTH").arg("myuser").arg("").get_packed_command(),
+            ),
+            (
+                "redis:/\t/myuser:\t@127.0.0.1",
+                cmd("AUTH").arg("myuser").arg("").get_packed_command(),
+            ),
+            (
+                "redis://myuser:@127.0.0.1/?protocol=3",
+                cmd("HELLO")
+                    .arg(3)
+                    .arg("AUTH")
+                    .arg("myuser")
+                    .arg("")
+                    .get_packed_command(),
+            ),
+        ] {
+            let client = crate::Client::open(url).unwrap();
+            let (pipeline, _) = connection_setup_pipeline(
+                client.get_connection_info().redis_settings(),
+                true,
+                #[cfg(feature = "cache-aio")]
+                None,
+            );
+            let first_command = pipeline.cmd_iter().next().unwrap();
+            assert_eq!(first_command.get_packed_command(), expected, "{url}");
+        }
+
+        let info = "redis://myuser@127.0.0.1/?note=not-a-password:@example.org"
+            .into_connection_info()
+            .unwrap();
+        assert_eq!(info.redis_settings().password(), None);
+    }
 
     #[test]
     fn test_resp2_auth_failure_keeps_the_server_reply() {
