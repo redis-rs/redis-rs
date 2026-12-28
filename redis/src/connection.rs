@@ -457,6 +457,16 @@ impl RedisConnectionInfo {
         self.db
     }
 
+    /// The password to authenticate with. A username without a password is sent with an empty one,
+    /// because `AUTH` has no username-only form.
+    pub(crate) fn auth_password(&self) -> Option<&str> {
+        self.password().or_else(|| {
+            self.username()
+                .filter(|username| !username.is_empty())
+                .map(|_| "")
+        })
+    }
+
     /// Sets the username for the connection's ACL.
     pub fn set_username(mut self, username: impl AsRef<str>) -> Self {
         self.username = Some(username.as_ref().into());
@@ -1474,7 +1484,13 @@ pub(crate) fn connection_setup_pipeline(
         if connection_info.protocol.supports_resp3() {
             pipeline.add_command(resp3_hello(connection_info));
             (Some(0), None)
-        } else if let Some(password) = connection_info.password.as_ref() {
+        } else if let Some(password) = connection_info
+            .auth_password()
+            // A server without ACLs has no passwordless users, so there's nothing to authenticate.
+            .filter(|password| {
+                check_username || connection_info.username.is_none() || !password.is_empty()
+            })
+        {
             pipeline.add_command(authenticate_cmd(
                 check_username.then(|| connection_info.username()).flatten(),
                 password,
@@ -2771,6 +2787,112 @@ mod tests {
             let first_command = pipeline.cmd_iter().next().unwrap();
             assert_eq!(first_command.get_packed_command(), expected, "{url}");
         }
+    }
+
+    #[test]
+    fn test_connection_setup_authenticates_username_set_without_password() {
+        for (protocol, expected) in [
+            (
+                ProtocolVersion::RESP2,
+                cmd("AUTH").arg("user").arg("").get_packed_command(),
+            ),
+            (
+                ProtocolVersion::RESP3,
+                cmd("HELLO")
+                    .arg(3)
+                    .arg("AUTH")
+                    .arg("user")
+                    .arg("")
+                    .get_packed_command(),
+            ),
+        ] {
+            let info = RedisConnectionInfo::default()
+                .set_username("user")
+                .set_protocol(protocol);
+            let (pipeline, _) = connection_setup_pipeline(
+                &info,
+                true,
+                #[cfg(feature = "cache-aio")]
+                None,
+            );
+            let first_command = pipeline.cmd_iter().next().unwrap();
+            assert_eq!(first_command.get_packed_command(), expected, "{protocol:?}");
+        }
+    }
+
+    /// A server without ACLs refuses a username, and refuses `AUTH` altogether when it has no
+    /// password, so the retry without the username must not send an empty password.
+    #[test]
+    fn test_connection_setup_retry_without_username_skips_empty_password() {
+        let auth_commands = |info: &RedisConnectionInfo| {
+            let (pipeline, components) = connection_setup_pipeline(
+                info,
+                false,
+                #[cfg(feature = "cache-aio")]
+                None,
+            );
+            let commands: Vec<_> = pipeline
+                .cmd_iter()
+                .map(|cmd| cmd.get_packed_command())
+                .filter(|cmd| cmd.windows(4).any(|window| window == b"AUTH"))
+                .collect();
+            assert_eq!(
+                components.resp2_auth_cmd_idx.is_some(),
+                !commands.is_empty()
+            );
+            commands
+        };
+
+        let info = RedisConnectionInfo::default().set_username("user");
+        assert!(auth_commands(&info).is_empty());
+        assert!(auth_commands(&info.clone().set_password("")).is_empty());
+        assert_eq!(
+            auth_commands(&info.set_password("pass")),
+            [cmd("AUTH").arg("pass").get_packed_command()]
+        );
+    }
+
+    #[test]
+    fn test_username_only_url_connects_to_server_without_acl() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let mut commands = Vec::new();
+            while let Some(Ok(header)) = lines.next() {
+                let count: usize = header.strip_prefix('*').unwrap().parse().unwrap();
+                // Each argument is a length line, followed by a line with the argument.
+                let args: Vec<String> = std::iter::repeat_with(|| {
+                    lines.next().unwrap().unwrap();
+                    lines.next().unwrap().unwrap()
+                })
+                .take(count)
+                .collect();
+                let reply: &[u8] = match (args[0].as_str(), count) {
+                    ("AUTH", 2) => b"-ERR Client sent AUTH, but no password is set\r\n",
+                    ("AUTH", _) => b"-ERR wrong number of arguments for 'auth' command\r\n",
+                    ("PING", _) => b"+PONG\r\n",
+                    _ => b"-ERR unknown command\r\n",
+                };
+                stream.write_all(reply).unwrap();
+                commands.push(args.join(" "));
+            }
+            commands
+        });
+
+        let mut info = format!("redis://user@127.0.0.1:{port}")
+            .into_connection_info()
+            .unwrap();
+        // Leaves the retry with no commands to send.
+        info.redis.skip_set_lib_name = true;
+        let mut con = connect(&info, Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(cmd("PING").query::<String>(&mut con).unwrap(), "PONG");
+        drop(con);
+
+        assert_eq!(server.join().unwrap(), ["AUTH user ", "PING"]);
     }
 
     #[test]

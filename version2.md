@@ -636,6 +636,8 @@ The async connections now use `futures-channel`'s channels instead of tokio's (t
 
 Previously, when no password was supplied, the client silently ignored the username and sent no `AUTH`. For URLs such as `redis://user@host`, `redis://user:@host`, and `redis+unix:///path?user=user`, it now sends `AUTH` with the username and an empty password (as part of `HELLO` in RESP3). The connection fails if the server rejects the credentials.
 
+The same applies to a username set without a password in code, e.g. with `RedisConnectionInfo::set_username`. Servers without ACL support (before Redis 6) still ignore the username.
+
 Cluster clients use one set of credentials for all nodes. `ClusterClientBuilder::password` still takes precedence over URL passwords. Without a builder password, if the first initial node has a URL password (including an empty password), the other initial nodes must match it. The same rule applies independently to the username and `ClusterClientBuilder::username`.
 
 **Migration:** Remove the username from the URL to keep connecting without authentication, or supply the password for that user.

@@ -4457,7 +4457,7 @@ impl ToRedisArgs for SortedSetOperationOptions {
 pub fn resp3_hello(connection_info: &RedisConnectionInfo) -> Cmd {
     let mut hello_cmd = cmd("HELLO");
     hello_cmd.arg("3");
-    if let Some(password) = &connection_info.password {
+    if let Some(password) = connection_info.auth_password() {
         let username: &str = match connection_info.username.as_ref() {
             None => "default",
             Some(username) => username,

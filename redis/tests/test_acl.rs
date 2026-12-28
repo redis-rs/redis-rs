@@ -132,6 +132,27 @@ fn test_acl_auth_with_username_only_url() {
     assert_eq!(err.code(), Some("WRONGPASS"), "{err}");
 }
 
+#[test]
+fn test_acl_auth_with_username_set_without_password() {
+    let ctx = TestContext::default();
+    let (nopass_clients, _) = clients_without_url_passwords(&ctx);
+    // The clients' URLs already set an empty password, so replace all of their settings.
+    let info = nopass_clients[0].get_connection_info().clone();
+    let settings = redis::RedisConnectionInfo::default()
+        .set_protocol(ctx.protocol)
+        .set_username(NOPASS_USER);
+    assert_eq!(settings.password(), None);
+
+    let client = redis_test::utils::build_single_client(
+        info.set_redis_settings(settings),
+        &ctx.server.tls_paths,
+        ctx.server.mtls,
+    )
+    .unwrap();
+    let mut con = client.get_connection().unwrap();
+    assert_eq!(con.acl_whoami().unwrap(), NOPASS_USER);
+}
+
 #[cfg(feature = "aio")]
 #[test_macros::async_test]
 async fn test_acl_async_auth_with_username_only_url() {
