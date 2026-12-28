@@ -118,7 +118,7 @@
 //! [IntoConnectionInfo] trait (see its documentation for the types that
 //! implement it), for example a string in one of the URL formats below.
 //!
-//! The URL format is `{redis|rediss|valkey|valkeys}://[[<username>]:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
+//! The URL format is `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
 //! (`rediss` and `valkeys` connect over TLS and need one of the TLS features above).
 //!
 //! If Unix socket support is available you can use a unix URL in this format:
@@ -130,7 +130,7 @@
 //!
 //! `unix:///<path>[?db=<db>][&pass=<password>][&user=<username>][&protocol=<protocol>]]`
 //!
-//! A username in any of these URLs requires a password.
+//! A username without a password causes the client to send an empty password.
 //!
 //! ## Executing Low-Level Commands
 //!

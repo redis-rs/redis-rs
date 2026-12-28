@@ -626,19 +626,10 @@ The async connections now use `futures-channel`'s channels instead of tokio's (t
 
 **Migration:** If you pass one of these connections into `std::panic::catch_unwind` or another API that requires `UnwindSafe`, wrap it, or the closure that captures it, in `std::panic::AssertUnwindSafe`.
 
-### Connection URLs with a username require a password
-Connection URLs such as `redis://user@host`, `redis://user:@host`, and `redis+unix:///path?user=user` now return `ErrorKind::InvalidClientConfig`. Previously, unless a password was supplied separately (for example with `ClusterClientBuilder::password`), the client silently ignored the username and sent no authentication command, so access as the default user depended on the server's configuration. The URL parser treats an empty TCP password as absent. Unix socket URLs can still specify an empty password with `pass=`.
+### Connection URLs with a username and no password now authenticate
 
-**Migration:** Remove the username from the URL to keep connecting without authentication. If you supply the password separately, remove the username from the URL and set it in the same place as the password, for example with `ClusterClientBuilder::username`. To authenticate as a user with an empty password or the `nopass` ACL flag, supply the credentials with `RedisConnectionInfo::set_username` and `RedisConnectionInfo::set_password`. An explicit empty password is sent as `AUTH user ""` with RESP2.
+Previously, when no password was supplied, the client silently ignored the username and sent no `AUTH`. For URLs such as `redis://user@host`, `redis://user:@host`, and `redis+unix:///path?user=user`, it now sends `AUTH` with the username and an empty password (as part of `HELLO` in RESP3). The connection fails if the server rejects the credentials.
 
-```rust
-use redis::{IntoConnectionInfo, RedisConnectionInfo};
+Cluster clients use one set of credentials for all nodes. `ClusterClientBuilder::password` still takes precedence over URL passwords. Without a builder password, if the first initial node has a URL password (including an empty password), the other initial nodes must match it. The same rule applies independently to the username and `ClusterClientBuilder::username`.
 
-fn client() -> redis::RedisResult<redis::Client> {
-    let info = "redis://127.0.0.1/".into_connection_info()?;
-    let credentials = RedisConnectionInfo::default()
-        .set_username("user")
-        .set_password("");
-    redis::Client::open(info.set_redis_settings(credentials))
-}
-```
+**Migration:** Remove the username from the URL to keep connecting without authentication, or supply the password for that user.
