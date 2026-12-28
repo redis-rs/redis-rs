@@ -1685,6 +1685,25 @@ mod tests {
         assert_matches!(codec.mode, Mode::Fast);
     }
 
+    /// A negative map or attribute length is an error as soon as its line is
+    /// complete, with and without the fast path.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn codec_rejects_negative_map_and_attribute_length() {
+        for wire in [&b"%-1\r\n"[..], b"|-1\r\n", b"*1\r\n%-1\r\n"] {
+            for combine_only in [false, true] {
+                let one_read = decode_in_reads(wire, &[usize::MAX], combine_only);
+                assert_eq!(one_read.calls, [Call::Failed], "{wire:?}");
+
+                let byte_reads = decode_in_reads(wire, &[1], combine_only);
+                let (last, init) = byte_reads.calls.split_last().unwrap();
+                assert_eq!(init.len(), wire.len() - 1, "{wire:?}");
+                assert!(init.iter().all(|call| *call == Call::Pending), "{wire:?}");
+                assert_eq!(*last, Call::Failed, "{wire:?}");
+            }
+        }
+    }
+
     #[cfg(feature = "aio")]
     #[test]
     fn decode_eof_returns_none_at_eof() {
