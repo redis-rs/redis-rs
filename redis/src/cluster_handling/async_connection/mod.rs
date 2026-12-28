@@ -1043,28 +1043,60 @@ where
         build_slot_map(slots, v)
     }
 
-    // Query a node to discover slot-> master mappings.
+    /// Refreshes the slot map, and makes one attempt to connect to each node that isn't in the
+    /// connection map. New requests wait for this, so `check_nodes` does the rest in the background.
     async fn refresh_slots(self) -> RedisResult<()> {
+        let mut connections = self.conn_lock.lock().unwrap().0.clone();
+        let (slots, checked) = self.discover_slots(&mut connections).await?;
+
+        let nodes = slots.addresses_for_all_nodes();
+        let mut missing = nodes.clone();
+        {
+            let mut guard = self.conn_lock.lock().unwrap();
+            guard.0.extend(checked);
+            // The map also has the nodes that `reconnect_loop` is connecting to.
+            missing.retain(|addr| !guard.0.contains_key(*addr));
+        }
+        let attempts = missing
+            .into_iter()
+            .map(|addr| self.connect_check_and_add(addr));
+        future::join_all(attempts).await;
+
         let connections = self.conn_lock.lock().unwrap().0.clone();
-        self.refresh_slots_from(connections).await
+        self.resubscribe_all(&connections, &slots);
+
+        let mut guard = self.conn_lock.lock().unwrap();
+        guard.0.retain(|addr, _| nodes.contains(addr));
+        guard.1 = slots;
+        Ok(())
     }
 
-    /// Discovers the topology through `connections`, repairs them to match it, and installs both
-    /// as the routing state. Requests keep routing by the previous state until then.
-    async fn refresh_slots_from(&self, mut connections: ConnectionMap<C>) -> RedisResult<()> {
-        let connections = &mut connections;
-        let slots = &mut SlotMap::new();
+    /// Asks the nodes of `connections` for the slot map, the known primaries first. If no connected
+    /// node returns it, asks each node again, after checking its connection or reconnecting to it. Also
+    /// returns the connections from that second pass.
+    async fn discover_slots(
+        &self,
+        connections: &mut ConnectionMap<C>,
+    ) -> RedisResult<(SlotMap, ConnectionMap<C>)> {
+        let mut connections: Vec<_> = connections.iter_mut().collect();
+        {
+            let guard = self.conn_lock.lock().unwrap();
+            let primaries = guard.1.addresses_for_all_primaries();
+            connections.sort_by_key(|(addr, _)| !primaries.contains(addr));
+        }
+        let mut slots = SlotMap::new();
+        let mut checked = ConnectionMap::new();
         let mut found = false;
         let mut last_err = None;
         // Any error except an I/O error is an answer from the node.
         let mut node_answered = false;
 
         // First pass is to query previously-known good connections for the new slots.
-        for (addr, state) in &mut *connections {
+        for (addr, state) in &mut connections {
             let ConnState::Connected(conn) = state else {
                 continue;
             };
-            match Self::query_slots(conn, addr, slots).await {
+            match Self::query_slots(conn, addr, &mut slots).await {
                 Ok(()) => {
                     found = true;
                     break;
@@ -1080,8 +1112,8 @@ where
         // We include Connected connections in this pass, in addition to the first pass above,
         // so that we can do inline connection repairs, if needed (via `get_or_create_conn`).
         if !found {
-            for (addr, state) in &mut *connections {
-                let prev = std::mem::replace(state, ConnState::Connecting).into_conn();
+            for (addr, state) in &mut connections {
+                let prev = std::mem::replace(*state, ConnState::Connecting).into_conn();
                 match get_or_create_conn(
                     addr,
                     prev,
@@ -1093,8 +1125,9 @@ where
                 {
                     Ok(mut conn) => {
                         node_answered = true;
-                        let res = Self::query_slots(&mut conn, addr, slots).await;
-                        *state = ConnState::Connected(conn);
+                        let res = Self::query_slots(&mut conn, addr, &mut slots).await;
+                        **state = ConnState::Connected(conn);
+                        checked.insert(addr.clone(), state.clone());
                         match res {
                             Ok(()) => {
                                 found = true;
@@ -1131,19 +1164,27 @@ where
             strategy.on_topology_changed(slots.topology());
         }
 
+        Ok((slots, checked))
+    }
+
+    /// Discovers the topology through `connections`, repairs them to match it, and installs both
+    /// as the routing state. Requests keep routing by the previous state until then. Unlike
+    /// `refresh_slots`, this waits for every node.
+    async fn refresh_slots_from(&self, mut connections: ConnectionMap<C>) -> RedisResult<()> {
+        let (slots, _) = self.discover_slots(&mut connections).await?;
         let nodes = slots.values().flatten().cloned().collect::<HashSet<_>>();
 
         // The tracker keeps subscriptions of nodes that left the topology: their slots may now be
         // served by another node, which the resubscription below moves the subscriptions to.
         connections.retain(|addr, _| nodes.contains(addr));
 
-        self.refresh_connections(connections, nodes).await;
+        self.refresh_connections(&mut connections, nodes).await;
 
         // The slot map may have changed, so resubscribe every node only to the subscriptions whose
         // slots it now owns.
-        self.resubscribe_all(connections, slots);
+        self.resubscribe_all(&connections, &slots);
 
-        *self.conn_lock.lock().unwrap() = (std::mem::take(connections), std::mem::take(slots));
+        *self.conn_lock.lock().unwrap() = (connections, slots);
 
         Ok(())
     }
@@ -1343,6 +1384,20 @@ where
         backoff = (backoff * 2).min(Duration::from_secs(1));
     }
     addr
+}
+
+/// Runs `reconnect_loop` unless `conn` still works. The loop takes a node out of use while it checks
+/// it, so it isn't started for a node that works.
+async fn check_or_reconnect<C>(core: Core<C>, addr: NodeAddress, conn: Option<C>) -> NodeAddress
+where
+    C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
+{
+    if let Some(mut conn) = conn
+        && check_connection(&mut conn).await.is_ok()
+    {
+        return addr;
+    }
+    reconnect_loop(core, addr).await
 }
 
 fn boxed_sleep(duration: Duration) -> BoxFuture<'static, ()> {
@@ -1557,6 +1612,19 @@ where
         }
     }
 
+    /// Checks every node after a slot refresh, and connects those that have no working connection.
+    fn check_nodes(&mut self) {
+        let guard = self.inner.conn_lock.lock().unwrap();
+        for addr in guard.1.addresses_for_all_nodes() {
+            let conn = guard.0.get(addr).and_then(ConnState::connected);
+            self.reconnect_futures.push(Box::pin(check_or_reconnect(
+                self.inner.clone(),
+                addr.clone(),
+                conn,
+            )));
+        }
+    }
+
     fn poll_reconnects(&mut self, cx: &mut task::Context<'_>) {
         while let Poll::Ready(Some(_)) = Pin::new(&mut self.reconnect_futures).poll_next(cx) {}
     }
@@ -1584,6 +1652,7 @@ where
                 Ok(_) => {
                     info!("async cluster client recovery: slot refresh complete");
                     self.state = ConnectionState::PollComplete;
+                    self.check_nodes();
                     Ok(())
                 }
                 Err(err) => {
@@ -2389,6 +2458,10 @@ mod tests {
         core.connect_check_and_add(&node)
             .now_or_never()
             .unwrap()
+            .unwrap();
+        // It still works, so `reconnect_loop` has nothing to do.
+        check_or_reconnect(core, node, Some(PongConnection))
+            .now_or_never()
             .unwrap();
         assert!(pending_requests_rx.try_recv().is_err());
     }
