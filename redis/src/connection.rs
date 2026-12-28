@@ -546,7 +546,9 @@ impl IntoConnectionInfo for ConnectionAddr {
     }
 }
 
-/// URL format: `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/<db>]`
+/// URL format: `{redis|rediss|valkey|valkeys}://[[<username>]:<password>@]<hostname>[:port][/<db>]`
+///
+/// A username requires a password.
 ///
 /// - Basic: `redis://127.0.0.1:6379`
 /// - Username & Password: `redis://user:password@127.0.0.1:6379`
@@ -557,33 +559,10 @@ impl IntoConnectionInfo for ConnectionAddr {
 /// - Enabling RESP3: `redis://127.0.0.1:6379/?protocol=resp3`
 impl IntoConnectionInfo for &str {
     fn into_connection_info(self) -> RedisResult<ConnectionInfo> {
-        let Some(url) = parse_redis_url(self) else {
-            fail!((ErrorKind::InvalidClientConfig, "Redis URL did not parse"));
-        };
-        let mut info = url.into_connection_info()?;
-        // rust-url drops an empty password. Recover it only when the URL's
-        // authority explicitly includes the password separator.
-        if matches!(
-            info.addr,
-            ConnectionAddr::Tcp(..) | ConnectionAddr::TcpTls { .. }
-        ) && info.redis.username.is_some()
-            && info.redis.password.is_none()
-        {
-            let normalized: String = self
-                .chars()
-                .filter(|&c| !matches!(c, '\t' | '\r' | '\n'))
-                .collect();
-            if normalized
-                .split_once(':')
-                .and_then(|(_, rest)| rest.strip_prefix("//"))
-                .and_then(|rest| rest.split(['/', '?', '#']).next())
-                .and_then(|authority| authority.rsplit_once('@'))
-                .is_some_and(|(userinfo, _)| userinfo.ends_with(':'))
-            {
-                info.redis.password = Some("".into());
-            }
+        match parse_redis_url(self) {
+            Some(u) => u.into_connection_info(),
+            None => fail!((ErrorKind::InvalidClientConfig, "Redis URL did not parse")),
         }
-        Ok(info)
     }
 }
 
@@ -600,7 +579,9 @@ where
     }
 }
 
-/// URL format: `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/<db>]`
+/// URL format: `{redis|rediss|valkey|valkeys}://[[<username>]:<password>@]<hostname>[:port][/<db>]`
+///
+/// A username requires a password.
 ///
 /// - Basic: `redis://127.0.0.1:6379`
 /// - Username & Password: `redis://user:password@127.0.0.1:6379`
@@ -611,7 +592,10 @@ where
 /// - Enabling RESP3: `redis://127.0.0.1:6379/?protocol=resp3`
 impl IntoConnectionInfo for String {
     fn into_connection_info(self) -> RedisResult<ConnectionInfo> {
-        self.as_str().into_connection_info()
+        match parse_redis_url(&self) {
+            Some(u) => u.into_connection_info(),
+            None => fail!((ErrorKind::InvalidClientConfig, "Redis URL did not parse")),
+        }
     }
 }
 
@@ -637,6 +621,16 @@ fn parse_protocol(query: &HashMap<Cow<str>, Cow<str>>) -> RedisResult<ProtocolVe
 #[inline]
 pub(crate) fn is_wildcard_address(address: &str) -> bool {
     address == "0.0.0.0" || address == "::"
+}
+
+fn validate_url_credentials(redis: &RedisConnectionInfo) -> RedisResult<()> {
+    if redis.username.is_some() && redis.password.is_none() {
+        fail!((
+            ErrorKind::InvalidClientConfig,
+            "A username in a Redis URL requires a password"
+        ));
+    }
+    Ok(())
 }
 
 fn url_to_tcp_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
@@ -702,7 +696,7 @@ fn url_to_tcp_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
         ConnectionAddr::Tcp(host, port)
     };
     let query: HashMap<_, _> = url.query_pairs().collect();
-    Ok(ConnectionInfo {
+    let info = ConnectionInfo {
         addr,
         redis: RedisConnectionInfo {
             db: match url.path().trim_matches('/') {
@@ -738,13 +732,15 @@ fn url_to_tcp_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
             lib_ver: None,
         },
         tcp_settings: TcpSettings::default(),
-    })
+    };
+    validate_url_credentials(&info.redis)?;
+    Ok(info)
 }
 
 #[cfg(unix)]
 fn url_to_unix_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
     let query: HashMap<_, _> = url.query_pairs().collect();
-    Ok(ConnectionInfo {
+    let info = ConnectionInfo {
         addr: ConnectionAddr::Unix(url.to_file_path().map_err(|_| -> RedisError {
             (ErrorKind::InvalidClientConfig, "Missing path").into()
         })?),
@@ -764,7 +760,9 @@ fn url_to_unix_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
             lib_ver: None,
         },
         tcp_settings: TcpSettings::default(),
-    })
+    };
+    validate_url_credentials(&info.redis)?;
+    Ok(info)
 }
 
 #[cfg(not(unix))]
@@ -2699,41 +2697,53 @@ mod tests {
     use util::assert_lib_name_in_connection_setup_pipeline;
 
     #[test]
-    fn test_connection_url_preserves_explicit_empty_password() {
-        for (url, expected) in [
-            (
-                "redis://myuser:@127.0.0.1",
-                cmd("AUTH").arg("myuser").arg("").get_packed_command(),
-            ),
-            (
-                "redis:/\t/myuser:\t@127.0.0.1",
-                cmd("AUTH").arg("myuser").arg("").get_packed_command(),
-            ),
-            (
-                "redis://myuser:@127.0.0.1/?protocol=3",
-                cmd("HELLO")
-                    .arg(3)
-                    .arg("AUTH")
-                    .arg("myuser")
-                    .arg("")
-                    .get_packed_command(),
-            ),
+    fn test_connection_url_username_requires_password() {
+        let conversions = |url: &str| {
+            [
+                url.into_connection_info(),
+                url.to_owned().into_connection_info(),
+                parse_redis_url(url).unwrap().into_connection_info(),
+            ]
+        };
+
+        for url in [
+            "redis://user@127.0.0.1",
+            "redis://user:@127.0.0.1",
+            "valkey://user@127.0.0.1",
+            "redis://user@127.0.0.1/?protocol=resp3",
+            #[cfg(unix)]
+            "redis+unix:///example.sock?user=x",
+            #[cfg(unix)]
+            "redis+unix:///example.sock?user=",
         ] {
-            let client = crate::Client::open(url).unwrap();
-            let (pipeline, _) = connection_setup_pipeline(
-                client.get_connection_info().redis_settings(),
-                true,
-                #[cfg(feature = "cache-aio")]
-                None,
-            );
-            let first_command = pipeline.cmd_iter().next().unwrap();
-            assert_eq!(first_command.get_packed_command(), expected, "{url}");
+            for result in conversions(url) {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidClientConfig, "{url}");
+                assert_eq!(
+                    err.to_string(),
+                    "A username in a Redis URL requires a password - InvalidClientConfig",
+                    "{url}"
+                );
+            }
         }
 
-        let info = "redis://myuser@127.0.0.1/?note=not-a-password:@example.org"
-            .into_connection_info()
-            .unwrap();
-        assert_eq!(info.redis_settings().password(), None);
+        for (url, username, password) in [
+            ("redis://:pass@127.0.0.1", None, Some("pass")),
+            ("redis://user:pass@127.0.0.1", Some("user"), Some("pass")),
+            ("redis://127.0.0.1", None, None),
+            #[cfg(unix)]
+            (
+                "redis+unix:///example.sock?user=x&pass=",
+                Some("x"),
+                Some(""),
+            ),
+        ] {
+            for result in conversions(url) {
+                let info = result.unwrap();
+                assert_eq!(info.redis_settings().username(), username, "{url}");
+                assert_eq!(info.redis_settings().password(), password, "{url}");
+            }
+        }
     }
 
     #[test]
