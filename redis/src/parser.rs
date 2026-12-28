@@ -19,7 +19,6 @@ use combine::{
         PointerOffset, RangeStream, StreamErrorFor,
         decoder::{self, Decoder},
     },
-    unexpected_any,
 };
 
 const MAX_RECURSE_DEPTH: usize = 100;
@@ -164,55 +163,55 @@ where
                 };
 
                 let error = || line().map(err_parser);
+                // As in `blob`, reject here and not in `then_partial`.
+                let kv_length = || {
+                    int().and_then(|length| {
+                        usize::try_from(length)
+                            .ok()
+                            .filter(|length| length.checked_mul(2).is_some())
+                            .ok_or_else(|| {
+                                StreamErrorFor::<I>::message_static_message(
+                                    "Key-value length is negative or too large",
+                                )
+                            })
+                    })
+                };
                 let map = || {
-                    int().then_partial(move |&mut kv_length| {
-                        match (kv_length as usize).checked_mul(2) {
-                            Some(length) => {
-                                combine::count_min_max(length, length, value(Some(count + 1)))
-                                    .map(move |result: Vec<Value>| {
-                                        let mut it = result.into_iter();
-                                        let mut x = vec![];
-                                        for _ in 0..kv_length {
-                                            if let (Some(k), Some(v)) = (it.next(), it.next()) {
-                                                x.push((k, v));
-                                            }
-                                        }
-                                        Value::Map(x)
-                                    })
-                                    .left()
-                            }
-                            None => {
-                                unexpected_any("Attribute key-value length is too large").right()
-                            }
-                        }
+                    kv_length().then_partial(move |&mut kv_length| {
+                        let length = kv_length * 2;
+                        combine::count_min_max(length, length, value(Some(count + 1))).map(
+                            move |result: Vec<Value>| {
+                                let mut it = result.into_iter();
+                                let mut x = vec![];
+                                for _ in 0..kv_length {
+                                    if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                                        x.push((k, v));
+                                    }
+                                }
+                                Value::Map(x)
+                            },
+                        )
                     })
                 };
                 let attribute = || {
-                    int().then_partial(move |&mut kv_length| {
-                        match (kv_length as usize).checked_mul(2) {
-                            Some(length) => {
-                                // + 1 is for data!
-                                let length = length + 1;
-                                combine::count_min_max(length, length, value(Some(count + 1)))
-                                    .map(move |result: Vec<Value>| {
-                                        let mut it = result.into_iter();
-                                        let mut attributes = vec![];
-                                        for _ in 0..kv_length {
-                                            if let (Some(k), Some(v)) = (it.next(), it.next()) {
-                                                attributes.push((k, v));
-                                            }
-                                        }
-                                        Value::Attribute {
-                                            data: Box::new(it.next().unwrap()),
-                                            attributes,
-                                        }
-                                    })
-                                    .left()
-                            }
-                            None => {
-                                unexpected_any("Attribute key-value length is too large").right()
-                            }
-                        }
+                    kv_length().then_partial(move |&mut kv_length| {
+                        // + 1 is for data!
+                        let length = kv_length * 2 + 1;
+                        combine::count_min_max(length, length, value(Some(count + 1))).map(
+                            move |result: Vec<Value>| {
+                                let mut it = result.into_iter();
+                                let mut attributes = vec![];
+                                for _ in 0..kv_length {
+                                    if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                                        attributes.push((k, v));
+                                    }
+                                }
+                                Value::Attribute {
+                                    data: Box::new(it.next().unwrap()),
+                                    attributes,
+                                }
+                            },
+                        )
                     })
                 };
                 let set = || {
@@ -500,6 +499,37 @@ mod tests {
     use crate::errors::ErrorKind;
     use assert_matches::assert_matches;
 
+    /// A negative map or attribute length is an error as soon as its line is
+    /// complete, however the line is split between reads.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn codec_rejects_negative_map_and_attribute_length() {
+        use tokio_util::codec::Decoder;
+
+        for wire in [&b"%-1\r\n"[..], b"|-1\r\n", b"*1\r\n%-1\r\n"] {
+            let mut bytes = bytes::BytesMut::from(wire);
+            assert_matches!(
+                ValueCodec::default().decode(&mut bytes),
+                Err(err) if err.kind() == ErrorKind::Parse,
+                "{wire:?}"
+            );
+
+            let mut codec = ValueCodec::default();
+            let mut bytes = bytes::BytesMut::new();
+            let (last, init) = wire.split_last().unwrap();
+            for byte in init {
+                bytes.extend_from_slice(&[*byte]);
+                assert_eq!(codec.decode(&mut bytes), Ok(None), "{wire:?}");
+            }
+            bytes.extend_from_slice(&[*last]);
+            assert_matches!(
+                codec.decode(&mut bytes),
+                Err(err) if err.kind() == ErrorKind::Parse,
+                "{wire:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "aio")]
     #[test]
     fn decode_eof_returns_none_at_eof() {
@@ -636,6 +666,17 @@ mod tests {
         // Blob errors and verbatim strings have no null form: a negative
         // length is malformed, not a payload of `usize::MAX` bytes.
         for input in [&b"!-1\r\n"[..], b"=-1\r\n", b"*1\r\n!-1\r\n"] {
+            assert_matches!(
+                parse_redis_value(input),
+                Err(err) if err.kind() == ErrorKind::Parse,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_resp3_negative_map_and_attribute_length() {
+        for input in [&b"%-1\r\n"[..], b"|-1\r\n", b"*1\r\n%-1\r\n"] {
             assert_matches!(
                 parse_redis_value(input),
                 Err(err) if err.kind() == ErrorKind::Parse,
