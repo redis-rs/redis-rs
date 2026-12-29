@@ -6,18 +6,6 @@ use crate::errors::ParsingError;
 use crate::types::{FromRedisValue, Value, from_redis_value};
 use std::collections::HashMap;
 
-/// Attribute flags that RESP2 sends as single words, with no value after them.
-const ATTRIBUTE_FLAGS: &[&str] = &[
-    "SORTABLE",
-    "UNF",
-    "NOSTEM",
-    "NOINDEX",
-    "CASESENSITIVE",
-    "WITHSUFFIXTRIE",
-    "INDEXEMPTY",
-    "INDEXMISSING",
-];
-
 /// The reply to `FT.INFO`.
 ///
 /// A field is `None` when the reply does not contain its entry, or holds a null value. A
@@ -311,30 +299,37 @@ impl FromRedisValue for AttributeInfo {
 
 /// Splits the single-word flags out of a flat attribute array, so that the rest pairs up.
 ///
-/// The list of flag names falls behind the server, so a word is also a flag when it has no
-/// value after it, when the next word is a flag, or when it comes after a flag: single-word
-/// flags follow all the pairs.
-fn split_flags(items: Vec<Value>) -> Result<(Value, Vec<String>), ParsingError> {
-    let known_flags: Vec<bool> = (0..items.len())
-        .map(|index| is_known_flag(&items[index], items.get(index + 1)))
-        .collect();
-    let mut pairs = Vec::with_capacity(items.len());
-    let mut flags = Vec::new();
-    let mut items = items.into_iter().enumerate();
-    while let Some((index, item)) = items.next() {
-        let name: String = from_redis_value(item)?;
-        let is_flag = !flags.is_empty()
-            || index + 1 == known_flags.len()
-            || known_flags[index]
-            || known_flags[index + 1];
-        if is_flag {
-            flags.push(name);
-        } else if let Some((_, value)) = items.next() {
-            pairs.push(Value::SimpleString(name));
-            pairs.push(value);
+/// Only key positions are checked, because a value can be a field name that the user chose,
+/// such as `SORTABLE`.
+fn split_flags(mut items: Vec<Value>) -> Result<(Value, Vec<String>), ParsingError> {
+    let start = (0..items.len())
+        .step_by(2)
+        .find(|&index| starts_flags(&items[index..]))
+        .unwrap_or(items.len());
+    let flags = items
+        .split_off(start)
+        .into_iter()
+        .map(from_redis_value)
+        .collect::<Result<_, _>>()?;
+    Ok((Value::Array(items), flags))
+}
+
+/// Single-word flags follow all the pairs. The list of flag names falls behind the server,
+/// so a key with no value is a flag, and so is an unknown key whose value starts a run of
+/// known flags that ends the array.
+fn starts_flags(rest: &[Value]) -> bool {
+    match rest {
+        [] => false,
+        [_] => true,
+        [key, value, after @ ..] => {
+            is_known_flag(key, Some(value))
+                || (is_known_flag(value, after.first())
+                    && after
+                        .iter()
+                        .enumerate()
+                        .all(|(index, item)| is_known_flag(item, after.get(index + 1))))
         }
     }
-    Ok((Value::Array(pairs), flags))
 }
 
 /// Some servers send a flag name as a key with a 0 or 1 value, so a flag name followed by
@@ -345,7 +340,19 @@ fn is_known_flag(item: &Value, next: Option<&Value>) -> bool {
         Value::BulkString(bytes) => bytes,
         _ => return false,
     };
-    ATTRIBUTE_FLAGS.iter().any(|flag| flag.as_bytes() == name) && !next.is_some_and(is_switch)
+    // RESP2 sends these attribute flags as single words, with no value after them.
+    let known = matches!(
+        name,
+        b"SORTABLE"
+            | b"UNF"
+            | b"NOSTEM"
+            | b"NOINDEX"
+            | b"CASESENSITIVE"
+            | b"WITHSUFFIXTRIE"
+            | b"INDEXEMPTY"
+            | b"INDEXMISSING"
+    );
+    known && !next.is_some_and(is_switch)
 }
 
 fn is_switch(value: &Value) -> bool {
@@ -776,6 +783,52 @@ mod tests {
     fn test_unknown_flags_after_a_known_flag_are_flags() {
         let attribute = text_attribute(&["SORTABLE", "NEWFLAG", "OTHERFLAG"]);
         assert_eq!(attribute.flags, vec!["SORTABLE", "NEWFLAG", "OTHERFLAG"]);
+    }
+
+    fn attribute_from_words(words: &[&str]) -> Result<AttributeInfo, ParsingError> {
+        let items = words.iter().map(|word| bulk(word)).collect();
+        AttributeInfo::from_redis_value(Value::Array(items))
+    }
+
+    #[test]
+    fn test_redis_field_named_like_a_flag() {
+        let attribute = attribute_from_words(&[
+            "identifier",
+            "SORTABLE",
+            "attribute",
+            "SORTABLE",
+            "type",
+            "TAG",
+            "SEPARATOR",
+            ",",
+            "SORTABLE",
+        ])
+        .unwrap();
+        assert_eq!(attribute.identifier, "SORTABLE");
+        assert_eq!(attribute.attribute, "SORTABLE");
+        assert_eq!(attribute.field_type, "TAG");
+        assert_eq!(attribute.flags, vec!["SORTABLE"]);
+    }
+
+    #[test]
+    fn test_valkey_field_named_like_a_flag() {
+        let attribute = attribute_from_words(&[
+            "identifier",
+            "NOSTEM",
+            "attribute",
+            "NOSTEM",
+            "user_indexed_memory",
+            "0",
+            "type",
+            "NUMERIC",
+            "size",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(attribute.identifier, "NOSTEM");
+        assert_eq!(attribute.attribute, "NOSTEM");
+        assert_eq!(attribute.field_type, "NUMERIC");
+        assert!(attribute.flags.is_empty());
     }
 
     #[test]
