@@ -10,6 +10,8 @@ use std::collections::HashMap;
 ///
 /// A field is `None` when the reply does not contain its entry, or holds a null value. A
 /// list field is empty in that case.
+///
+/// The exact meaning of each field depends on the server and its version.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct InfoReply {
