@@ -1134,7 +1134,7 @@ where
         .find(|attribute| attribute.attribute == TAG_FIELD_NAME)
         .unwrap();
     assert_eq!(tag.separator.as_deref(), Some(";"));
-    assert!(tag.flags.contains(&"CASESENSITIVE".to_string()));
+    assert!(tag.flags.iter().any(|flag| flag == "CASESENSITIVE"));
 
     // valkey-search before 1.3 does not report SORTABLE.
     if !is_valkey {
