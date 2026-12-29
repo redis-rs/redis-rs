@@ -123,8 +123,7 @@ pub struct AttributeInfo {
     pub weight: Option<f64>,
     /// The separator of a tag attribute.
     pub separator: Option<String>,
-    /// The flags of the attribute, such as `SORTABLE` or `NOSTEM`. It is empty when the server
-    /// sends each flag with a value, such as `NO_STEM 1`.
+    /// The flags of the attribute, such as `SORTABLE` or `NOSTEM`.
     pub flags: Vec<String>,
 }
 
@@ -285,6 +284,19 @@ impl FromRedisValue for AttributeInfo {
         let mut entries = Entries::new("FT.INFO attribute", value)?;
         if let Some(listed) = entries.optional::<Vec<String>>("flags")? {
             flags.extend(listed);
+        }
+        // valkey-search sends each flag as a key with a 0 or 1 value, and spells some of them
+        // differently: https://github.com/valkey-io/valkey-search/blob/main/docs/commands/ft.info.md
+        for (key, flag) in [
+            ("SORTABLE", "SORTABLE"),
+            ("UNF", "UNF"),
+            ("CASESENSITIVE", "CASESENSITIVE"),
+            ("NO_STEM", "NOSTEM"),
+            ("WITH_SUFFIX_TRIE", "WITHSUFFIXTRIE"),
+        ] {
+            if entries.optional::<bool>(key)? == Some(true) {
+                flags.push(flag.to_string());
+            }
         }
         Ok(Self {
             identifier: entries.required("identifier")?,
@@ -698,6 +710,8 @@ mod tests {
                     vec![
                         simple("type"),
                         simple("TEXT"),
+                        simple("WITH_SUFFIX_TRIE"),
+                        simple("0"),
                         simple("NO_STEM"),
                         simple("1"),
                         simple("WEIGHT"),
@@ -734,12 +748,11 @@ mod tests {
         let title = attribute(&reply, "title");
         assert_eq!(title.field_type, "TEXT");
         assert_eq!(title.weight, Some(1.0));
-        assert!(title.flags.is_empty());
+        assert_eq!(title.flags, vec!["NOSTEM"]);
 
-        // A flag name followed by 0 or 1 is a pair, not a flag.
         let tags = attribute(&reply, "tags");
         assert_eq!(tags.separator.as_deref(), Some(";"));
-        assert!(tags.flags.is_empty());
+        assert_eq!(tags.flags, vec!["CASESENSITIVE"]);
     }
 
     #[test]

@@ -1078,7 +1078,7 @@ where
     let options = CreateOptions::new().on(IndexDataType::Hash).prefix("info:");
     let schema = schema! {
         TEXT_FIELD_NAME => SchemaTextField::new().sortable(Sortable::Yes),
-        TAG_FIELD_NAME => SchemaTagField::new().separator(';'),
+        TAG_FIELD_NAME => SchemaTagField::new().separator(';').case_sensitive(true),
         NUMERIC_FIELD_NAME => SchemaNumericField::new(),
     };
     assert_eq!(
@@ -1120,8 +1120,9 @@ where
         .find(|attribute| attribute.attribute == TAG_FIELD_NAME)
         .unwrap();
     assert_eq!(tag.separator.as_deref(), Some(";"));
+    assert!(tag.flags.contains(&"CASESENSITIVE".to_string()));
 
-    // valkey-search reports no attribute flags.
+    // valkey-search before 1.3 does not report SORTABLE.
     if !is_valkey {
         let text = info
             .attributes
