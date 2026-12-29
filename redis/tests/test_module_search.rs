@@ -1189,6 +1189,40 @@ mod cluster {
         primaries.assert_index_propagated("pipeline_index");
     }
 
+    /// Count matches instead of comparing the whole list, because on Valkey the readiness check
+    /// creates and drops indexes of its own.
+    fn assert_listed_once(indexes: &[String], index_name: &str) {
+        let count = indexes.iter().filter(|name| *name == index_name).count();
+        assert_eq!(count, 1, "{indexes:?}");
+    }
+
+    #[test]
+    fn test_module_search_list_has_no_duplicates_in_sync_cluster() {
+        let ctx = setup_cluster_with_search_module();
+        skip_if_context_does_not_support!(ctx, &[REDIS_SEARCH_8_0, VALKEY_SEARCH_ANY][..]);
+        let mut primaries = PrimaryConnections::from_cluster(&ctx);
+        let mut con = ctx.connection();
+        ft_create("index").exec(&mut con).unwrap();
+        primaries.assert_index_propagated("index");
+
+        let indexes: Vec<String> = redis::cmd("FT._LIST").query(&mut con).unwrap();
+        assert_listed_once(&indexes, "index");
+    }
+
+    #[cfg(feature = "cluster-async")]
+    #[test_macros::async_test]
+    async fn test_module_search_list_has_no_duplicates_in_async_cluster() {
+        let ctx = setup_cluster_with_search_module();
+        skip_if_context_does_not_support!(ctx, &[REDIS_SEARCH_8_0, VALKEY_SEARCH_ANY][..]);
+        let mut primaries = PrimaryConnections::from_cluster(&ctx);
+        let mut con = ctx.async_connection().await;
+        ft_create("index").exec_async(&mut con).await.unwrap();
+        primaries.assert_index_propagated("index");
+
+        let indexes: Vec<String> = redis::cmd("FT._LIST").query_async(&mut con).await.unwrap();
+        assert_listed_once(&indexes, "index");
+    }
+
     // Half the nodes are replicas, so the chance of a false negative is (1/2)^10, about 0.1%.
     const SINGLE_WRITES: usize = 10;
 

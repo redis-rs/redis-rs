@@ -652,8 +652,6 @@ impl ResponsePolicy {
             | b"WATCH" | b"RESET" | b"SAVE" => Some(Self::AllSucceeded),
 
             b"KEYS"
-            | b"FT._ALIASLIST"
-            | b"FT._LIST"
             | b"MGET"
             | b"JSON.MGET"
             | b"SLOWLOG GET"
@@ -735,8 +733,6 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"DEBUG"
         | b"FLUSHALL"
         | b"FLUSHDB"
-        | b"FT._ALIASLIST"
-        | b"FT._LIST"
         | b"FUNCTION DELETE"
         | b"FUNCTION FLUSH"
         | b"FUNCTION LOAD"
@@ -833,6 +829,8 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"COMMAND"
         | b"CONFIG GET"
         | b"ECHO"
+        | b"FT._ALIASLIST"
+        | b"FT._LIST"
         | b"FUNCTION LIST"
         | b"LASTSAVE"
         | b"LOLWUT"
@@ -1406,6 +1404,20 @@ mod tests_routing {
                 Some(RoutingInfo::SingleNode(
                     SingleNodeRoutingInfo::RandomPrimary
                 )),
+                "{}",
+                std::str::from_utf8(cmd.arg_idx(0).unwrap()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_search_lists_are_routed_to_a_single_node() {
+        // Every node knows all the indexes and aliases, so combining the replies of several nodes
+        // would repeat each name.
+        for cmd in [cmd("FT._LIST"), cmd("FT._ALIASLIST")] {
+            assert_eq!(
+                RoutingInfo::for_routable(&cmd),
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
                 "{}",
                 std::str::from_utf8(cmd.arg_idx(0).unwrap()).unwrap()
             );
