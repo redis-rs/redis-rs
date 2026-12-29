@@ -71,6 +71,8 @@ pub struct InfoReply {
     pub percent_indexed: Option<f64>,
     /// The number of times the index was used.
     pub number_of_uses: Option<i64>,
+    /// The number of admin commands, such as `FT.INFO` or `FT.EXPLAIN`, that ran on the index.
+    pub number_of_admin_ops: Option<i64>,
     /// Non-zero while the index deletes its data in the background.
     pub cleaning: Option<i64>,
     /// Statistics of the garbage collector.
@@ -85,6 +87,20 @@ pub struct InfoReply {
     pub index_errors: Option<IndexErrors>,
     /// The statistics of each attribute.
     pub field_statistics: Option<Vec<FieldStatistics>>,
+    /// The number of term occurrences in the text attributes.
+    pub total_term_occurrences: Option<i64>,
+    /// Whether the index still scans existing keys in the background.
+    pub backfill_in_progress: Option<bool>,
+    /// The part of the existing keys that the index has scanned, from 0 to 1.
+    pub backfill_complete_percent: Option<f64>,
+    /// The number of key changes that wait to be indexed.
+    pub mutation_queue_size: Option<i64>,
+    /// How long recent key changes waited to be indexed, such as `0 sec`.
+    pub recent_mutations_queue_delay: Option<String>,
+    /// The state of the index, such as `ready` or `backfill_in_progress`.
+    pub state: Option<String>,
+    /// The default language of the index.
+    pub language: Option<String>,
 }
 
 /// How an index selects and scores documents, from [`InfoReply::index_definition`].
@@ -127,6 +143,44 @@ pub struct AttributeInfo {
     pub separator: Option<String>,
     /// The flags of the attribute, such as `SORTABLE` or `NOSTEM`.
     pub flags: Vec<String>,
+    /// The number of keys that hold the attribute.
+    pub size: Option<i64>,
+    /// The memory that the attribute values use, in bytes.
+    pub user_indexed_memory: Option<i64>,
+    /// The settings of a vector attribute.
+    pub vector: Option<VectorInfo>,
+}
+
+/// The settings of a vector attribute, from [`AttributeInfo::vector`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct VectorInfo {
+    /// The index algorithm, such as `FLAT`, `HNSW` or `SVS-VAMANA`.
+    pub algorithm: Option<String>,
+    /// The type of the vector elements, such as `FLOAT32`.
+    pub data_type: Option<String>,
+    /// The number of vector dimensions.
+    pub dim: Option<i64>,
+    /// The distance metric, such as `L2`, `IP` or `COSINE`.
+    pub distance_metric: Option<String>,
+    /// The maximum number of outgoing edges of each node in an `HNSW` graph.
+    pub m: Option<i64>,
+    /// The number of candidates that an `HNSW` index keeps while it builds the graph.
+    pub ef_construction: Option<i64>,
+    /// The number of candidates that an `HNSW` index keeps while it searches.
+    pub ef_runtime: Option<i64>,
+    /// The number of vectors in each block of a `FLAT` index.
+    pub block_size: Option<i64>,
+    /// The number of vectors that the index has room for.
+    pub capacity: Option<i64>,
+    /// The number of vectors in the index.
+    pub size: Option<i64>,
+    /// The maximum number of edges of each node in an `SVS-VAMANA` graph.
+    pub graph_max_degree: Option<i64>,
+    /// The number of candidates that an `SVS-VAMANA` index keeps while it builds the graph.
+    pub construction_window_size: Option<i64>,
+    /// The vector compression of an `SVS-VAMANA` index, such as `NO_COMPRESSION`.
+    pub compression: Option<String>,
 }
 
 /// Statistics of the garbage collector, from [`InfoReply::gc_stats`].
@@ -161,6 +215,8 @@ pub struct CursorStats {
     pub index_capacity: Option<i64>,
     /// The number of cursors of this index.
     pub index_total: Option<i64>,
+    /// The number of cursors of this index that the cluster coordinator opened.
+    pub index_total_internal: Option<i64>,
 }
 
 /// Indexing errors, from [`InfoReply::index_errors`] and [`FieldStatistics::index_errors`].
@@ -211,6 +267,12 @@ impl Entries {
             .transpose()
     }
 
+    fn nested(&mut self, context: &'static str, name: &str) -> Result<Option<Self>, ParsingError> {
+        self.optional(name)?
+            .map(|value| Self::new(context, value))
+            .transpose()
+    }
+
     fn required<T: FromRedisValue>(&mut self, name: &str) -> Result<T, ParsingError> {
         self.optional(name)?
             .ok_or_else(|| ParsingError::from(format!("{} has no `{name}` entry", self.context)))
@@ -249,6 +311,7 @@ impl FromRedisValue for InfoReply {
             indexing: entries.optional("indexing")?,
             percent_indexed: entries.optional("percent_indexed")?,
             number_of_uses: entries.optional("number_of_uses")?,
+            number_of_admin_ops: entries.optional("number_of_admin_ops")?,
             cleaning: entries.optional("cleaning")?,
             gc_stats: entries.optional("gc_stats")?,
             cursor_stats: entries.optional("cursor_stats")?,
@@ -256,6 +319,13 @@ impl FromRedisValue for InfoReply {
             dialect_stats: entries.optional("dialect_stats")?,
             index_errors: entries.optional("Index Errors")?,
             field_statistics: entries.optional("field statistics")?,
+            total_term_occurrences: entries.optional("total_term_occurrences")?,
+            backfill_in_progress: entries.optional("backfill_in_progress")?,
+            backfill_complete_percent: entries.optional("backfill_complete_percent")?,
+            mutation_queue_size: entries.optional("mutation_queue_size")?,
+            recent_mutations_queue_delay: entries.optional("recent_mutations_queue_delay")?,
+            state: entries.optional("state")?,
+            language: entries.optional("language")?,
         })
     }
 }
@@ -300,13 +370,69 @@ impl FromRedisValue for AttributeInfo {
                 flags.push(flag.to_string());
             }
         }
+        let identifier = entries.required("identifier")?;
+        let attribute = entries.required("attribute")?;
+        let field_type: String = entries.required("type")?;
+        let vector = if field_type == "VECTOR" {
+            Some(VectorInfo::from_entries(&mut entries)?)
+        } else {
+            None
+        };
         Ok(Self {
-            identifier: entries.required("identifier")?,
-            attribute: entries.required("attribute")?,
-            field_type: entries.required("type")?,
+            identifier,
+            attribute,
+            field_type,
             weight: entries.optional("WEIGHT")?,
             separator: entries.optional("SEPARATOR")?,
             flags,
+            size: entries.optional("size")?,
+            user_indexed_memory: entries.optional("user_indexed_memory")?,
+            vector,
+        })
+    }
+}
+
+impl VectorInfo {
+    /// Redis sends the settings as entries of the attribute. valkey-search nests them in an
+    /// `index` entry, and the algorithm settings in an `algorithm` entry inside it.
+    fn from_entries(attribute: &mut Entries) -> Result<Self, ParsingError> {
+        let Some(mut index) = attribute.nested("FT.INFO vector index", "index")? else {
+            return Ok(Self {
+                algorithm: attribute.optional("algorithm")?,
+                data_type: attribute.optional("data_type")?,
+                dim: attribute.optional("dim")?,
+                distance_metric: attribute.optional("distance_metric")?,
+                m: attribute.optional("M")?,
+                ef_construction: attribute.optional("ef_construction")?,
+                ef_runtime: attribute.optional("ef_runtime")?,
+                block_size: None,
+                capacity: None,
+                size: None,
+                graph_max_degree: attribute.optional("graph_max_degree")?,
+                construction_window_size: attribute.optional("construction_window_size")?,
+                compression: attribute.optional("compression")?,
+            });
+        };
+        let mut algorithm = index
+            .nested("FT.INFO vector algorithm", "algorithm")?
+            .unwrap_or_else(|| Entries {
+                context: "FT.INFO vector algorithm",
+                entries: HashMap::new(),
+            });
+        Ok(Self {
+            algorithm: algorithm.optional("name")?,
+            data_type: index.optional("data_type")?,
+            dim: index.optional("dimensions")?,
+            distance_metric: index.optional("distance_metric")?,
+            m: algorithm.optional("m")?,
+            ef_construction: algorithm.optional("ef_construction")?,
+            ef_runtime: algorithm.optional("ef_runtime")?,
+            block_size: algorithm.optional("block_size")?,
+            capacity: index.optional("capacity")?,
+            size: index.optional("size")?,
+            graph_max_degree: None,
+            construction_window_size: None,
+            compression: None,
         })
     }
 }
@@ -401,6 +527,7 @@ impl FromRedisValue for CursorStats {
             global_total: entries.optional("global_total")?,
             index_capacity: entries.optional("index_capacity")?,
             index_total: entries.optional("index_total")?,
+            index_total_internal: entries.optional("index_total_internal")?,
         })
     }
 }
@@ -560,8 +687,15 @@ mod tests {
                 ),
                 (
                     "cursor_stats",
-                    entries(resp3, vec![("index_capacity", Value::Int(128))]),
+                    entries(
+                        resp3,
+                        vec![
+                            ("index_capacity", Value::Int(128)),
+                            ("index_total_internal", Value::Int(0)),
+                        ],
+                    ),
                 ),
+                ("number_of_admin_ops", Value::Int(1)),
                 ("stopwords_list", list(&["bar", "foo"])),
                 (
                     "dialect_stats",
@@ -619,7 +753,10 @@ mod tests {
         assert_eq!(gc_stats.bytes_collected, Some(0));
         assert_eq!(gc_stats.total_cycles, Some(0));
         assert!(gc_stats.average_cycle_time_ms.unwrap().is_nan());
-        assert_eq!(reply.cursor_stats.unwrap().index_capacity, Some(128));
+        let cursor_stats = reply.cursor_stats.unwrap();
+        assert_eq!(cursor_stats.index_capacity, Some(128));
+        assert_eq!(cursor_stats.index_total_internal, Some(0));
+        assert_eq!(reply.number_of_admin_ops, Some(1));
 
         let index_errors = reply.index_errors.unwrap();
         assert_eq!(index_errors.indexing_failures, Some(0));
@@ -736,6 +873,10 @@ mod tests {
             ]),
             simple("num_docs"),
             bulk("2"),
+            simple("backfill_in_progress"),
+            bulk("0"),
+            simple("backfill_complete_percent"),
+            bulk("1.000000"),
             simple("state"),
             simple("ready"),
         ]);
@@ -746,6 +887,9 @@ mod tests {
         assert_eq!(reply.index_definition.default_score, Some(1.0));
         assert_eq!(reply.num_docs, 2);
         assert_eq!(reply.gc_stats, None);
+        assert_eq!(reply.backfill_in_progress, Some(false));
+        assert_eq!(reply.backfill_complete_percent, Some(1.0));
+        assert_eq!(reply.state.as_deref(), Some("ready"));
 
         let title = attribute(&reply, "title");
         assert_eq!(title.field_type, "TEXT");
@@ -844,6 +988,92 @@ mod tests {
         assert_eq!(attribute.attribute, "NOSTEM");
         assert_eq!(attribute.field_type, "NUMERIC");
         assert!(attribute.flags.is_empty());
+    }
+
+    #[test]
+    fn test_redis_vector_attribute() {
+        let attribute = attribute_from_words(&[
+            "identifier",
+            "embedding",
+            "attribute",
+            "embedding",
+            "type",
+            "VECTOR",
+            "algorithm",
+            "HNSW",
+            "data_type",
+            "FLOAT32",
+            "dim",
+            "4",
+            "distance_metric",
+            "COSINE",
+            "M",
+            "8",
+            "ef_construction",
+            "100",
+            "ef_runtime",
+            "10",
+        ])
+        .unwrap();
+        let vector = attribute.vector.unwrap();
+        assert_eq!(vector.algorithm.as_deref(), Some("HNSW"));
+        assert_eq!(vector.data_type.as_deref(), Some("FLOAT32"));
+        assert_eq!(vector.dim, Some(4));
+        assert_eq!(vector.distance_metric.as_deref(), Some("COSINE"));
+        assert_eq!(vector.m, Some(8));
+        assert_eq!(vector.ef_construction, Some(100));
+        assert_eq!(vector.ef_runtime, Some(10));
+        assert!(attribute.flags.is_empty());
+    }
+
+    #[test]
+    fn test_valkey_vector_attribute() {
+        let reply = Value::Array(vec![
+            simple("identifier"),
+            simple("embedding"),
+            simple("attribute"),
+            simple("embedding"),
+            simple("user_indexed_memory"),
+            Value::Int(0),
+            simple("type"),
+            simple("VECTOR"),
+            simple("index"),
+            Value::Array(vec![
+                simple("capacity"),
+                Value::Int(10240),
+                simple("dimensions"),
+                Value::Int(4),
+                simple("distance_metric"),
+                simple("COSINE"),
+                simple("size"),
+                bulk("0"),
+                simple("data_type"),
+                simple("FLOAT32"),
+                simple("algorithm"),
+                Value::Array(vec![
+                    simple("name"),
+                    simple("HNSW"),
+                    simple("m"),
+                    Value::Int(8),
+                    simple("ef_construction"),
+                    Value::Int(100),
+                    simple("ef_runtime"),
+                    Value::Int(10),
+                ]),
+            ]),
+        ]);
+        let attribute = AttributeInfo::from_redis_value(reply).unwrap();
+        assert_eq!(attribute.user_indexed_memory, Some(0));
+        let vector = attribute.vector.unwrap();
+        assert_eq!(vector.algorithm.as_deref(), Some("HNSW"));
+        assert_eq!(vector.data_type.as_deref(), Some("FLOAT32"));
+        assert_eq!(vector.dim, Some(4));
+        assert_eq!(vector.distance_metric.as_deref(), Some("COSINE"));
+        assert_eq!(vector.m, Some(8));
+        assert_eq!(vector.ef_construction, Some(100));
+        assert_eq!(vector.ef_runtime, Some(10));
+        assert_eq!(vector.capacity, Some(10240));
+        assert_eq!(vector.size, Some(0));
     }
 
     #[test]

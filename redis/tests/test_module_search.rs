@@ -1080,6 +1080,7 @@ where
         TEXT_FIELD_NAME => SchemaTextField::new().sortable(Sortable::Yes),
         TAG_FIELD_NAME => SchemaTagField::new().separator(';').case_sensitive(true),
         NUMERIC_FIELD_NAME => SchemaNumericField::new(),
+        VECTOR_FIELD_NAME => VectorField::hnsw(VectorType::Float32, 4, DistanceMetric::Cosine).m(8).build(),
     };
     assert_eq!(
         con.ft_create(index_name, &options, &schema),
@@ -1109,10 +1110,23 @@ where
         attributes,
         vec![
             (TAG_FIELD_NAME, TAG_FIELD_NAME, "TAG"),
+            (VECTOR_FIELD_NAME, VECTOR_FIELD_NAME, "VECTOR"),
             (NUMERIC_FIELD_NAME, NUMERIC_FIELD_NAME, "NUMERIC"),
             (TEXT_FIELD_NAME, TEXT_FIELD_NAME, "TEXT"),
         ]
     );
+
+    let vector = info
+        .attributes
+        .iter()
+        .find(|attribute| attribute.attribute == VECTOR_FIELD_NAME)
+        .and_then(|attribute| attribute.vector.as_ref())
+        .unwrap();
+    assert_eq!(vector.algorithm.as_deref(), Some("HNSW"));
+    assert_eq!(vector.data_type.as_deref(), Some("FLOAT32"));
+    assert_eq!(vector.dim, Some(4));
+    assert_eq!(vector.distance_metric.as_deref(), Some("COSINE"));
+    assert_eq!(vector.m, Some(8));
 
     let tag = info
         .attributes
