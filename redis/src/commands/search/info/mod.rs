@@ -22,19 +22,19 @@ pub struct InfoReply {
     /// One entry for each attribute of the schema.
     pub attributes: Vec<AttributeInfo>,
     /// The number of documents in the index.
-    pub num_docs: u64,
+    pub num_docs: i64,
     /// The largest document ID that the index has assigned.
-    pub max_doc_id: Option<u64>,
+    pub max_doc_id: Option<i64>,
     /// The number of distinct terms.
-    pub num_terms: Option<u64>,
+    pub num_terms: Option<i64>,
     /// The number of records in the inverted indexes.
-    pub num_records: Option<u64>,
+    pub num_records: Option<i64>,
     /// The memory that the inverted indexes use, in megabytes.
     pub inverted_sz_mb: Option<f64>,
     /// The memory that the vector indexes use, in megabytes.
     pub vector_index_sz_mb: Option<f64>,
     /// The number of blocks in the inverted indexes.
-    pub total_inverted_index_blocks: Option<u64>,
+    pub total_inverted_index_blocks: Option<i64>,
     /// The memory that the term offsets use, in megabytes.
     pub offset_vectors_sz_mb: Option<f64>,
     /// The memory that the document table uses, in megabytes.
@@ -60,17 +60,17 @@ pub struct InfoReply {
     /// The average number of offset bits for each record.
     pub offset_bits_per_record_avg: Option<f64>,
     /// The number of documents that the index could not index.
-    pub hash_indexing_failures: Option<u64>,
+    pub hash_indexing_failures: Option<i64>,
     /// The total time spent indexing, in milliseconds.
     pub total_indexing_time: Option<f64>,
     /// Non-zero while the index scans existing keys in the background.
-    pub indexing: Option<u64>,
+    pub indexing: Option<i64>,
     /// The part of the existing keys that the index has scanned, from 0 to 1.
     pub percent_indexed: Option<f64>,
     /// The number of times the index was used.
-    pub number_of_uses: Option<u64>,
+    pub number_of_uses: Option<i64>,
     /// Non-zero while the index deletes its data in the background.
-    pub cleaning: Option<u64>,
+    pub cleaning: Option<i64>,
     /// Statistics of the garbage collector.
     pub gc_stats: Option<GcStats>,
     /// Statistics of the cursors.
@@ -78,7 +78,7 @@ pub struct InfoReply {
     /// The stop words of the index.
     pub stopwords_list: Option<Vec<String>>,
     /// The number of queries for each query dialect, keyed by names such as `dialect_2`.
-    pub dialect_stats: Option<HashMap<String, u64>>,
+    pub dialect_stats: Option<HashMap<String, i64>>,
     /// The indexing errors of the whole index.
     pub index_errors: Option<IndexErrors>,
     /// The statistics of each attribute.
@@ -132,19 +132,19 @@ pub struct AttributeInfo {
 #[non_exhaustive]
 pub struct GcStats {
     /// The memory that the garbage collector has freed, in bytes.
-    pub bytes_collected: Option<u64>,
+    pub bytes_collected: Option<i64>,
     /// The total run time of the garbage collector, in milliseconds.
     pub total_ms_run: Option<f64>,
     /// The number of garbage collector cycles.
-    pub total_cycles: Option<u64>,
+    pub total_cycles: Option<i64>,
     /// The average length of a cycle, in milliseconds.
     pub average_cycle_time_ms: Option<f64>,
     /// The length of the last cycle, in milliseconds.
     pub last_run_time_ms: Option<f64>,
     /// The number of numeric tree nodes that the garbage collector skipped.
-    pub gc_numeric_trees_missed: Option<u64>,
+    pub gc_numeric_trees_missed: Option<i64>,
     /// The number of blocks that the garbage collector could not clean.
-    pub gc_blocks_denied: Option<u64>,
+    pub gc_blocks_denied: Option<i64>,
 }
 
 /// Statistics of the cursors, from [`InfoReply::cursor_stats`].
@@ -152,13 +152,13 @@ pub struct GcStats {
 #[non_exhaustive]
 pub struct CursorStats {
     /// The number of idle cursors of all indexes.
-    pub global_idle: Option<u64>,
+    pub global_idle: Option<i64>,
     /// The number of cursors of all indexes.
-    pub global_total: Option<u64>,
+    pub global_total: Option<i64>,
     /// The maximum number of cursors of this index.
-    pub index_capacity: Option<u64>,
+    pub index_capacity: Option<i64>,
     /// The number of cursors of this index.
-    pub index_total: Option<u64>,
+    pub index_total: Option<i64>,
 }
 
 /// Indexing errors, from [`InfoReply::index_errors`] and [`FieldStatistics::index_errors`].
@@ -166,7 +166,7 @@ pub struct CursorStats {
 #[non_exhaustive]
 pub struct IndexErrors {
     /// The number of documents that could not be indexed.
-    pub indexing_failures: Option<u64>,
+    pub indexing_failures: Option<i64>,
     /// The last indexing error.
     pub last_indexing_error: Option<String>,
     /// The key of the document that caused the last indexing error.
@@ -842,6 +842,13 @@ mod tests {
         assert_eq!(attribute.attribute, "NOSTEM");
         assert_eq!(attribute.field_type, "NUMERIC");
         assert!(attribute.flags.is_empty());
+    }
+
+    #[test]
+    fn test_negative_bytes_collected() {
+        let reply = Value::Array(vec![simple("bytes_collected"), Value::Int(-512)]);
+        let stats = GcStats::from_redis_value(reply).unwrap();
+        assert_eq!(stats.bytes_collected, Some(-512));
     }
 
     #[test]
