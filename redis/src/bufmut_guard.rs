@@ -6,19 +6,49 @@
 
 use bytes::{Buf, BufMut, buf::UninitSlice};
 
+/// Gives access to the `put` and `put_bytes` that `Vec` specializes, also through a `&mut Vec`.
+///
+/// The [`BufMut`] implementation for `&mut T` doesn't forward these two methods to `T`, so
+/// calling them on a `&mut Vec` uses the default implementations, which don't reserve all the
+/// space upfront.
+pub(crate) trait RedisBufMut: BufMut {
+    fn specialized_put(&mut self, src: impl Buf);
+    fn specialized_put_bytes(&mut self, val: u8, cnt: usize);
+}
+
+impl RedisBufMut for Vec<u8> {
+    fn specialized_put(&mut self, src: impl Buf) {
+        self.put(src);
+    }
+
+    fn specialized_put_bytes(&mut self, val: u8, cnt: usize) {
+        self.put_bytes(val, cnt);
+    }
+}
+
+impl RedisBufMut for &mut Vec<u8> {
+    fn specialized_put(&mut self, src: impl Buf) {
+        (**self).put(src);
+    }
+
+    fn specialized_put_bytes(&mut self, val: u8, cnt: usize) {
+        (**self).put_bytes(val, cnt);
+    }
+}
+
 /// Forwards all writes to `buf`, and calls `on_drop` with it when dropped.
-pub(crate) struct BufMutGuard<B: BufMut, F: FnMut(&mut B)> {
+pub(crate) struct BufMutGuard<B: RedisBufMut, F: FnMut(&mut B)> {
     buf: B,
     on_drop: F,
 }
 
-impl<B: BufMut, F: FnMut(&mut B)> BufMutGuard<B, F> {
+impl<B: RedisBufMut, F: FnMut(&mut B)> BufMutGuard<B, F> {
     pub(crate) fn new(buf: B, on_drop: F) -> Self {
         Self { buf, on_drop }
     }
 }
 
-impl<B: BufMut, F: FnMut(&mut B)> Drop for BufMutGuard<B, F> {
+impl<B: RedisBufMut, F: FnMut(&mut B)> Drop for BufMutGuard<B, F> {
     fn drop(&mut self) {
         (self.on_drop)(&mut self.buf);
     }
@@ -27,7 +57,7 @@ impl<B: BufMut, F: FnMut(&mut B)> Drop for BufMutGuard<B, F> {
 // SAFETY: every method forwards to the same `buf`, whose own `BufMut` implementation
 // upholds the contract of the trait. `buf` is private and `on_drop` only gets access to
 // it on drop, so it can't change between a call to `chunk_mut` and one to `advance_mut`.
-unsafe impl<B: BufMut, F: FnMut(&mut B)> BufMut for BufMutGuard<B, F> {
+unsafe impl<B: RedisBufMut, F: FnMut(&mut B)> BufMut for BufMutGuard<B, F> {
     fn remaining_mut(&self) -> usize {
         self.buf.remaining_mut()
     }
@@ -47,7 +77,7 @@ unsafe impl<B: BufMut, F: FnMut(&mut B)> BufMut for BufMutGuard<B, F> {
     where
         Self: Sized,
     {
-        self.buf.put(src);
+        self.buf.specialized_put(src);
     }
 
     fn put_slice(&mut self, src: &[u8]) {
@@ -55,7 +85,7 @@ unsafe impl<B: BufMut, F: FnMut(&mut B)> BufMut for BufMutGuard<B, F> {
     }
 
     fn put_bytes(&mut self, val: u8, cnt: usize) {
-        self.buf.put_bytes(val, cnt);
+        self.buf.specialized_put_bytes(val, cnt);
     }
 }
 
