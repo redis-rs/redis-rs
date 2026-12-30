@@ -81,8 +81,8 @@ pub struct InfoReply {
     pub cursor_stats: Option<CursorStats>,
     /// The stop words of the index.
     pub stopwords_list: Option<Vec<String>>,
-    /// The number of queries for each query dialect, keyed by names such as `dialect_2`.
-    pub dialect_stats: Option<HashMap<String, i64>>,
+    /// Whether any query used each query dialect, keyed by names such as `dialect_2`.
+    pub dialect_stats: Option<HashMap<String, bool>>,
     /// The indexing errors of the whole index.
     pub index_errors: Option<IndexErrors>,
     /// The statistics of each attribute.
@@ -717,7 +717,10 @@ mod tests {
                 ("stopwords_list", list(&["bar", "foo"])),
                 (
                     "dialect_stats",
-                    entries(resp3, vec![("dialect_2", Value::Int(0))]),
+                    entries(
+                        resp3,
+                        vec![("dialect_1", Value::Int(0)), ("dialect_2", Value::Int(1))],
+                    ),
                 ),
                 ("Index Errors", index_errors(resp3)),
                 (
@@ -765,7 +768,9 @@ mod tests {
             reply.stopwords_list,
             Some(vec!["bar".to_string(), "foo".to_string()])
         );
-        assert_eq!(reply.dialect_stats.unwrap()["dialect_2"], 0);
+        let dialect_stats = reply.dialect_stats.unwrap();
+        assert!(!dialect_stats["dialect_1"]);
+        assert!(dialect_stats["dialect_2"]);
 
         let gc_stats = reply.gc_stats.unwrap();
         assert_eq!(gc_stats.bytes_collected, Some(0));
