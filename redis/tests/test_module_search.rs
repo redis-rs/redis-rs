@@ -1075,7 +1075,12 @@ where
     F: FnMut(&str),
 {
     let index_name = "info_index";
-    let options = CreateOptions::new().on(IndexDataType::Hash).prefix("info:");
+    let options = CreateOptions::new()
+        .on(IndexDataType::Hash)
+        .prefix("info:")
+        .no_offsets()
+        .stopword("foo")
+        .stopword("bar");
     let schema = schema! {
         TEXT_FIELD_NAME => SchemaTextField::new().sortable(Sortable::Yes),
         TAG_FIELD_NAME => SchemaTagField::new().separator(';').case_sensitive(true),
@@ -1093,6 +1098,14 @@ where
     assert_eq!(info.index_definition.key_type, "HASH");
     assert_eq!(info.index_definition.prefixes, vec!["info:"]);
     assert_eq!(info.num_docs, 0);
+    assert!(
+        info.index_options
+            .iter()
+            .any(|option| option == "NOOFFSETS")
+    );
+    let mut stopwords = info.stopwords_list.unwrap();
+    stopwords.sort();
+    assert_eq!(stopwords, vec!["bar", "foo"]);
 
     let mut attributes: Vec<(&str, &str, &str)> = info
         .attributes

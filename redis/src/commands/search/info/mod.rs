@@ -101,6 +101,13 @@ pub struct InfoReply {
     pub state: Option<String>,
     /// The default language of the index.
     pub language: Option<String>,
+    /// The characters that split text into terms.
+    pub punctuation: Option<String>,
+    /// The minimum length of a word that the index stems.
+    pub min_stem_size: Option<i64>,
+    /// The number of times a key did not match the index filter. A key counts again each time
+    /// it is checked.
+    pub filter_rejected_keys: Option<i64>,
 }
 
 /// How an index selects and scores documents, from [`InfoReply::index_definition`].
@@ -282,9 +289,14 @@ impl Entries {
 impl FromRedisValue for InfoReply {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         let mut entries = Entries::new("FT.INFO reply", v)?;
+        let mut index_options: Vec<String> = entries.optional("index_options")?.unwrap_or_default();
+        // valkey-search reports some index options and the stop words under other keys.
+        if entries.optional::<bool>("with_offsets")? == Some(false) {
+            index_options.push("NOOFFSETS".to_string());
+        }
         Ok(Self {
             index_name: entries.required("index_name")?,
-            index_options: entries.optional("index_options")?.unwrap_or_default(),
+            index_options,
             index_definition: entries.required("index_definition")?,
             attributes: entries.required("attributes")?,
             num_docs: entries.required("num_docs")?,
@@ -315,7 +327,10 @@ impl FromRedisValue for InfoReply {
             cleaning: entries.optional("cleaning")?,
             gc_stats: entries.optional("gc_stats")?,
             cursor_stats: entries.optional("cursor_stats")?,
-            stopwords_list: entries.optional("stopwords_list")?,
+            stopwords_list: match entries.optional("stopwords_list")? {
+                Some(words) => Some(words),
+                None => entries.optional("stop_words")?,
+            },
             dialect_stats: entries.optional("dialect_stats")?,
             index_errors: entries.optional("Index Errors")?,
             field_statistics: entries.optional("field statistics")?,
@@ -326,6 +341,9 @@ impl FromRedisValue for InfoReply {
             recent_mutations_queue_delay: entries.optional("recent_mutations_queue_delay")?,
             state: entries.optional("state")?,
             language: entries.optional("language")?,
+            punctuation: entries.optional("punctuation")?,
+            min_stem_size: entries.optional("min_stem_size")?,
+            filter_rejected_keys: entries.optional("filter_rejected_keys")?,
         })
     }
 }
@@ -879,6 +897,16 @@ mod tests {
             bulk("1.000000"),
             simple("state"),
             simple("ready"),
+            simple("filter_rejected_keys"),
+            bulk("3"),
+            simple("punctuation"),
+            bulk(",."),
+            simple("stop_words"),
+            list(&["foo", "bar"]),
+            simple("with_offsets"),
+            bulk("0"),
+            simple("min_stem_size"),
+            Value::Int(4),
         ]);
         let reply = InfoReply::from_redis_value(reply).unwrap();
 
@@ -890,6 +918,14 @@ mod tests {
         assert_eq!(reply.backfill_in_progress, Some(false));
         assert_eq!(reply.backfill_complete_percent, Some(1.0));
         assert_eq!(reply.state.as_deref(), Some("ready"));
+        assert_eq!(reply.filter_rejected_keys, Some(3));
+        assert_eq!(reply.punctuation.as_deref(), Some(",."));
+        assert_eq!(
+            reply.stopwords_list,
+            Some(vec!["foo".to_string(), "bar".to_string()])
+        );
+        assert_eq!(reply.index_options, vec!["NOOFFSETS"]);
+        assert_eq!(reply.min_stem_size, Some(4));
 
         let title = attribute(&reply, "title");
         assert_eq!(title.field_type, "TEXT");
