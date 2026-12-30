@@ -1546,6 +1546,79 @@ mod basic_async {
             assert_matches!(rx.try_recv(), Err(_));
         }
 
+        // A server that sends the confirmations of a resubscription far apart, which happens with
+        // a real server when there are many channels or when the network is slow.
+        #[cfg(feature = "connection-manager")]
+        #[async_test]
+        async fn test_manager_resubscription_awaits_all_confirmations() {
+            fn fake_redis(listener: std::net::TcpListener) {
+                use std::io::Write;
+
+                for is_reconnected in [false, true] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut parser = redis::Parser::new();
+
+                    while let Ok(request) = parser.parse_value(&mut reader) {
+                        let args: Vec<String> = redis::from_redis_value(request).unwrap();
+                        match args[0].as_str() {
+                            "HELLO" => stream.write_all(b"%0\r\n").unwrap(),
+                            "CLIENT" => stream.write_all(b"+OK\r\n").unwrap(),
+                            "SUBSCRIBE" | "PSUBSCRIBE" => {
+                                for channel in &args[1..] {
+                                    if is_reconnected {
+                                        std::thread::sleep(Duration::from_millis(50));
+                                    }
+                                    let kind = args[0].to_lowercase();
+                                    write!(
+                                        stream,
+                                        ">3\r\n${}\r\n{kind}\r\n${}\r\n{channel}\r\n:1\r\n",
+                                        kind.len(),
+                                        channel.len()
+                                    )
+                                    .unwrap();
+                                }
+                                if !is_reconnected && args[0] == "PSUBSCRIBE" {
+                                    // Drops the connection.
+                                    break;
+                                }
+                            }
+                            "ECHO" => {
+                                write!(stream, "+{}\r\n", args[1]).unwrap();
+                            }
+                            command => panic!("unexpected command {command}"),
+                        }
+                    }
+                }
+            }
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || fake_redis(listener));
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let config = redis::aio::ConnectionManagerConfig::new()
+                .set_push_sender(tx)
+                .set_automatic_resubscription()
+                .set_response_timeout(Some(Duration::from_secs(5)));
+            let client =
+                redis::Client::open(format!("redis://127.0.0.1:{port}/?protocol=resp3")).unwrap();
+            let mut manager = client
+                .get_connection_manager_with_config(config)
+                .await
+                .unwrap();
+            manager.subscribe(&["a", "b", "c"]).await.unwrap();
+            manager.psubscribe(&["d*", "e*"]).await.unwrap();
+
+            while rx.recv().await.unwrap().kind != PushKind::Disconnection {}
+
+            // The confirmations of the resubscription must not be taken as these replies.
+            for i in 0..5 {
+                let reply: Value = cmd("ECHO").arg(i).query_async(&mut manager).await.unwrap();
+                assert_eq!(reply, Value::SimpleString(i.to_string()));
+            }
+        }
+
         // Runs `command` concurrently with a PING on a clone of the sink, and asserts that the
         // command succeeded and that the PING response wasn't corrupted by the command's
         // confirmations.
