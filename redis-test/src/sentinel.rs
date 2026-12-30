@@ -219,10 +219,10 @@ const SENTINEL_INFO_PERIOD_MS: u64 = 500;
 ///
 /// `SENTINEL DEBUG` is only available from Redis 7.0, so on older servers this logs the
 /// error and keeps the default period.
-fn reduce_sentinel_info_period(sentinels: &[RedisServer]) {
+fn reduce_sentinel_info_period(sentinels: &mut [RedisServer]) {
     for sentinel in sentinels {
         let mut conn = connect_with_retries(sentinel)
-            .unwrap_or_else(|| panic!("failed to connect to sentinel {}", sentinel.addr));
+            .unwrap_or_else(|err| panic!("failed to connect to sentinel {}: {err}", sentinel.addr));
         let result: RedisResult<()> = redis::cmd("SENTINEL")
             .arg("DEBUG")
             .arg("info-period")
@@ -234,16 +234,58 @@ fn reduce_sentinel_info_period(sentinels: &[RedisServer]) {
     }
 }
 
-/// Connects to `server`, retrying for up to 5s while the process is still starting.
-fn connect_with_retries(server: &RedisServer) -> Option<redis::Connection> {
+/// How often the startup waits below probe a server that isn't ready yet.
+const STARTUP_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MASTER_ROLE_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLICA_SYNC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Connects to `server`, retrying while the process is still starting.
+fn connect_with_retries(server: &mut RedisServer) -> Result<redis::Connection, String> {
     let client = Client::open(server.connection_info()).unwrap();
-    for _ in 0..200 {
-        if let Ok(conn) = client.get_connection() {
-            return Some(conn);
-        }
-        sleep(Duration::from_millis(25));
-    }
-    None
+    server.wait_for_connection(&client, CONNECT_TIMEOUT, |_| Some(STARTUP_RETRY_INTERVAL))
+}
+
+fn is_master_role(role: &[redis::Value]) -> bool {
+    role.first()
+        .and_then(|role| String::from_redis_value_ref(role).ok())
+        .is_some_and(|role| role.starts_with("master"))
+}
+
+fn is_connected_replica_role(role: &[redis::Value]) -> bool {
+    let field = |index| {
+        role.get(index)
+            .and_then(|value| String::from_redis_value_ref(value).ok())
+    };
+    field(0).is_some_and(|role| role.starts_with("slave"))
+        && field(3).is_some_and(|state| state == "connected")
+}
+
+/// Waits until the `ROLE` reply of `server` satisfies `is_ready`, giving up early if the
+/// process exits.
+fn wait_for_role(
+    server: &mut RedisServer,
+    timeout: Duration,
+    is_ready: fn(&[redis::Value]) -> bool,
+) -> Result<(), String> {
+    let client = Client::open(server.connection_info()).unwrap();
+    server.wait_until_ready(
+        timeout,
+        || {
+            let mut conn = client
+                .get_connection()
+                .map_err(|err| format!("failed to connect: {err}"))?;
+            let role: Vec<redis::Value> = redis::cmd("ROLE")
+                .query(&mut conn)
+                .map_err(|err| format!("ROLE failed: {err}"))?;
+            if is_ready(&role) {
+                Ok(())
+            } else {
+                Err(format!("unexpected ROLE reply: {role:?}"))
+            }
+        },
+        |_| Some(STARTUP_RETRY_INTERVAL),
+    )
 }
 
 #[non_exhaustive]
@@ -260,8 +302,7 @@ pub fn wait_for_master_server(
             Ok(client) => match client.get_connection() {
                 Ok(mut conn) => {
                     let r: Vec<redis::Value> = rolecmd.query(&mut conn).unwrap();
-                    let role = String::from_redis_value_ref(r.first().unwrap()).unwrap();
-                    if role.starts_with("master") {
+                    if is_master_role(&r) {
                         println!("found master");
                         return Ok(());
                     } else {
@@ -299,9 +340,7 @@ pub fn wait_for_replica(
             Ok(client) => match client.get_connection() {
                 Ok(mut conn) => {
                     let r: Vec<redis::Value> = rolecmd.query(&mut conn).unwrap();
-                    let role = String::from_redis_value_ref(r.first().unwrap()).unwrap();
-                    let state = String::from_redis_value_ref(r.get(3).unwrap()).unwrap();
-                    if role.starts_with("slave") && state == "connected" {
+                    if is_connected_replica_role(&r) {
                         println!("found replica");
                         return Ok(());
                     } else {
@@ -329,27 +368,25 @@ pub fn wait_for_replica(
     Err(SentinelError)
 }
 
-fn wait_for_replicas_to_sync(cluster: &RedisSentinelCluster, masters: u16) {
-    let servers = &cluster.servers;
-    let cluster_size = servers.len() / (masters as usize);
-    let clusters = servers.len() / cluster_size;
+fn wait_for_replicas_to_sync(cluster: &mut RedisSentinelCluster, masters: u16) {
+    let cluster_size = cluster.servers.len() / (masters as usize);
+    let clusters = cluster.servers.len() / cluster_size;
     let replicas = cluster_size - 1;
 
     for cluster_index in 0..clusters {
-        let master_addr = servers[cluster_index * cluster_size].connection_info();
-        let r = wait_for_master_server(|| redis::Client::open(master_addr.clone()), Some(cluster));
-        if r.is_err() {
+        let master = &mut cluster.servers[cluster_index * cluster_size];
+        if let Err(err) = wait_for_role(master, MASTER_ROLE_TIMEOUT, is_master_role) {
             cluster.log_sentinel_state_via_cli(&format!("master{cluster_index}"));
-            panic!("failed waiting for master to be ready");
+            panic!("failed waiting for master to be ready: {err}");
         }
 
         for replica_index in 0..replicas {
-            let replica_addr =
-                servers[(cluster_index * cluster_size) + 1 + replica_index].connection_info();
-            let r = wait_for_replica(|| redis::Client::open(replica_addr.clone()), Some(cluster));
-            if r.is_err() {
+            let replica = &mut cluster.servers[(cluster_index * cluster_size) + 1 + replica_index];
+            if let Err(err) =
+                wait_for_role(replica, REPLICA_SYNC_TIMEOUT, is_connected_replica_role)
+            {
                 cluster.log_sentinel_state_via_cli(&format!("master{cluster_index}"));
-                panic!("failed waiting for replica to be ready and in sync");
+                panic!("failed waiting for replica to be ready and in sync: {err}");
             }
         }
     }
@@ -371,8 +408,11 @@ fn wait_for_sentinels_to_discover_replicas(
     const TIMEOUT: Duration = Duration::from_secs(15);
 
     for sentinel in &cluster.sentinel_servers {
-        let mut conn = connect_with_retries(sentinel)
-            .unwrap_or_else(|| panic!("failed to connect to sentinel {}", sentinel.addr));
+        // The sentinels already accepted connections in `reduce_sentinel_info_period`.
+        let mut conn = Client::open(sentinel.connection_info())
+            .unwrap()
+            .get_connection()
+            .unwrap_or_else(|err| panic!("failed to connect to sentinel {}: {err}", sentinel.addr));
 
         for master_index in 0..masters {
             let master_name = format!("master{master_index}");
@@ -543,16 +583,16 @@ impl RedisSentinelCluster {
             folders.push(tempdir);
         }
 
-        reduce_sentinel_info_period(&sentinel_servers);
+        reduce_sentinel_info_period(&mut sentinel_servers);
 
-        let cluster = Self {
+        let mut cluster = Self {
             servers,
             sentinel_servers,
             folders,
         };
 
         // Wait for replicas to sync so that the sentinels discover them on the first try
-        wait_for_replicas_to_sync(&cluster, masters);
+        wait_for_replicas_to_sync(&mut cluster, masters);
         wait_for_sentinels_to_discover_replicas(&cluster, masters, replicas_per_master);
 
         cluster
@@ -575,5 +615,48 @@ impl RedisSentinelCluster {
 impl Drop for RedisSentinelCluster {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn sentinel_startup_reports_an_exited_child() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(config.path(), "redis-rs-invalid-startup-test-directive\n").unwrap();
+        let mut sentinel = RedisServerBuilder::new()
+            .server_type(crate::server::ServerType::Tcp)
+            .config(config.path().to_owned())
+            .refine_and_build(|cmd| {
+                cmd.arg("--sentinel");
+            });
+
+        let started = std::time::Instant::now();
+        let err = connect_with_retries(&mut sentinel).err().unwrap();
+
+        // Running into the timeout would take at least CONNECT_TIMEOUT.
+        assert!(
+            started.elapsed() < CONNECT_TIMEOUT,
+            "waited {:?} for a sentinel that had already exited",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("Redis process exited before it was ready"),
+            "{err}"
+        );
+        assert!(
+            err.contains("redis-rs-invalid-startup-test-directive"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sentinel_startup_still_discovers_its_replica() {
+        // Construction verifies that the replica is connected and Sentinel
+        // discovered it, beyond merely opening the process's port.
+        let _cluster =
+            RedisSentinelCluster::new_with_server_type(1, 1, 1, crate::server::ServerType::Tcp);
     }
 }

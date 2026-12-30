@@ -665,7 +665,7 @@ impl Value {
     }
 
     /// Returns the first server error in the value, including in nested values.
-    fn first_error(&self) -> Option<&ServerError> {
+    pub(crate) fn first_error(&self) -> Option<&ServerError> {
         fn in_pairs(pairs: &[(Value, Value)]) -> Option<&ServerError> {
             pairs
                 .iter()
@@ -681,7 +681,15 @@ impl Value {
                 data.first_error().or_else(|| in_pairs(attributes))
             }
             Self::ServerError(err) => Some(err),
-            _ => None,
+            Self::Nil
+            | Self::Int(_)
+            | Self::BulkString(_)
+            | Self::SimpleString(_)
+            | Self::Okay
+            | Self::Double(_)
+            | Self::Boolean(_)
+            | Self::VerbatimString { .. }
+            | Self::BigNumber(_) => None,
         }
     }
 
@@ -1456,13 +1464,17 @@ ryu_based_to_redis_impl!(f64, NumericBehavior::NumberIsFloat);
     feature = "num-bigint"
 ))]
 macro_rules! bignum_to_redis_impl {
-    ($t:ty) => {
+    ($t:ty, $numeric:expr) => {
         impl ToRedisArgs for $t {
             fn write_redis_args<W>(&self, out: &mut W)
             where
                 W: ?Sized + RedisWrite,
             {
                 out.write_arg(&self.to_string().into_bytes())
+            }
+
+            fn describe_numeric_behavior(&self) -> NumericBehavior {
+                $numeric
             }
         }
 
@@ -1471,13 +1483,13 @@ macro_rules! bignum_to_redis_impl {
 }
 
 #[cfg(feature = "rust_decimal")]
-bignum_to_redis_impl!(rust_decimal::Decimal);
+bignum_to_redis_impl!(rust_decimal::Decimal, NumericBehavior::NumberIsFloat);
 #[cfg(feature = "bigdecimal")]
-bignum_to_redis_impl!(bigdecimal::BigDecimal);
+bignum_to_redis_impl!(bigdecimal::BigDecimal, NumericBehavior::NumberIsFloat);
 #[cfg(feature = "num-bigint")]
-bignum_to_redis_impl!(num_bigint::BigInt);
+bignum_to_redis_impl!(num_bigint::BigInt, NumericBehavior::NumberIsInteger);
 #[cfg(feature = "num-bigint")]
-bignum_to_redis_impl!(num_bigint::BigUint);
+bignum_to_redis_impl!(num_bigint::BigUint, NumericBehavior::NumberIsInteger);
 
 impl ToRedisArgs for bool {
     fn write_redis_args<W>(&self, out: &mut W)
@@ -2959,19 +2971,23 @@ impl ToRedisArgs for ExpireOption {
             Self::XX => out.write_arg(b"XX"),
             Self::GT => out.write_arg(b"GT"),
             Self::LT => out.write_arg(b"LT"),
-            _ => {}
+            Self::NONE => {}
         }
     }
 
     #[inline]
     fn num_of_args(&self) -> usize {
-        1
+        match self {
+            // `NONE` writes no argument at all.
+            Self::NONE => 0,
+            Self::NX | Self::XX | Self::GT | Self::LT => 1,
+        }
     }
 
     #[inline]
     fn args_size(&self) -> usize {
         match self {
-            Self::NONE => b"NONE".len(),
+            Self::NONE => 0,
             Self::NX | Self::XX | Self::GT | Self::LT => 2,
         }
     }
@@ -3217,7 +3233,7 @@ impl PartialEq<usize> for IntegerReplyOrNoOp {
     fn eq(&self, other: &usize) -> bool {
         match self {
             Self::IntegerReply(s) => *s == *other,
-            _ => false,
+            Self::NotExists | Self::ExistsButNotRelevant => false,
         }
     }
 }
@@ -3236,7 +3252,7 @@ impl PartialEq<u32> for IntegerReplyOrNoOp {
     fn eq(&self, other: &u32) -> bool {
         match self {
             Self::IntegerReply(s) => *s as u32 == *other,
-            _ => false,
+            Self::NotExists | Self::ExistsButNotRelevant => false,
         }
     }
 }

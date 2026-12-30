@@ -640,7 +640,11 @@ where
             Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
                 addr_for_slot(route)
             }
-            _ => fail!(UNROUTABLE_ERROR),
+            Some(
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress { .. })
+                | RoutingInfo::MultiNode(_),
+            )
+            | None => fail!(UNROUTABLE_ERROR),
         }
     }
 
@@ -857,7 +861,9 @@ where
                             results, &vec, &pattern,
                         )
                     }
-                    _ => crate::cluster_routing::combine_array_results(results),
+                    MultipleNodeRoutingInfo::AllNodes | MultipleNodeRoutingInfo::AllMasters => {
+                        crate::cluster_routing::combine_array_results(results)
+                    }
                 }
             }
             ResponsePolicy::Special => {

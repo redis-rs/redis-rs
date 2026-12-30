@@ -7,7 +7,7 @@ use rustls::pki_types::pem::PemObject;
 #[cfg(feature = "tls-rustls")]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use crate::connection::TlsConnParams;
+use crate::connection::{TlsBuilderOptions, TlsConnParams};
 use crate::types::redacted_if_set;
 use crate::{Client, ConnectionAddr, ConnectionInfo, ErrorKind, RedisError, RedisResult};
 
@@ -176,7 +176,7 @@ pub(crate) fn retrieve_tls_certificates(
         None
     };
 
-    Ok(TlsConnParams {
+    Ok(TlsConnParams::from(TlsBuilderOptions {
         client_tls_params,
         root_cert_store,
         // Populated as well as the rustls fields, for a build in which another runtime selects
@@ -187,19 +187,18 @@ pub(crate) fn retrieve_tls_certificates(
             all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
         ))]
         native_tls_params: parse_native_tls_params(certificates)?,
-        #[cfg(any(feature = "tls-rustls-insecure", feature = "tls-native-tls"))]
-        danger_accept_invalid_hostnames: false,
-    })
+        ..Default::default()
+    }))
 }
 
 #[cfg(all(feature = "tls-native-tls", not(feature = "tls-rustls")))]
 pub(crate) fn retrieve_tls_certificates(
     certificates: &TlsCertificates,
 ) -> RedisResult<TlsConnParams> {
-    Ok(TlsConnParams {
+    Ok(TlsConnParams::from(TlsBuilderOptions {
         native_tls_params: parse_native_tls_params(certificates)?,
-        danger_accept_invalid_hostnames: false,
-    })
+        ..Default::default()
+    }))
 }
 
 /// Certificates and keys in the form the `native-tls` backends consume them.

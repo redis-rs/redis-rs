@@ -35,12 +35,16 @@ pub enum ServerErrorKind {
     NoSub,
     /// Attempted to use a command without ACL permission.
     NoPerm,
+    /// `SELECT` named a database index that the server does not have.
+    ///
+    /// The server reports this as an `ERR` error, so [`ServerError::code`] returns `"ERR"`.
+    DbIndexOutOfRange,
 }
 
 impl ServerErrorKind {
     pub(crate) fn code(self) -> &'static str {
         match self {
-            Self::ResponseError => "ERR",
+            Self::ResponseError | Self::DbIndexOutOfRange => "ERR",
             Self::ExecAbort => "EXECABORT",
             Self::BusyLoading => "LOADING",
             Self::NoScript => "NOSCRIPT",
@@ -76,7 +80,8 @@ impl ServerErrorKind {
             | Self::CrossSlot
             | Self::NotBusy
             | Self::NoSub
-            | Self::NoPerm => RetryMethod::NoRetry,
+            | Self::NoPerm
+            | Self::DbIndexOutOfRange => RetryMethod::NoRetry,
         }
     }
 }

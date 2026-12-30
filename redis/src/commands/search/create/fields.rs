@@ -67,6 +67,13 @@ impl ToRedisArgs for Sortable {
             }
         }
     }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::Yes => 1,
+            Self::Unf => 2,
+        }
+    }
 }
 
 /// Declaring a text attribute as PHONETIC will perform phonetic matching on it in searches by default.

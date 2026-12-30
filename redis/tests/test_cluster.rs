@@ -357,7 +357,8 @@ mod cluster {
             .arg("foo")
             .arg(42)
             .ignore()
-            .cmd(" SCRIPT kill ")
+            .cmd("SCRIPT")
+            .arg("kill")
             .exec(&mut con)
             .unwrap_err();
 

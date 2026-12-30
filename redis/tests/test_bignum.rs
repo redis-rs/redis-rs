@@ -47,6 +47,10 @@ fn test_rust_decimal() {
 
     let v = rust_decimal::Decimal::from_redis_value_ref(&Value::Double(0.1));
     assert_eq!(v, Ok(rust_decimal::Decimal::from_str("0.1").unwrap()));
+    assert_eq!(
+        v.unwrap().describe_numeric_behavior(),
+        redis::NumericBehavior::NumberIsFloat
+    );
 }
 
 #[test]
@@ -56,6 +60,10 @@ fn test_bigdecimal() {
 
     let v = bigdecimal::BigDecimal::from_redis_value_ref(&Value::Double(0.1));
     assert_eq!(v, Ok(bigdecimal::BigDecimal::from_str("0.1").unwrap()));
+    assert_eq!(
+        v.unwrap().describe_numeric_behavior(),
+        redis::NumericBehavior::NumberIsFloat
+    );
 }
 
 #[test]

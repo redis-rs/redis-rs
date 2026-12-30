@@ -174,6 +174,19 @@ fn port_in_use(addr: &str) -> bool {
     socket.connect(&socket_addr.into()).is_ok()
 }
 
+fn wait_for_node_port(server: &mut RedisServer) -> Result<(), String> {
+    let addr = server.addr.to_string();
+    server.wait_until_ready(
+        Duration::from_secs(10),
+        || {
+            port_in_use(&addr)
+                .then_some(())
+                .ok_or("node port is not listening")
+        },
+        |_| Some(Duration::from_millis(50)),
+    )
+}
+
 /// A mock Redis Cluster for testing.
 ///
 /// `RedisCluster` spawns multiple `RedisServer` instances and configures them as a cluster.
@@ -307,40 +320,11 @@ impl RedisCluster {
                 })
         };
 
-        let verify_server = |server: &mut RedisServer| {
-            if server.is_alive() {
-                // wait for 10 seconds for the server to be available.
-                let max_attempts = 200;
-                let mut cur_attempts = 0;
-                loop {
-                    if !server.is_alive() {
-                        // E.g. it lost the port to another process. Whatever listens
-                        // there now is not our node.
-                        let process_info = server.stop_with_info();
-                        break Err(format!("redis server exited\n{process_info}"));
-                    } else if cur_attempts == max_attempts {
-                        let process_info = server.stop_with_info();
-                        break Err(format!(
-                            "redis server creation failed: Address {} closed.\n{process_info}",
-                            server.addr
-                        ));
-                    } else if port_in_use(&server.addr.to_string()) {
-                        break Ok(());
-                    }
-                    eprintln!("Waiting for redis process to initialize");
-                    sleep(Duration::from_millis(50));
-                    cur_attempts += 1;
-                }
-            } else {
-                let process_info = server.stop_with_info();
-                Err(format!("redis server creation failed\n{process_info}"))
-            }
-        };
-
         let servers = optional_ports
             .into_iter()
             .map(|port_option| {
-                for _ in 0..5 {
+                let mut last_error = String::new();
+                for _ in 0..max_attempts {
                     let port = match port_option {
                         Some(port) => port,
                         None if loads_search => loop {
@@ -365,16 +349,19 @@ impl RedisCluster {
                     let mut server = make_server(port);
                     sleep(Duration::from_millis(50));
 
-                    match verify_server(&mut server) {
+                    match wait_for_node_port(&mut server) {
                         Ok(_) => {
                             let addr = format!("127.0.0.1:{port}");
                             addrs.push(addr);
                             return server;
                         }
-                        Err(err) => eprintln!("{err}"),
+                        Err(err) => {
+                            eprintln!("{err}");
+                            last_error = err;
+                        }
                     }
                 }
-                panic!("Exhausted retries");
+                panic!("Exhausted Redis Cluster node startup retries:\n{last_error}");
             })
             .collect();
 
