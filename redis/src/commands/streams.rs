@@ -397,7 +397,10 @@ impl StreamGroupCreateOptions {
 }
 
 impl ToRedisArgs for StreamGroupCreateOptions {
-    fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
         if self.mkstream {
             out.write_arg(b"MKSTREAM");
         }
@@ -425,7 +428,10 @@ impl StreamGroupSetIdOptions {
 }
 
 impl ToRedisArgs for StreamGroupSetIdOptions {
-    fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
         if let Some(entries_read) = self.entries_read {
             out.write_arg(b"ENTRIESREAD");
             entries_read.write_redis_args(out);
