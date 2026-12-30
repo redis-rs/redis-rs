@@ -615,6 +615,39 @@ impl ToRedisArgs for StreamClaimOptions {
     }
 }
 
+/// Builder options for the [`xpending_options`] command.
+///
+/// [`xpending_options`]: ../trait.Commands.html#method.xpending_options
+#[derive(Default, Debug)]
+pub struct StreamPendingOptions {
+    idle: Option<usize>,
+    consumer: Vec<Vec<u8>>,
+}
+
+impl StreamPendingOptions {
+    /// Only return messages that have been idle for at least this many milliseconds.
+    ///
+    /// Requires Redis 6.2 or later.
+    pub fn idle(mut self, milliseconds: usize) -> Self {
+        self.idle = Some(milliseconds);
+        self
+    }
+
+    /// Only return messages owned by this consumer.
+    pub fn consumer(mut self, consumer: impl ToSingleRedisArg) -> Self {
+        self.consumer = consumer.to_redis_args();
+        self
+    }
+
+    pub(super) fn idle_args(&self) -> Option<(&'static str, usize)> {
+        self.idle.map(|milliseconds| ("IDLE", milliseconds))
+    }
+
+    pub(super) fn consumer_args(&self) -> &[Vec<u8>] {
+        &self.consumer
+    }
+}
+
 /// Argument to `StreamReadOptions`
 /// Represents the Redis `GROUP <groupname> <consumername>` cmd arg.
 /// This option will toggle the cmd from `XREAD` to `XREADGROUP`
@@ -832,14 +865,15 @@ pub struct StreamPendingData {
     pub consumers: Vec<StreamInfoConsumer>,
 }
 
-/// Reply type used with [`xpending_count`] and
-/// [`xpending_consumer_count`] commands.
+/// Reply type used with [`xpending_count`], [`xpending_consumer_count`], and
+/// [`xpending_options`] commands.
 ///
 /// Data returned here have been fetched from the stream without
 /// any acknowledgement.
 ///
 /// [`xpending_count`]: ../trait.Commands.html#method.xpending_count
 /// [`xpending_consumer_count`]: ../trait.Commands.html#method.xpending_consumer_count
+/// [`xpending_options`]: ../trait.Commands.html#method.xpending_options
 ///
 #[non_exhaustive]
 #[derive(Default, Debug, Clone)]

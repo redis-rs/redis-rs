@@ -17,6 +17,8 @@ use std::str;
 use std::thread::sleep;
 use std::time::Duration;
 
+const REDIS_CE_6_2: redis_test::version::Component<'static> = ("redis", (6, 2, 0));
+
 fn xadd(con: &mut Connection) {
     con.xadd("k1", "1000-0", &[("hello", "world"), ("redis", "streams")])
         .unwrap();
@@ -638,6 +640,89 @@ fn test_xautoclaim() {
     assert!(reply.claimed[0].map.is_empty());
     assert_eq!(reply.claimed[1].id, claim_1.id);
     assert!(reply.claimed[1].map.is_empty());
+}
+
+fn setup_xpending_options(con: &mut Connection) {
+    con.xgroup_create_mkstream("stream", "group", "0").unwrap();
+    for id in ["1-0", "2-0"] {
+        con.xadd("stream", id, &[("field", "value")]).unwrap();
+    }
+    let read = con
+        .xread_options(
+            &["stream"],
+            &[">"],
+            &StreamReadOptions::default().group("group", "reader"),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.keys[0].ids.len(), 2);
+
+    let claimed: StreamClaimReply = con
+        .xclaim_options(
+            "stream",
+            "group",
+            "claimer",
+            0,
+            &["1-0"],
+            StreamClaimOptions::default().idle(60 * 60 * 1000),
+        )
+        .unwrap();
+    assert_eq!(claimed.ids[0].id, "1-0");
+}
+
+fn xpending_options_cases() -> [(StreamPendingOptions, &'static [&'static str]); 5] {
+    const MIN_IDLE: usize = 30 * 60 * 1000;
+    [
+        (StreamPendingOptions::default(), &["1-0", "2-0"]),
+        (StreamPendingOptions::default().idle(MIN_IDLE), &["1-0"]),
+        (StreamPendingOptions::default().consumer("reader"), &["2-0"]),
+        (
+            StreamPendingOptions::default()
+                .idle(MIN_IDLE)
+                .consumer("claimer"),
+            &["1-0"],
+        ),
+        (
+            StreamPendingOptions::default()
+                .idle(MIN_IDLE)
+                .consumer("reader"),
+            &[],
+        ),
+    ]
+}
+
+#[test]
+fn test_xpending_options() {
+    let ctx = run_test_if_version_supported!(REDIS_CE_6_2);
+    let mut con = ctx.connection();
+    setup_xpending_options(&mut con);
+
+    for (options, expected) in xpending_options_cases() {
+        let reply = con
+            .xpending_options("stream", "group", "-", "+", 10, &options)
+            .unwrap();
+        let ids: Vec<_> = reply.ids.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, expected, "{options:?}");
+    }
+}
+
+#[cfg(feature = "tokio-comp")]
+#[tokio::test]
+async fn test_xpending_options_async() {
+    use redis::AsyncTypedCommands;
+
+    let ctx = run_test_if_version_supported!(REDIS_CE_6_2);
+    setup_xpending_options(&mut ctx.connection());
+    let mut con = ctx.async_connection().await.unwrap();
+
+    for (options, expected) in xpending_options_cases() {
+        let reply = con
+            .xpending_options("stream", "group", "-", "+", 10, &options)
+            .await
+            .unwrap();
+        let ids: Vec<_> = reply.ids.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, expected, "{options:?}");
+    }
 }
 
 #[test]

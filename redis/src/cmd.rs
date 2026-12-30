@@ -1157,6 +1157,47 @@ mod tests {
         assert_arg_equality(&c1, &c2);
     }
 
+    #[cfg(feature = "streams")]
+    #[test]
+    fn test_stream_xpending_options_args() {
+        use crate::streams::StreamPendingOptions;
+
+        let cases: [(StreamPendingOptions, &[&[u8]]); 4] = [
+            (
+                StreamPendingOptions::default(),
+                &[b"XPENDING", b"k", b"g", b"-", b"+", b"10"],
+            ),
+            (
+                StreamPendingOptions::default().idle(1000),
+                &[b"XPENDING", b"k", b"g", b"IDLE", b"1000", b"-", b"+", b"10"],
+            ),
+            (
+                StreamPendingOptions::default().consumer(b"c\xff"),
+                &[b"XPENDING", b"k", b"g", b"-", b"+", b"10", b"c\xff"],
+            ),
+            (
+                StreamPendingOptions::default().idle(1000).consumer("c"),
+                &[
+                    b"XPENDING",
+                    b"k",
+                    b"g",
+                    b"IDLE",
+                    b"1000",
+                    b"-",
+                    b"+",
+                    b"10",
+                    b"c",
+                ],
+            ),
+        ];
+
+        for (options, expected) in cases {
+            let cmd = Cmd::xpending_options("k", "g", "-", "+", 10, &options);
+            let expected: Vec<_> = expected.iter().copied().map(Arg::Simple).collect();
+            assert_eq!(cmd.args_iter().collect::<Vec<_>>(), expected, "{options:?}");
+        }
+    }
+
     #[test]
     fn test_cmd_packed_command_simple_args() {
         let args: &[&[u8]] = &[b"phone", b"barz"];
