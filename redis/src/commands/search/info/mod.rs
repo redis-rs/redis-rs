@@ -473,20 +473,25 @@ fn split_flags(mut items: Vec<Value>) -> Result<(Value, Vec<String>), ParsingErr
 }
 
 /// Single-word flags follow all the pairs. The list of flag names falls behind the server,
-/// so a key with no value is a flag, and so is an unknown key whose value starts a run of
-/// known flags that ends the array.
+/// so a key with no value is a flag, and so is an unknown key followed by a known flag.
+/// The user picks the names in `identifier` and `attribute`, so their values can look like
+/// flags.
 fn starts_flags(rest: &[Value]) -> bool {
     match rest {
         [] => false,
         [_] => true,
         [key, value, after @ ..] => {
             is_known_flag(key, Some(value))
-                || (is_known_flag(value, after.first())
-                    && after
-                        .iter()
-                        .enumerate()
-                        .all(|(index, item)| is_known_flag(item, after.get(index + 1))))
+                || (!is_name_key(key) && is_known_flag(value, after.first()))
         }
+    }
+}
+
+fn is_name_key(key: &Value) -> bool {
+    match key {
+        Value::SimpleString(text) => text == "identifier" || text == "attribute",
+        Value::BulkString(bytes) => bytes == b"identifier" || bytes == b"attribute",
+        _ => false,
     }
 }
 
@@ -977,6 +982,12 @@ mod tests {
     fn test_unknown_flag_before_a_known_flag_is_a_flag() {
         let attribute = text_attribute(&["NEWFLAG", "SORTABLE"]);
         assert_eq!(attribute.flags, vec!["NEWFLAG", "SORTABLE"]);
+    }
+
+    #[test]
+    fn test_unknown_flags_around_a_known_flag_are_flags() {
+        let attribute = text_attribute(&["NEWFLAG", "SORTABLE", "OTHERFLAG"]);
+        assert_eq!(attribute.flags, vec!["NEWFLAG", "SORTABLE", "OTHERFLAG"]);
     }
 
     #[test]
