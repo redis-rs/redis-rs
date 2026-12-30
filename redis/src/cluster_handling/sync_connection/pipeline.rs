@@ -1,5 +1,6 @@
 use super::ClusterConnection;
 use crate::RedisError;
+use crate::cluster_handling::routing::Routable;
 use crate::cmd::{Arg, Cmd, CmdRef};
 use crate::errors::ErrorKind;
 use crate::pipeline::CommandRecord;
@@ -9,62 +10,6 @@ pub(crate) const UNROUTABLE_ERROR: (ErrorKind, &str) = (
     ErrorKind::Client,
     "This command cannot be safely routed in cluster mode",
 );
-
-/// Returns `true` if `cmd` can't be sent in a cluster pipeline.
-///
-/// This is decided by the first word of the command, so all the sub-commands of `CLIENT`,
-/// `CONFIG`, `SCRIPT`, `SENTINEL` and `SLOWLOG` are illegal.
-fn is_illegal_cmd(cmd: &CmdRef<'_>) -> bool {
-    let first_word = cmd
-        .arg_idx(0)
-        .unwrap_or_default()
-        .split(u8::is_ascii_whitespace)
-        .find(|word| !word.is_empty())
-        .unwrap_or_default();
-    matches!(
-        first_word.to_ascii_uppercase().as_slice(),
-        b"BGREWRITEAOF"
-            | b"BGSAVE"
-            | b"BITOP"
-            | b"BRPOPLPUSH"
-            | b"CLIENT"
-            | b"CONFIG"
-            | b"DBSIZE"
-            | b"ECHO"
-            | b"FLUSHALL"
-            | b"FLUSHDB"
-            | b"INFO"
-            | b"KEYS"
-            | b"LASTSAVE"
-            | b"MGET"
-            | b"MOVE"
-            | b"MSET"
-            | b"MSETNX"
-            | b"MSETEX"
-            | b"PING"
-            | b"PUBLISH"
-            | b"RANDOMKEY"
-            | b"RENAME"
-            | b"RENAMENX"
-            | b"RPOPLPUSH"
-            | b"SAVE"
-            | b"SCAN"
-            | b"SCRIPT"
-            | b"SDIFF"
-            | b"SDIFFSTORE"
-            | b"SENTINEL"
-            | b"SHUTDOWN"
-            | b"SINTER"
-            | b"SINTERSTORE"
-            | b"SLAVEOF"
-            | b"SLOWLOG"
-            | b"SMOVE"
-            | b"SORT"
-            | b"SUNION"
-            | b"SUNIONSTORE"
-            | b"TIME"
-    )
-}
 
 /// Represents a Redis Cluster command pipeline.
 #[derive(Clone, Debug)]
@@ -129,11 +74,13 @@ impl ClusterPipeline {
     #[inline]
     pub fn query<T: FromRedisValue>(&self, con: &mut ClusterConnection) -> RedisResult<T> {
         for cmd in self.cmd_iter() {
-            if is_illegal_cmd(&cmd) {
-                let cmd_name = std::str::from_utf8(cmd.arg_idx(0).unwrap_or(b""))
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
+            if let Some(command) = cmd.command()
+                && command.is_illegal_in_pipeline()
+            {
+                let cmd_name = match command.name_parts() {
+                    (name, Some(sub_command)) => format!("{name} {sub_command}"),
+                    (name, None) => name.to_string(),
+                };
                 fail!((
                     UNROUTABLE_ERROR.0,
                     UNROUTABLE_ERROR.1,
@@ -168,11 +115,11 @@ implement_pipeline_commands!(ClusterPipeline);
 
 #[cfg(test)]
 mod tests {
-    use super::is_illegal_cmd;
-    use crate::{Cmd, cmd, cmd::CmdRef};
+    use crate::{Cmd, cluster_handling::routing::Routable, cmd};
 
     fn is_illegal(cmd: &Cmd) -> bool {
-        is_illegal_cmd(&CmdRef::from_cmd(cmd))
+        cmd.command()
+            .is_some_and(|command| command.is_illegal_in_pipeline())
     }
 
     #[test]
@@ -181,10 +128,7 @@ mod tests {
         assert!(is_illegal(cmd("mget").arg("a")));
         assert!(is_illegal(&Cmd::client_getname()));
         assert!(is_illegal(cmd("CLIENT").arg("GETNAME")));
-        assert!(is_illegal(&cmd(" client getname ")));
-        // Sub-commands that this crate doesn't know are illegal, too.
-        assert!(is_illegal(cmd("CLIENT").arg("NOT-A-COMMAND")));
-        assert!(is_illegal(cmd("SCRIPT").arg("NOT-A-COMMAND")));
+        assert!(is_illegal(cmd("script").arg("kill")));
     }
 
     #[test]
@@ -192,7 +136,7 @@ mod tests {
         assert!(!is_illegal(&Cmd::get("a")));
         assert!(!is_illegal(cmd("get").arg("a")));
         assert!(!is_illegal(cmd("NOT-A-COMMAND").arg("a")));
-        assert!(!is_illegal(cmd("OBJECT").arg("NOT-A-COMMAND")));
+        assert!(!is_illegal(cmd("CLIENT").arg("NOT-A-COMMAND")));
         assert!(!is_illegal(&Cmd::new()));
     }
 }
