@@ -2,11 +2,20 @@
 
 use assert_approx_eq::assert_approx_eq;
 
-use redis::geo::{Coord, RadiusOptions, RadiusOrder, RadiusSearchResult, Unit};
+use redis::geo::{
+    Coord, GeoSearchBy, GeoSearchFrom, GeoSearchOptions, RadiusOptions, RadiusOrder,
+    RadiusSearchResult, Unit,
+};
 use redis::{RedisResult, TypedCommands};
-use redis_test::TestContext;
+use redis_test::{TestContext, run_test_if_version_supported};
 
 mod support;
+
+#[cfg(feature = "aio")]
+use support::{RuntimeType, block_on_all};
+
+/// The first version with `GEOSEARCH`.
+const GEOSEARCH_VERSION: (&str, (u32, u32, u32)) = ("redis", (6, 2, 0));
 
 const PALERMO: (&str, &str, &str) = ("13.361389", "38.115556", "Palermo");
 const CATANIA: (&str, &str, &str) = ("15.087269", "37.502669", "Catania");
@@ -250,4 +259,123 @@ fn test_georadius_by_member() {
     assert_approx_eq!(result[1].coord.as_ref().unwrap().latitude, 38.11556, 0.0001);
     assert_approx_eq!(result[1].dist.unwrap(), 90.9778, 0.001);
     assert_eq!(result[1].hash, Some(3479099956230698));
+}
+
+#[test]
+fn test_geo_search_shapes() {
+    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let mut con = ctx.connection();
+    assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA]), Ok(2));
+
+    let mut search = |by| {
+        con.geo_search(
+            "my_gis",
+            GeoSearchFrom::lon_lat(15.0, 37.0),
+            by,
+            GeoSearchOptions::default(),
+        )
+        .unwrap()
+    };
+
+    let circle = search(GeoSearchBy::radius(200.0, Unit::Kilometers));
+    assert_eq!(circle.len(), 2);
+    assert!(circle.iter().any(|result| result.name == PALERMO.2));
+
+    // Palermo is about 124 km north of the center, outside the box's 100 km half-height.
+    let rectangle = search(GeoSearchBy::rectangle(200.0, 200.0, Unit::Kilometers));
+    assert_eq!(rectangle.len(), 1);
+    assert_eq!(rectangle[0].name, CATANIA.2);
+}
+
+#[test]
+fn test_geo_search_options() {
+    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let mut con = ctx.connection();
+    assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA]), Ok(2));
+
+    let mut search = |options| {
+        con.geo_search(
+            "my_gis",
+            GeoSearchFrom::lon_lat(15.0, 37.0),
+            GeoSearchBy::radius(200.0, Unit::Kilometers),
+            options,
+        )
+        .unwrap()
+    };
+
+    let results = search(
+        GeoSearchOptions::default()
+            .order(RadiusOrder::Asc)
+            .with_coord()
+            .with_dist()
+            .with_hash(),
+    );
+    assert_eq!(results.len(), 2);
+    for (result, (member, distance, hash)) in results.iter().zip([
+        (CATANIA, 56.4413, 3_479_447_370_796_909),
+        (PALERMO, 190.4424, 3_479_099_956_230_698),
+    ]) {
+        assert_eq!(result.name, member.2);
+        let coord = result.coord.as_ref().unwrap();
+        assert_approx_eq!(coord.longitude, member.0.parse::<f64>().unwrap(), 0.0001);
+        assert_approx_eq!(coord.latitude, member.1.parse::<f64>().unwrap(), 0.0001);
+        assert_approx_eq!(result.dist.unwrap(), distance, 0.001);
+        assert_eq!(result.hash, Some(hash));
+    }
+
+    let farthest = search(
+        GeoSearchOptions::default()
+            .order(RadiusOrder::Desc)
+            .limit(1),
+    );
+    assert_eq!(farthest.len(), 1);
+    assert_eq!(farthest[0].name, PALERMO.2);
+
+    let any = search(GeoSearchOptions::default().limit_any(1));
+    assert_eq!(any.len(), 1);
+    assert!([CATANIA.2, PALERMO.2].contains(&any[0].name.as_str()));
+}
+
+#[test]
+fn test_geo_search_from_member() {
+    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let mut con = ctx.connection();
+    assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA, AGRIGENTO]), Ok(3));
+
+    let mut search = |member| {
+        con.geo_search(
+            "my_gis",
+            GeoSearchFrom::member(member),
+            GeoSearchBy::radius(100.0, Unit::Kilometers),
+            GeoSearchOptions::default().order(RadiusOrder::Asc),
+        )
+    };
+
+    let results = search(AGRIGENTO.2).unwrap();
+    let names: Vec<_> = results.iter().map(|result| result.name.as_str()).collect();
+    assert_eq!(names, [AGRIGENTO.2, PALERMO.2]);
+    search("missing").unwrap_err();
+}
+
+#[cfg(feature = "aio")]
+#[test_macros::async_test]
+async fn test_geo_search_async() {
+    use redis::AsyncTypedCommands;
+
+    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let mut con = ctx.async_connection().await.unwrap();
+    assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA]).await, Ok(2));
+
+    let results = con
+        .geo_search(
+            "my_gis",
+            GeoSearchFrom::lon_lat(15.0, 37.0),
+            GeoSearchBy::radius(100.0, Unit::Kilometers),
+            GeoSearchOptions::default().with_dist(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].name, CATANIA.2);
+    assert_approx_eq!(results[0].dist.unwrap(), 56.4413, 0.001);
 }
