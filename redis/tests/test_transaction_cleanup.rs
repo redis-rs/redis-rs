@@ -49,6 +49,20 @@ fn transaction_preserves_callback_error_if_unwatch_fails() {
 }
 
 #[test]
+fn transaction_returns_the_result_if_unwatch_fails() {
+    let mut connection = MockRedisConnection::new([
+        MockCmd::new(cmd("WATCH").arg("key"), Ok(Value::Okay)),
+        MockCmd::new(
+            cmd("UNWATCH"),
+            Err::<Value, _>(RedisError::from((ErrorKind::Client, "cleanup failed"))),
+        ),
+    ]);
+    let result = transaction(&mut connection, &["key"], |_, _| Ok(Some(1)));
+    assert_eq!(result.unwrap(), 1);
+    assert!(connection.is_empty());
+}
+
+#[test]
 fn callback_error_does_not_abort_the_next_transaction() {
     let context = redis_test::TestContext::default();
     let mut connection = context.connection();

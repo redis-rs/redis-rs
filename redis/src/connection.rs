@@ -2599,10 +2599,8 @@ pub fn transaction<
         let mut p = pipe();
         let response = func(con, p.atomic());
         // Clear watches even when the callback did not execute the pipeline.
-        let unwatch_result = cmd("UNWATCH").exec(con);
-        let response = response?;
-        unwatch_result?;
-        if let Some(response) = response {
+        let _ = cmd("UNWATCH").exec(con);
+        if let Some(response) = response? {
             return Ok(response);
         }
     }
