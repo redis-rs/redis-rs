@@ -1251,6 +1251,7 @@ mod tests_routing {
             cmd("CLIENT").arg("TRACKING").arg("ON"),
             cmd("TFUNCTION").arg("LIST").arg("lib"),
             cmd("TFCALL").arg("lib.fn").arg("1").arg("key"),
+            cmd("FT.INFO").arg("idx"),
         ] {
             assert_eq!(
                 RoutingInfo::for_routable(command),
