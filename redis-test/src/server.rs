@@ -233,13 +233,12 @@ pub struct RedisServer {
 
 impl Drop for RedisServer {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            if let Some(mut writer) = self.panicking_drop_info_output.writer() {
-                writeln!(writer, "{}", self.stop_with_info()).unwrap();
-            }
-        } else {
-            self.stop();
+        if std::thread::panicking()
+            && let Some(mut writer) = self.panicking_drop_info_output.writer()
+        {
+            writeln!(writer, "{}", self.stop_with_info()).unwrap();
         }
+        self.stop();
     }
 }
 
