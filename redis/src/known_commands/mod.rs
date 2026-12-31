@@ -295,7 +295,7 @@ known_commands! {
     FtDropindex => "FT.DROPINDEX": Write, Keyless(RandomPrimary);
     FtExplain => "FT.EXPLAIN": ReadOnly, Keyless(PinnedByFirstArgument);
     FtExplaincli => "FT.EXPLAINCLI": ReadOnly, Keyless(PinnedByFirstArgument);
-    FtInfo => "FT.INFO": ReadOnly, Keyless(PinnedByFirstArgument);
+    FtInfo => "FT.INFO": ReadOnly, Keyless(Random);
     FtProfile => "FT.PROFILE": ReadOnly, Keyless(PinnedByFirstArgument);
     FtSearch => "FT.SEARCH": ReadOnly, Keyless(PinnedByFirstArgument);
     FtSynupdate => "FT.SYNUPDATE": Write, Keyless(RandomPrimary);

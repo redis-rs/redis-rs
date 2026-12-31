@@ -5,7 +5,7 @@ use crate::connection::{Connection, ConnectionLike, Msg, RedisConnectionInfo};
 use crate::known_commands::KnownCommand;
 use crate::pipeline::Pipeline;
 #[cfg(feature = "search")]
-use crate::search::{CreateOptions, SearchSchema};
+use crate::search::{CreateOptions, InfoReply, SearchSchema};
 use crate::types::{
     ExistenceCheck, ExpireOption, Expiry, FieldExistenceCheck, FromRedisValue, IncrexResult,
     IntegerReplyOrNoOp, NumericBehavior, RedisResult, RedisWrite, SetExpiry, ToRedisArgs,
@@ -2745,6 +2745,33 @@ implement_commands! {
         schema: &SearchSchema
     ) -> (String) {
         ready_cmd!(KnownCommand::FtCreate, index_name, options, "SCHEMA", schema).take()
+    }
+
+    /// Get information about a search index: its definition, its attributes and its statistics.
+    ///
+    /// ```text
+    /// FT.INFO index
+    /// ```
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use redis::{Commands, search::InfoReply};
+    ///
+    /// # fn example() -> redis::RedisResult<()> {
+    /// # let client = redis::Client::open("redis://127.0.0.1/")?;
+    /// # let mut con = client.get_connection()?;
+    /// let info: InfoReply = con.ft_info("products")?;
+    /// println!("{} has {} documents", info.index_name, info.num_docs);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [Redis Docs](https://redis.io/commands/ft.info)
+    #[cfg(feature = "search")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
+    fn ft_info<K: ToSingleRedisArg>(index_name: K) -> (InfoReply) {
+        ready_cmd!(KnownCommand::FtInfo, index_name).take()
     }
 
     // script commands

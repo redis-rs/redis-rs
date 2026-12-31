@@ -1067,6 +1067,138 @@ fn test_module_search_ft_create_schema_geoshape_field() {
     run_ft_create_schema_geoshape_field(&mut ctx.connection(), |_| {});
 }
 
+// FT.INFO
+
+fn run_ft_info<C, F>(con: &mut C, is_valkey: bool, mut on_created: F)
+where
+    C: redis::ConnectionLike,
+    F: FnMut(&str),
+{
+    let index_name = "info_index";
+    let options = CreateOptions::new()
+        .on(IndexDataType::Hash)
+        .prefix("info:")
+        .no_offsets()
+        .stopword("foo")
+        .stopword("bar");
+    let schema = schema! {
+        TEXT_FIELD_NAME => SchemaTextField::new().sortable(Sortable::Yes),
+        TAG_FIELD_NAME => SchemaTagField::new().separator(';').case_sensitive(true),
+        NUMERIC_FIELD_NAME => SchemaNumericField::new(),
+        VECTOR_FIELD_NAME => VectorField::hnsw(VectorType::Float32, 4, DistanceMetric::Cosine).m(8).build(),
+    };
+    assert_eq!(
+        con.ft_create(index_name, &options, &schema),
+        Ok("OK".to_string())
+    );
+    on_created(index_name);
+
+    let info: InfoReply = con.ft_info(index_name).unwrap();
+    assert_eq!(info.index_name, index_name);
+    assert_eq!(info.index_definition.key_type, "HASH");
+    assert_eq!(info.index_definition.prefixes, vec!["info:"]);
+    assert_eq!(info.num_docs, 0);
+    assert!(
+        info.index_options
+            .iter()
+            .any(|option| option == "NOOFFSETS")
+    );
+    let mut stopwords = info.stopwords_list.unwrap();
+    stopwords.sort();
+    assert_eq!(stopwords, vec!["bar", "foo"]);
+
+    let mut attributes: Vec<(&str, &str, &str)> = info
+        .attributes
+        .iter()
+        .map(|attribute| {
+            (
+                attribute.identifier.as_str(),
+                attribute.attribute.as_str(),
+                attribute.field_type.as_str(),
+            )
+        })
+        .collect();
+    attributes.sort();
+    assert_eq!(
+        attributes,
+        vec![
+            (TAG_FIELD_NAME, TAG_FIELD_NAME, "TAG"),
+            (VECTOR_FIELD_NAME, VECTOR_FIELD_NAME, "VECTOR"),
+            (NUMERIC_FIELD_NAME, NUMERIC_FIELD_NAME, "NUMERIC"),
+            (TEXT_FIELD_NAME, TEXT_FIELD_NAME, "TEXT"),
+        ]
+    );
+
+    let vector = info
+        .attributes
+        .iter()
+        .find(|attribute| attribute.attribute == VECTOR_FIELD_NAME)
+        .and_then(|attribute| attribute.vector.as_ref())
+        .unwrap();
+    assert_eq!(vector.algorithm.as_deref(), Some("HNSW"));
+    assert_eq!(vector.data_type.as_deref(), Some("FLOAT32"));
+    assert_eq!(vector.dim, Some(4));
+    assert_eq!(vector.distance_metric.as_deref(), Some("COSINE"));
+    assert_eq!(vector.m, Some(8));
+
+    let tag = info
+        .attributes
+        .iter()
+        .find(|attribute| attribute.attribute == TAG_FIELD_NAME)
+        .unwrap();
+    assert_eq!(tag.separator.as_deref(), Some(";"));
+    assert!(tag.flags.iter().any(|flag| flag == "CASESENSITIVE"));
+
+    // valkey-search before 1.3 does not report SORTABLE.
+    if !is_valkey {
+        let text = info
+            .attributes
+            .iter()
+            .find(|attribute| attribute.attribute == TEXT_FIELD_NAME)
+            .unwrap();
+        assert_eq!(text.flags, vec!["SORTABLE"]);
+    }
+}
+
+#[test]
+fn test_module_search_ft_info() {
+    let ctx = run_test_if_version_supported!(
+        &[REDIS_SEARCH_8_0, VALKEY_SEARCH_ANY][..],
+        &[Module::Search]
+    );
+    let is_valkey = ctx.supports(VALKEY_SEARCH_ANY);
+    run_ft_info(&mut ctx.connection(), is_valkey, |_| {});
+}
+
+fn run_ft_info_of_a_missing_index<C: redis::ConnectionLike>(con: &mut C) {
+    let error = con.ft_info::<_, InfoReply>("missing_index").unwrap_err();
+    let server_error = redis::ServerError::try_from(error).unwrap();
+    let message = format!(
+        "{} {}",
+        server_error.code(),
+        server_error.details().unwrap_or_default()
+    );
+    // Each server, and older Redis versions, word the error differently.
+    assert!(
+        [
+            "missing_index: no such index",
+            "SEARCH_INDEX_NOT_FOUND Index not found: missing_index",
+            "Index with name 'missing_index' not found in database 0",
+        ]
+        .contains(&message.as_str()),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn test_module_search_ft_info_of_a_missing_index() {
+    let ctx = run_test_if_version_supported!(
+        &[REDIS_SEARCH_8_0, VALKEY_SEARCH_ANY][..],
+        &[Module::Search]
+    );
+    run_ft_info_of_a_missing_index(&mut ctx.connection());
+}
+
 #[cfg(feature = "cluster")]
 mod cluster {
     use super::*;
@@ -1244,5 +1376,25 @@ mod cluster {
             .exec_async(&mut con)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn test_module_search_ft_info() {
+        let ctx = setup_cluster_with_search_module();
+        skip_if_context_does_not_support!(ctx, &[REDIS_SEARCH_8_0, VALKEY_SEARCH_ANY][..]);
+        let is_valkey = ctx.supports(VALKEY_SEARCH_ANY);
+        let mut primaries = PrimaryConnections::from_cluster(&ctx);
+        run_ft_info(&mut ctx.connection(), is_valkey, |name| {
+            primaries.assert_index_propagated(name);
+        });
+    }
+
+    #[test]
+    fn test_module_search_ft_info_of_a_missing_index() {
+        let ctx = setup_cluster_with_search_module();
+        skip_if_context_does_not_support!(ctx, &[REDIS_SEARCH_8_0, VALKEY_SEARCH_ANY][..]);
+        // Wait until Search is ready on every primary, so the error comes from a ready node.
+        PrimaryConnections::from_cluster(&ctx);
+        run_ft_info_of_a_missing_index(&mut ctx.connection());
     }
 }
