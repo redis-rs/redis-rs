@@ -509,7 +509,6 @@ async fn test_cache_pipeline_script_then_read(atomic: bool) {
 
 #[async_test]
 async fn test_cache_pipeline_client_caching() {
-    // CLIENT CACHING is a Redis command; Valkey rejects it.
     let ctx = run_test_if_version_supported!(REDIS_CE_7_2);
     if !ctx.protocol.supports_resp3() {
         return;
@@ -531,12 +530,14 @@ async fn test_cache_pipeline_client_caching() {
     assert_hit!(&con, 0);
     assert_miss!(&con, 1);
 
-    // CLIENT CACHING NO applies to the next command, so that read goes to the
+    // CLIENT CACHING applies to the next command, so that read goes to the
     // server. It does not drop the cache, so the read after it still hits.
+    // YES is the form valid with the OPTIN tracking this connection uses;
+    // NO is only valid in OPTOUT mode and the server rejects it here.
     let (foo_val,): (i32,) = redis::pipe()
         .cmd("CLIENT")
         .arg("CACHING")
-        .arg("NO")
+        .arg("YES")
         .ignore()
         .cmd("GET")
         .set_cache_config(CommandCacheConfig::new().set_enable_cache(true))
