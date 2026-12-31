@@ -2597,17 +2597,11 @@ pub fn transaction<
     loop {
         cmd("WATCH").arg(keys).exec(con)?;
         let mut p = pipe();
-        let response: Option<T> = func(con, p.atomic())?;
-        match response {
-            None => {
-                continue;
-            }
-            Some(response) => {
-                // make sure no watch is left in the connection, even if
-                // someone forgot to use the pipeline.
-                cmd("UNWATCH").exec(con)?;
-                return Ok(response);
-            }
+        let response = func(con, p.atomic());
+        // Clear watches even when the callback did not execute the pipeline.
+        let _ = cmd("UNWATCH").exec(con);
+        if let Some(response) = response? {
+            return Ok(response);
         }
     }
 }

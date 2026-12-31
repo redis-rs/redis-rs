@@ -133,7 +133,7 @@ impl<'a> CmdRef<'a> {
     }
 
     /// Creates a view borrowing from a standalone [`Cmd`].
-    #[cfg(any(feature = "cache-aio", all(feature = "cluster", test)))]
+    #[cfg(feature = "cache-aio")]
     pub(crate) fn from_cmd(cmd: &'a Cmd) -> Self {
         CmdRef {
             data: &cmd.data,
