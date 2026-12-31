@@ -631,6 +631,7 @@ let primary = sentinel.get_async_connection().await.unwrap();
 //!
 
 #![deny(non_camel_case_types)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, warn(rustdoc::broken_intra_doc_links))]
 // When on docs.rs we want to show tuple variadics in the docs.
@@ -859,6 +860,9 @@ pub mod auth;
 #[cfg_attr(docsrs, doc(cfg(feature = "token-based-authentication")))]
 pub mod auth_management;
 
+#[cfg(feature = "bytes")]
+#[allow(unsafe_code)]
+mod bufmut_guard;
 mod client;
 mod cmd;
 mod commands;
