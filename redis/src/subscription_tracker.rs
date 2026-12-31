@@ -167,16 +167,17 @@ impl SubscriptionTracker {
     #[cfg(any(feature = "connection-manager", test))]
     pub(crate) fn get_subscription_pipeline(&self) -> Pipeline {
         let mut pipeline = crate::pipe();
-        append_subscription_command(
+        append_subscription_commands(
             &mut pipeline,
             "SUBSCRIBE",
             self.subscriptions.iter().map(Vec::as_slice),
         );
-        append_shard_subscription_commands(
+        append_subscription_commands(
             &mut pipeline,
+            "SSUBSCRIBE",
             self.s_subscriptions.iter().map(Vec::as_slice),
         );
-        append_subscription_command(
+        append_subscription_commands(
             &mut pipeline,
             "PSUBSCRIBE",
             self.p_subscriptions.iter().map(Vec::as_slice),
@@ -218,9 +219,9 @@ impl SubscriptionTracker {
         }
 
         let mut pipeline = crate::pipe();
-        append_subscription_command(&mut pipeline, "SUBSCRIBE", channels);
-        append_shard_subscription_commands(&mut pipeline, shard_channels);
-        append_subscription_command(&mut pipeline, "PSUBSCRIBE", patterns);
+        append_subscription_commands(&mut pipeline, "SUBSCRIBE", channels);
+        append_subscription_commands(&mut pipeline, "SSUBSCRIBE", shard_channels);
+        append_subscription_commands(&mut pipeline, "PSUBSCRIBE", patterns);
         pipeline
     }
 
@@ -257,41 +258,26 @@ impl SubscriptionTracker {
             .into_iter()
             .map(|(owner, [channels, shard_channels, patterns])| {
                 let mut pipeline = crate::pipe();
-                append_subscription_command(&mut pipeline, "SUBSCRIBE", channels);
-                append_shard_subscription_commands(&mut pipeline, shard_channels);
-                append_subscription_command(&mut pipeline, "PSUBSCRIBE", patterns);
+                append_subscription_commands(&mut pipeline, "SUBSCRIBE", channels);
+                append_subscription_commands(&mut pipeline, "SSUBSCRIBE", shard_channels);
+                append_subscription_commands(&mut pipeline, "PSUBSCRIBE", patterns);
                 (owner, pipeline)
             })
             .collect()
     }
 }
 
+/// Appends one command for each subscription. The server confirms a command once per argument, while
+/// a pipeline expects a single reply for each command. Also, a cluster refuses an `SSUBSCRIBE` whose
+/// channels hash to different slots with `CROSSSLOT`, and a node's shard channels usually do.
 #[cfg(any(feature = "connection-manager", feature = "cluster-async", test))]
-fn append_subscription_command<'a>(
+fn append_subscription_commands<'a>(
     pipeline: &mut Pipeline,
     command: &str,
     subscriptions: impl IntoIterator<Item = &'a [u8]>,
 ) {
-    let mut subscriptions = subscriptions.into_iter().peekable();
-    if subscriptions.peek().is_none() {
-        return;
-    }
-
-    let cmd = pipeline.cmd(command);
     for subscription in subscriptions {
-        cmd.arg(subscription);
-    }
-}
-
-/// Appends one `SSUBSCRIBE` for each shard channel. A cluster refuses an `SSUBSCRIBE` whose
-/// channels hash to different slots with `CROSSSLOT`, and a node's shard channels usually do.
-#[cfg(any(feature = "connection-manager", feature = "cluster-async", test))]
-fn append_shard_subscription_commands<'a>(
-    pipeline: &mut Pipeline,
-    shard_channels: impl IntoIterator<Item = &'a [u8]>,
-) {
-    for channel in shard_channels {
-        pipeline.cmd("SSUBSCRIBE").arg(channel);
+        pipeline.cmd(command).arg(subscription);
     }
 }
 
@@ -382,40 +368,30 @@ mod tests {
     }
 
     #[test]
-    fn test_resubscribe_each_shard_channel_on_its_own() {
-        let mut tracker = SubscriptionTracker::default();
+    fn test_resubscribe_each_subscription_on_its_own() {
+        for command in ["SUBSCRIBE", "SSUBSCRIBE", "PSUBSCRIBE"] {
+            let mut tracker = SubscriptionTracker::default();
 
-        tracker.update_with_cmd(cmd("SSUBSCRIBE").arg("{a}sfoo"));
-        tracker.update_with_cmd(cmd("SSUBSCRIBE").arg("{b}sbar"));
+            tracker.update_with_cmd(cmd(command).arg("{a}foo").arg("{b}bar"));
 
-        // The tracker holds its channels in a set, so they come back in either order.
-        let mut expected = pipe();
-        expected
-            .cmd("SSUBSCRIBE")
-            .arg("{a}sfoo")
-            .cmd("SSUBSCRIBE")
-            .arg("{b}sbar");
-        let mut expected_reversed = pipe();
-        expected_reversed
-            .cmd("SSUBSCRIBE")
-            .arg("{b}sbar")
-            .cmd("SSUBSCRIBE")
-            .arg("{a}sfoo");
-        let expected = [
-            expected.get_packed_pipeline(),
-            expected_reversed.get_packed_pipeline(),
-        ];
+            // The tracker holds its subscriptions in a set, so they come back in either order.
+            let expected = [["{a}foo", "{b}bar"], ["{b}bar", "{a}foo"]].map(|[first, second]| {
+                let mut expected = pipe();
+                expected.cmd(command).arg(first).cmd(command).arg(second);
+                expected.get_packed_pipeline()
+            });
 
-        let result = tracker.get_subscription_pipeline();
-        assert!(
-            expected.contains(&result.get_packed_pipeline()),
-            "{}",
-            String::from_utf8(result.get_packed_pipeline()).unwrap()
-        );
-        let result = tracker.get_subscription_pipeline_for_owner(&(), |_| Some(()));
-        assert!(expected.contains(&result.get_packed_pipeline()));
-        let result = tracker.get_subscription_pipelines_by(|_| Some(()));
-        assert!(expected.contains(&result[&()].get_packed_pipeline()));
+            let result = tracker.get_subscription_pipeline();
+            assert!(
+                expected.contains(&result.get_packed_pipeline()),
+                "{}",
+                String::from_utf8(result.get_packed_pipeline()).unwrap()
+            );
+            let result = tracker.get_subscription_pipeline_for_owner(&(), |_| Some(()));
+            assert!(expected.contains(&result.get_packed_pipeline()));
+            let result = tracker.get_subscription_pipelines_by(|_| Some(()));
+            assert!(expected.contains(&result[&()].get_packed_pipeline()));
+        }
     }
 
     #[test]
