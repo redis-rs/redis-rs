@@ -3,8 +3,8 @@
 use redis::streams::*;
 use redis::{Connection, ToRedisArgs, TypedCommands};
 use redis_test::{
-    REDIS_CE_7_0, REDIS_CE_8_2, REDIS_CE_8_4, REDIS_CE_8_6, REDIS_CE_8_8, TestContext,
-    TestContextVersioning, run_test_if_version_supported,
+    REDIS_CE_6_2, REDIS_CE_7_0, REDIS_CE_8_2, REDIS_CE_8_4, REDIS_CE_8_6, REDIS_CE_8_8,
+    TestContext, TestContextVersioning, run_test_if_version_supported,
 };
 
 #[macro_use]
@@ -16,8 +16,6 @@ use std::slice;
 use std::str;
 use std::thread::sleep;
 use std::time::Duration;
-
-const REDIS_CE_6_2: redis_test::version::Component<'static> = ("redis", (6, 2, 0));
 
 fn xadd(con: &mut Connection) {
     con.xadd("k1", "1000-0", &[("hello", "world"), ("redis", "streams")])
