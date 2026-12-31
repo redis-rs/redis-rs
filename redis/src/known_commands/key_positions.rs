@@ -103,7 +103,7 @@ pub(crate) enum Keyless {
 #[cfg(feature = "cluster")]
 impl KeyPositions {
     /// How the arguments of a command that is split between slots are laid out, if it can be.
-    pub(crate) fn multi_slot_pattern(self) -> Option<MultiSlotArgPattern> {
+    pub(crate) const fn multi_slot_pattern(self) -> Option<MultiSlotArgPattern> {
         match self {
             Self::AllFrom(1) => Some(MultiSlotArgPattern::KeysOnly),
             Self::Pairs => Some(MultiSlotArgPattern::KeyValuePairs),

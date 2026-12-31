@@ -116,7 +116,7 @@ pub(crate) enum SubscribeLikeCommand {
 
 impl SubscribeLikeCommand {
     /// The command as sent to the server.
-    pub(crate) fn known_command(self) -> KnownCommand {
+    pub(crate) const fn known_command(self) -> KnownCommand {
         match self {
             Self::Subscribe => KnownCommand::Subscribe,
             Self::Unsubscribe => KnownCommand::Unsubscribe,
