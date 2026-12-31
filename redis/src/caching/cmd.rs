@@ -118,30 +118,39 @@ impl CacheableCommand<'_> {
                 client_side_expire,
                 tail_args: _,
             } => {
-                if let Some(Value::Array(mget_values)) = replies.next() {
-                    for ((key_value, pttl_value), (key_index, cached_command)) in
-                        zip(zip(mget_values, replies), commands)
-                    {
-                        if !matches!(&key_value, &Value::ServerError(_)) {
-                            cache_manager.insert(
-                                cached_command.redis_key,
-                                &cached_command.cmd_key,
-                                CmdArgs::new(&cached_command.cmd_args, 0),
-                                key_value.clone(),
-                                client_side_expire,
-                                &pttl_value,
-                                cached_command.invalidation_count,
-                            );
+                match replies.next() {
+                    Some(Value::Array(mget_values)) => {
+                        for ((key_value, pttl_value), (key_index, cached_command)) in
+                            zip(zip(mget_values, replies), commands)
+                        {
+                            if !matches!(&key_value, &Value::ServerError(_)) {
+                                cache_manager.insert(
+                                    cached_command.redis_key,
+                                    &cached_command.cmd_key,
+                                    CmdArgs::new(&cached_command.cmd_args, 0),
+                                    key_value.clone(),
+                                    client_side_expire,
+                                    &pttl_value,
+                                    cached_command.invalidation_count,
+                                );
+                            }
+                            cached_response[key_index] = key_value;
                         }
-                        cached_response[key_index] = key_value;
+                        Ok(Value::Array(cached_response))
                     }
-                } else {
-                    return Err(RedisError::from((
+                    Some(error @ Value::ServerError(_)) => {
+                        // Skip the `PTTL` replies, so that the next command in a pipeline reads
+                        // its own reply.
+                        for _ in commands {
+                            let _ = get_next_reply(&mut replies)?;
+                        }
+                        Ok(error)
+                    }
+                    _ => Err(RedisError::from((
                         ErrorKind::UnexpectedReturnType,
                         "Expected Value::Array from server",
-                    )));
+                    ))),
                 }
-                Ok(Value::Array(cached_response))
             }
         }
     }

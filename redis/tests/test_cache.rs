@@ -149,6 +149,54 @@ async fn test_cache_mget() {
     assert_miss!(&con, 3);
 }
 
+#[async_test]
+async fn test_cache_mget_returns_server_error(test_with_optin: bool) {
+    let ctx = TestContext::default();
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let cache_config = if test_with_optin {
+        CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn)
+    } else {
+        CacheConfig::default()
+    };
+    let mut con = ctx
+        .async_connection_with_cache_config(cache_config)
+        .await
+        .unwrap();
+    let _: () = con.set("allowed", 1).await.unwrap();
+    let _: () = redis::cmd("ACL")
+        .arg(&["SETUSER", "default", "resetkeys", "~allowed"])
+        .query_async(&mut con)
+        .await
+        .unwrap();
+
+    let mget = get_cmd("MGET", test_with_optin)
+        .arg("forbidden_1")
+        .arg("forbidden_2")
+        .take();
+    let err = mget
+        .query_async::<Vec<Option<String>>>(&mut con)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), redis::ServerErrorKind::NoPerm.into());
+
+    // The commands after the one that failed still get their own replies.
+    let (mget_result, get_result): (redis::RedisResult<Vec<Option<String>>>, usize) = redis::pipe()
+        .add_command(mget)
+        .add_command(get_cmd("GET", test_with_optin).arg("allowed").take())
+        .ignore_errors()
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(
+        mget_result.unwrap_err().kind(),
+        redis::ServerErrorKind::NoPerm.into()
+    );
+    assert_eq!(get_result, 1);
+}
+
 #[cfg(feature = "json")]
 #[async_test]
 async fn test_module_json_cache_get_mget() {
@@ -1085,6 +1133,56 @@ async fn test_cache_async_cluster_slot_change(migrate: bool) {
     // `MOVED` error from server
     assert_miss!(&con, 3);
     assert_invalidate!(&con, 1);
+}
+
+#[cfg(feature = "cluster-async")]
+#[async_test]
+async fn test_cache_async_cluster_mget_follows_redirect() {
+    let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
+        builder.cache_config(CacheConfig::default())
+    });
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let mut con = ctx.async_connection().await;
+
+    // Move the slot of `key` to another node, without the client noticing.
+    let key = "key_1";
+    let slot = 11998;
+    let route_to_owner_of = |slot| {
+        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+            slot,
+            SlotAddr::Master,
+        )))
+    };
+    let (old_owner, new_owner) = (route_to_owner_of(slot), route_to_owner_of(0));
+    let new_owner_id: String = redis::from_redis_value(
+        con.route_command(redis::cmd("CLUSTER").arg("MYID").take(), new_owner.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    for node in [new_owner, old_owner] {
+        con.route_command(
+            redis::cmd("CLUSTER")
+                .arg("SETSLOT")
+                .arg(slot)
+                .arg("NODE")
+                .arg(&new_owner_id)
+                .take(),
+            node,
+        )
+        .await
+        .unwrap();
+    }
+
+    let res: Vec<Option<String>> = redis::cmd("MGET")
+        .arg(key)
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(res, vec![None]);
 }
 
 // Support function for testing cases where CacheMode::All == CacheMode::OptIn
