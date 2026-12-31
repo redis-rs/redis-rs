@@ -85,7 +85,7 @@ macro_rules! known_commands {
             #[cfg(all(test, any(feature = "cluster", feature = "cache-aio")))]
             pub(crate) const ALL: &'static [Self] = &[$(Self::$variant,)*];
 
-            fn spec(self) -> &'static CommandSpec {
+            const fn spec(self) -> &'static CommandSpec {
                 #[cfg(any(feature = "cluster", feature = "cache-aio"))]
                 use {Access::*, KeyPositions::*, key_positions::Keyless::*};
                 #[cfg(feature = "cluster")]
@@ -106,7 +106,7 @@ macro_rules! known_commands {
 
             /// Returns `true` if this command can't be sent in a cluster pipeline.
             #[cfg(feature = "cluster")]
-            pub(crate) fn is_illegal_in_pipeline(self) -> bool {
+            pub(crate) const fn is_illegal_in_pipeline(self) -> bool {
                 // In the order of the variants. This isn't in `CommandSpec`, because only
                 // cluster pipelines use it.
                 static IS_ILLEGAL: &[bool] =
@@ -116,7 +116,7 @@ macro_rules! known_commands {
 
             /// Finds a command by its uppercase name and sub-command.
             #[cfg(any(feature = "cluster", feature = "cache-aio"))]
-            fn from_name(name: &[u8], sub_command: Option<&[u8]>) -> Option<Self> {
+            const fn from_name(name: &[u8], sub_command: Option<&[u8]>) -> Option<Self> {
                 #[allow(non_upper_case_globals)]
                 mod names {
                     $(pub(super) const $variant: (&[u8], Option<&[u8]>) =
@@ -130,7 +130,7 @@ macro_rules! known_commands {
 
             /// Returns `true` if the uppercase command `name` takes a sub-command.
             #[cfg(any(feature = "cluster", feature = "cache-aio"))]
-            fn has_subcommands(name: &[u8]) -> bool {
+            const fn has_subcommands(name: &[u8]) -> bool {
                 #[allow(non_upper_case_globals)]
                 mod names {
                     // Only expands for rows with a sub-command.
@@ -613,13 +613,13 @@ known_commands! {
 
 impl KnownCommand {
     /// Returns the command's name and, if present, its sub-command.
-    pub(crate) fn name_parts(self) -> (&'static str, Option<&'static str>) {
+    pub(crate) const fn name_parts(self) -> (&'static str, Option<&'static str>) {
         let spec = self.spec();
         (spec.name, spec.sub_command)
     }
 
     /// Returns how many arguments the command's name takes, and their total length.
-    pub(crate) fn name_size(self) -> (usize, usize) {
+    pub(crate) const fn name_size(self) -> (usize, usize) {
         match self.name_parts() {
             (name, None) => (1, name.len()),
             (name, Some(sub_command)) => (2, name.len() + sub_command.len()),
@@ -662,12 +662,12 @@ impl KnownCommand {
     }
 
     /// Returns where this command's keys are, or how it is routed if it has none.
-    pub(crate) fn key_positions(self) -> KeyPositions {
+    pub(crate) const fn key_positions(self) -> KeyPositions {
         self.spec().key_positions
     }
 
     /// Returns whether this command only reads data, and how its response is cached.
-    pub(crate) fn access(self) -> Access {
+    pub(crate) const fn access(self) -> Access {
         self.spec().access
     }
 }
@@ -675,12 +675,12 @@ impl KnownCommand {
 #[cfg(feature = "cluster")]
 impl KnownCommand {
     /// Returns `true` if this command only reads data.
-    pub(crate) fn is_readonly(self) -> bool {
-        self.access() != Access::Write
+    pub(crate) const fn is_readonly(self) -> bool {
+        !matches!(self.access(), Access::Write)
     }
 
     /// Returns how this command's responses are combined when it is sent to several nodes.
-    pub(crate) fn response_policy(self) -> Option<ResponsePolicy> {
+    pub(crate) const fn response_policy(self) -> Option<ResponsePolicy> {
         self.spec().response_policy
     }
 
@@ -689,7 +689,7 @@ impl KnownCommand {
     ///
     /// These are the commands with keys that have a response policy, and their key positions must
     /// have a [`KeyPositions::multi_slot_pattern`].
-    pub(crate) fn is_split_across_slots(self) -> bool {
+    pub(crate) const fn is_split_across_slots(self) -> bool {
         !matches!(self.key_positions(), KeyPositions::Keyless(_))
             && self.response_policy().is_some()
     }
