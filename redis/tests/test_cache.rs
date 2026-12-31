@@ -509,7 +509,8 @@ async fn test_cache_pipeline_script_then_read(atomic: bool) {
 
 #[async_test]
 async fn test_cache_pipeline_client_caching() {
-    let ctx = TestContext::default();
+    // CLIENT CACHING is a Redis command; Valkey rejects it.
+    let ctx = run_test_if_version_supported!(REDIS_CE_7_2);
     if !ctx.protocol.supports_resp3() {
         return;
     }

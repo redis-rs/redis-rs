@@ -21,8 +21,15 @@ impl CacheablePipeline<'_> {
     ) -> RedisResult<Vec<Value>> {
         let replies: Vec<Value> = if self.transaction_mode {
             // With transaction mode, result is contained in an array, so it requires special care.
-            let (replies,): (Vec<Value>,) = crate::types::from_redis_value(result)?;
-            replies
+            // A fully cached pipeline sends nothing to the server, so the caller
+            // passes an empty array instead of the EXEC reply.
+            match result {
+                Value::Array(values) if values.is_empty() => Vec::new(),
+                result => {
+                    let (replies,): (Vec<Value>,) = crate::types::from_redis_value(result)?;
+                    replies
+                }
+            }
         } else {
             crate::types::from_redis_value(result)?
         };
@@ -190,5 +197,36 @@ fn get_next_reply(mut replies: impl Iterator<Item = Value>) -> RedisResult<Value
             ErrorKind::UnexpectedReturnType,
             "Expected Value from server",
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caching::CacheConfig;
+
+    #[test]
+    fn fully_cached_atomic_pipeline_resolves_without_server_reply() {
+        let cache_manager = CacheManager::new(CacheConfig::new());
+        let pipeline = CacheablePipeline {
+            commands: vec![
+                CachingResult::Item(PrepCacheItem::Cached(Value::Int(41))),
+                CachingResult::Item(PrepCacheItem::Cached(Value::Array(vec![
+                    Value::Int(41),
+                    Value::Int(42),
+                ]))),
+            ],
+            transaction_mode: true,
+        };
+        let response = pipeline
+            .resolve(&cache_manager, Value::Array(Vec::new()))
+            .unwrap();
+        assert_eq!(
+            response,
+            vec![Value::Array(vec![
+                Value::Int(41),
+                Value::Array(vec![Value::Int(41), Value::Int(42)]),
+            ])]
+        );
     }
 }
