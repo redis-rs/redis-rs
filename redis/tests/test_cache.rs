@@ -8,7 +8,7 @@ use redis::cluster_routing::*;
 use redis::{AsyncCommands, RedisError, caching::CacheConfig};
 #[cfg(feature = "json")]
 use redis_test::server::Module;
-use redis_test::{REDIS_CE_7_2, TestContext, TestContextBuilder, run_test_if_version_supported};
+use redis_test::{REDIS_CE_7_0, REDIS_CE_7_2, TestContext, TestContextBuilder, run_test_if_version_supported};
 #[cfg(feature = "json")]
 use serde_json::json;
 use std::collections::HashMap;
@@ -486,6 +486,7 @@ async fn test_cache_pipeline_script_then_read(atomic: bool) {
     assert_eq!(bar_val, 2);
     assert_hit!(&con, 0);
     assert_miss!(&con, 2);
+    run_test_if_version_supported!(REDIS_CE_7_0);
 
     // A read-only script cannot write, so the read after it uses the cache.
     sleep(Duration::from_millis(50).into()).await; // Give time for the invalidation of foo.
