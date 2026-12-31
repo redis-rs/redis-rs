@@ -2391,6 +2391,44 @@ implement_commands! {
         ready_cmd!(KnownCommand::Xpending, key, group, start, end, count, consumer).take()
     }
 
+    /// Lists pending messages in a range, with optional filters for idle time and consumer.
+    ///
+    /// Set `start` to `-` and `end` to `+` to span the entire stream.
+    /// The idle time filter requires Redis 6.2 or later.
+    ///
+    /// ```rust,no_run
+    /// use redis::streams::StreamPendingOptions;
+    /// use redis::TypedCommands;
+    ///
+    /// let client = redis::Client::open("redis://127.0.0.1/0").unwrap();
+    /// let mut con = client.get_connection().unwrap();
+    /// let options = StreamPendingOptions::default().idle(60_000).consumer("c1");
+    /// let pending = con.xpending_options("k1", "g1", "-", "+", 10, &options).unwrap();
+    /// ```
+    ///
+    /// ```text
+    /// XPENDING <key> <group> [IDLE <min-idle-time>] <start> <stop> <count> [<consumer>]
+    /// ```
+    /// [Redis Docs](https://redis.io/commands/XPENDING)
+    #[cfg(feature = "streams")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "streams")))]
+    fn xpending_options<
+        K: ToSingleRedisArg,
+        G: ToSingleRedisArg,
+        S: ToSingleRedisArg,
+        E: ToSingleRedisArg,
+        C: ToSingleRedisArg
+    >(
+        key: K,
+        group: G,
+        start: S,
+        end: E,
+        count: C,
+        options: &streams::StreamPendingOptions
+    ) -> (streams::StreamPendingCountReply) {
+        ready_cmd!(KnownCommand::Xpending, key, group, options.idle_args(), start, end, count, options.consumer_args()).take()
+    }
+
     /// Returns a range of messages in a given stream `key`.
     ///
     /// Set `start` to `-` to begin at the first message.
