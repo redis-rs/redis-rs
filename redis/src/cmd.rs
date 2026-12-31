@@ -10,8 +10,9 @@ use std::pin::Pin;
 use std::time::Duration;
 use std::{fmt, io::Write};
 
+use crate::known_commands::KnownCommand;
 use crate::pipeline::Pipeline;
-use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, from_redis_value};
+use crate::types::{FromRedisValue, RedisResult, RedisWrite, ToRedisArgs, Value, from_redis_value};
 use crate::{ParsingError, connection::ConnectionLike};
 
 /// An argument to a redis command
@@ -22,6 +23,31 @@ pub enum Arg<D> {
     Simple(D),
     /// A cursor argument created from `cursor_arg()`
     Cursor,
+}
+
+/// Returns the argument at `idx` without walking the preceding arguments, or `None` for a cursor.
+///
+/// `data_start` is where `data` starts in the buffer that the offsets in `args` index into.
+fn arg_at<'a>(
+    data: &'a [u8],
+    args: &[Arg<usize>],
+    data_start: usize,
+    idx: usize,
+) -> Option<&'a [u8]> {
+    let Arg::Simple(end) = *args.get(idx)? else {
+        return None;
+    };
+    // A cursor has no offset of its own, so an argument starts where the closest preceding
+    // simple argument ends. A command has at most one cursor, so this stays constant time.
+    let start = args[..idx]
+        .iter()
+        .rev()
+        .find_map(|arg| match *arg {
+            Arg::Simple(end) => Some(end),
+            Arg::Cursor => None,
+        })
+        .unwrap_or(data_start);
+    Some(&data[start - data_start..end - data_start])
 }
 
 /// A lightweight, borrowed view of a single command.
@@ -46,6 +72,39 @@ pub struct CmdRef<'a> {
     ignored: bool,
     #[cfg(feature = "cache-aio")]
     cache: &'a Option<CommandCacheConfig>,
+    reply_hint: Option<ReplyHint>,
+}
+
+/// Rewrites a command's reply, [`Value`] to [`Value`], before [`FromRedisValue`] parses it.
+///
+/// A command sets the hint when it is built, from what it knows about its own options. So
+/// neither the rewrite nor [`FromRedisValue`] needs to parse the command's arguments, and an
+/// argument that a user appends by hand does not change the hint.
+///
+/// A rewrite cannot fail. It returns a reply that it does not recognise unchanged, and
+/// [`FromRedisValue`] reports the error. So a caller who parses the reply as [`Value`], or who
+/// calls `exec`, never gets an error from the rewrite.
+///
+/// [`Cmd::iter`] and [`Cmd::iter_async`] do not apply the hint.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplyHint {
+    /// Replaces an array reply with its length.
+    #[cfg(test)]
+    Test,
+}
+
+impl ReplyHint {
+    // No command sets a hint outside tests, so `reply` is unused there.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) fn rewrite(self, reply: Value) -> Value {
+        match self {
+            #[cfg(test)]
+            Self::Test => match reply {
+                Value::Array(items) => Value::Int(items.len() as i64),
+                reply => reply,
+            },
+        }
+    }
 }
 
 impl<'a> CmdRef<'a> {
@@ -58,6 +117,7 @@ impl<'a> CmdRef<'a> {
         no_response: bool,
         ignored: bool,
         #[cfg(feature = "cache-aio")] cache: &'a Option<CommandCacheConfig>,
+        reply_hint: Option<ReplyHint>,
     ) -> Self {
         CmdRef {
             data,
@@ -68,6 +128,7 @@ impl<'a> CmdRef<'a> {
             ignored,
             #[cfg(feature = "cache-aio")]
             cache,
+            reply_hint,
         }
     }
 
@@ -83,7 +144,13 @@ impl<'a> CmdRef<'a> {
             ignored: false,
             #[cfg(feature = "cache-aio")]
             cache: &cmd.cache,
+            reply_hint: cmd.reply_hint,
         }
+    }
+
+    #[cfg(feature = "cache-aio")]
+    pub(crate) fn reply_hint(&self) -> Option<ReplyHint> {
+        self.reply_hint
     }
 
     /// Returns an iterator over the arguments in this command (including the command name itself).
@@ -104,10 +171,7 @@ impl<'a> CmdRef<'a> {
 
     /// Returns a reference to the data for the argument at `idx`.
     pub fn arg_idx(&self, idx: usize) -> Option<&'a [u8]> {
-        match self.args_iter().nth(idx)? {
-            Arg::Simple(bytes) => Some(bytes),
-            Arg::Cursor => None,
-        }
+        arg_at(self.data, self.args, self.data_start, idx)
     }
 
     /// Returns this command's contiguous argument bytes.
@@ -175,6 +239,7 @@ impl<'a> CmdRef<'a> {
         }
         cmd.cursor = self.cursor;
         cmd.no_response = self.no_response;
+        cmd.reply_hint = self.reply_hint;
         #[cfg(feature = "cache-aio")]
         {
             cmd.cache = self.cache.clone();
@@ -245,6 +310,7 @@ pub struct Cmd {
     pub(crate) skip_concurrency_limit: bool,
     #[cfg(feature = "cache-aio")]
     cache: Option<CommandCacheConfig>,
+    reply_hint: Option<ReplyHint>,
 }
 
 impl std::fmt::Debug for Cmd {
@@ -405,6 +471,12 @@ impl<'a, T: FromRedisValue + Unpin + Send + 'a> Stream for AsyncIter<'a, T> {
         let inner = std::mem::replace(&mut this.inner, IterOrFuture::Empty);
         match inner {
             IterOrFuture::Iter(mut iter) => {
+                // Only fetching the next batch needs a future, so items that are already
+                // buffered are returned without boxing one.
+                if let Some(value) = iter.batch.next() {
+                    this.inner = IterOrFuture::Iter(iter);
+                    return Poll::Ready(Some(value.map_err(|err| err.into())));
+                }
                 let fut = async move {
                     let next_item = iter.next_item().await;
                     (iter, next_item)
@@ -651,6 +723,7 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            reply_hint: None,
         }
     }
 
@@ -664,7 +737,26 @@ impl Cmd {
             skip_concurrency_limit: false,
             #[cfg(feature = "cache-aio")]
             cache: None,
+            reply_hint: None,
         }
+    }
+
+    /// Creates a command without arguments.
+    pub(crate) fn known(command: KnownCommand) -> Self {
+        Self::with_known_command(command, 0, 0)
+    }
+
+    /// Creates a command without arguments, with capacity for the given ones in addition to its
+    /// name.
+    pub(crate) fn with_known_command(
+        command: KnownCommand,
+        arg_count: usize,
+        size_of_data: usize,
+    ) -> Self {
+        let (name_args, name_len) = command.name_size();
+        let mut cmd = Self::with_capacity(name_args + arg_count, name_len + size_of_data);
+        command.write_name(&mut cmd);
+        cmd
     }
 
     /// Get the capacities for the internal buffers.
@@ -698,6 +790,7 @@ impl Cmd {
         self.cursor = None;
         self.no_response = false;
         self.skip_concurrency_limit = false;
+        self.reply_hint = None;
         #[cfg(feature = "cache-aio")]
         {
             self.cache = None;
@@ -791,15 +884,34 @@ impl Cmd {
         self.cursor
     }
 
+    pub(crate) fn reply_hint(&self) -> Option<ReplyHint> {
+        self.reply_hint
+    }
+
+    /// Sets the [`ReplyHint`] that rewrites the reply before it is parsed.
+    #[inline]
+    // No command sets a hint outside tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_reply_hint(&mut self, hint: ReplyHint) -> &mut Self {
+        self.reply_hint = Some(hint);
+        self
+    }
+
+    fn parse_reply<T: FromRedisValue>(&self, reply: Value) -> RedisResult<T> {
+        let reply = reply.extract_error()?;
+        let reply = match self.reply_hint {
+            Some(hint) => hint.rewrite(reply),
+            None => reply,
+        };
+        Ok(from_redis_value(reply)?)
+    }
+
     /// Sends the command as query to the connection and converts the
     /// result to the target redis value.  This is the general way how
     /// you can retrieve data.
     #[inline]
     pub fn query<T: FromRedisValue>(&self, con: &mut dyn ConnectionLike) -> RedisResult<T> {
-        match con.req_command(self) {
-            Ok(val) => Ok(from_redis_value(val.extract_error()?)?),
-            Err(e) => Err(e),
-        }
+        self.parse_reply(con.req_command(self)?)
     }
 
     /// Async version of `query`.
@@ -809,8 +921,7 @@ impl Cmd {
         &self,
         con: &mut impl crate::aio::ConnectionLike,
     ) -> RedisResult<T> {
-        let val = con.req_packed_command(self).await?;
-        Ok(from_redis_value(val.extract_error()?)?)
+        self.parse_reply(con.req_packed_command(self).await?)
     }
 
     /// Sets the cursor and converts the passed value to a batch used by the
@@ -932,26 +1043,7 @@ impl Cmd {
     // Get a reference to the argument at `idx`
     #[cfg(feature = "cluster")]
     pub(crate) fn arg_idx(&self, idx: usize) -> Option<&[u8]> {
-        if idx >= self.args.len() {
-            return None;
-        }
-
-        let start = if idx == 0 {
-            0
-        } else {
-            match self.args[idx - 1] {
-                Arg::Simple(n) => n,
-                _ => 0,
-            }
-        };
-        let end = match self.args[idx] {
-            Arg::Simple(n) => n,
-            _ => 0,
-        };
-        if start == 0 && end == 0 {
-            return None;
-        }
-        Some(&self.data[start..end])
+        arg_at(&self.data, &self.args, 0, idx)
     }
 
     /// Client won't read and wait for results. Currently only used for Pub/Sub commands in RESP3.
@@ -1036,6 +1128,8 @@ mod tests {
     use super::*;
     #[cfg(feature = "bytes")]
     use bytes::BufMut;
+    #[cfg(feature = "aio")]
+    use std::assert_matches;
 
     fn args_iter_to_str(cmd: &Cmd) -> Vec<String> {
         cmd.args_iter()
@@ -1061,6 +1155,47 @@ mod tests {
     fn assert_practical_equivalent(c1: Cmd, c2: Cmd) {
         assert_eq!(c1.get_packed_command(), c2.get_packed_command());
         assert_arg_equality(&c1, &c2);
+    }
+
+    #[cfg(feature = "streams")]
+    #[test]
+    fn test_stream_xpending_options_args() {
+        use crate::streams::StreamPendingOptions;
+
+        let cases: [(StreamPendingOptions, &[&[u8]]); 4] = [
+            (
+                StreamPendingOptions::default(),
+                &[b"XPENDING", b"k", b"g", b"-", b"+", b"10"],
+            ),
+            (
+                StreamPendingOptions::default().idle(1000),
+                &[b"XPENDING", b"k", b"g", b"IDLE", b"1000", b"-", b"+", b"10"],
+            ),
+            (
+                StreamPendingOptions::default().consumer(b"c\xff"),
+                &[b"XPENDING", b"k", b"g", b"-", b"+", b"10", b"c\xff"],
+            ),
+            (
+                StreamPendingOptions::default().idle(1000).consumer("c"),
+                &[
+                    b"XPENDING",
+                    b"k",
+                    b"g",
+                    b"IDLE",
+                    b"1000",
+                    b"-",
+                    b"+",
+                    b"10",
+                    b"c",
+                ],
+            ),
+        ];
+
+        for (options, expected) in cases {
+            let cmd = Cmd::xpending_options("k", "g", "-", "+", 10, &options);
+            let expected: Vec<_> = expected.iter().copied().map(Arg::Simple).collect();
+            assert_eq!(cmd.args_iter().collect::<Vec<_>>(), expected, "{options:?}");
+        }
     }
 
     #[test]
@@ -1104,6 +1239,63 @@ mod tests {
             .chain(std::iter::once(Arg::Cursor))
             .collect();
         assert_eq!(cmd.args_iter().collect::<Vec<_>>(), args_vec);
+    }
+
+    #[test]
+    #[cfg(feature = "cluster")]
+    fn arg_idx_includes_command_name() {
+        let get = Cmd::get("key");
+        assert_eq!(get.arg_idx(0), Some(b"GET".as_slice()));
+        assert_eq!(get.arg_idx(1), Some(b"key".as_slice()));
+
+        let getname = Cmd::client_getname();
+        assert_eq!(getname.arg_idx(0), Some(b"CLIENT".as_slice()));
+        assert_eq!(getname.arg_idx(1), Some(b"GETNAME".as_slice()));
+
+        let mut scan = cmd("SCAN");
+        scan.cursor_arg(0).arg("MATCH");
+        assert_eq!(scan.arg_idx(1), None);
+        assert_eq!(scan.arg_idx(2), Some(b"MATCH".as_slice()));
+        assert_eq!(scan.arg_idx(3), None);
+    }
+
+    #[test]
+    fn typed_commands_have_the_same_args_as_manual_ones() {
+        let cases = [
+            (Cmd::get("key"), cmd("GET").arg("key").clone()),
+            (
+                Cmd::set("key", "value"),
+                cmd("SET").arg("key").arg("value").clone(),
+            ),
+            (
+                Cmd::object_encoding("key"),
+                cmd("OBJECT").arg("ENCODING").arg("key").clone(),
+            ),
+            (Cmd::client_getname(), cmd("CLIENT").arg("GETNAME").clone()),
+            (
+                Cmd::bit_and("dst", &["a", "b"]),
+                cmd("BITOP").arg("AND").arg("dst").arg(&["a", "b"]).clone(),
+            ),
+        ];
+
+        for (typed, manual) in cases {
+            assert_eq!(
+                typed.args_iter().len(),
+                manual.args_iter().len(),
+                "argument count changed for {typed:?}"
+            );
+            assert_eq!(
+                cmd_len(&typed),
+                cmd_len(&manual),
+                "argument length changed for {typed:?}"
+            );
+            assert_eq!(
+                typed.args_iter().collect::<Vec<_>>(),
+                manual.args_iter().collect::<Vec<_>>(),
+                "arguments changed for {typed:?}"
+            );
+            assert_eq!(typed.get_packed_command(), manual.get_packed_command());
+        }
     }
 
     #[test]
@@ -1260,6 +1452,81 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "aio")]
+    fn test_async_iter_yields_buffered_items_before_fetching_a_batch() {
+        use crate::types::{RedisFuture, Value};
+
+        // Replies to the first fetch with one more item and the final cursor.
+        struct MockConnection {
+            requests: usize,
+        }
+
+        impl AsyncConnection for MockConnection {
+            fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+                self.requests += 1;
+                assert_eq!(self.requests, 1);
+                let reply = Value::Array(vec![
+                    Value::BulkString(b"0".to_vec()),
+                    Value::Array(vec![Value::Int(3)]),
+                ]);
+                Box::pin(async move { Ok(reply) })
+            }
+
+            fn req_packed_commands<'a>(
+                &'a mut self,
+                _cmd: &'a Pipeline,
+                _offset: usize,
+                _count: usize,
+            ) -> RedisFuture<'a, Vec<Value>> {
+                unreachable!("AsyncIter doesn't send pipelines")
+            }
+
+            fn get_db(&self) -> i64 {
+                0
+            }
+        }
+
+        let mut con = MockConnection { requests: 0 };
+        let mut cmd = cmd("SSCAN");
+        cmd.arg("key").cursor_arg(7);
+        let mut iter = AsyncIter::<i64> {
+            inner: IterOrFuture::Iter(AsyncIterInner {
+                batch: i64::from_each_redis_values(vec![
+                    Value::Int(1),
+                    Value::BulkString(b"not a number".to_vec()),
+                    Value::Int(2),
+                ])
+                .into_iter(),
+                con: &mut con,
+                cmd,
+            }),
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(1)))
+        );
+        // An item that fails to convert doesn't end the iteration.
+        assert_matches!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        );
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(2)))
+        );
+        // The batch is used up, so the next item comes from the server.
+        assert_eq!(
+            Pin::new(&mut iter).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(3)))
+        );
+        assert_eq!(Pin::new(&mut iter).poll_next(&mut cx), Poll::Ready(None));
+        drop(iter);
+        assert_eq!(con.requests, 1);
+    }
+
+    #[test]
     #[cfg(feature = "cluster")]
     fn test_cmd_arg_idx() {
         let mut c = Cmd::new();
@@ -1274,5 +1541,37 @@ mod tests {
         assert_eq!(c.arg_idx(2), Some(&b"42"[..]));
         assert_eq!(c.arg_idx(3), None);
         assert_eq!(c.arg_idx(4), None);
+    }
+
+    fn hinted_cmd() -> Cmd {
+        let mut cmd = cmd("LRANGE");
+        cmd.arg("list").arg(0).arg(-1);
+        cmd.set_reply_hint(ReplyHint::Test);
+        cmd
+    }
+
+    #[test]
+    fn test_reply_hint_rewrites_reply_before_parsing() {
+        let reply = Value::Array(vec![Value::Int(1), Value::Int(2)]);
+
+        let len: i64 = hinted_cmd().parse_reply(reply).unwrap();
+        assert_eq!(len, 2);
+    }
+
+    #[cfg(feature = "cache-aio")]
+    #[test]
+    fn test_reply_hint_survives_conversion_to_cmd_ref_and_back() {
+        let cmd = hinted_cmd();
+        let copy = CmdRef::from_cmd(&cmd).to_cmd();
+
+        assert!(copy.reply_hint().is_some());
+    }
+
+    #[test]
+    fn test_clear_removes_reply_hint() {
+        let mut cmd = hinted_cmd();
+        cmd.clear();
+
+        assert!(cmd.reply_hint().is_none());
     }
 }

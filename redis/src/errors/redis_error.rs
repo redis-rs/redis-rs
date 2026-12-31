@@ -91,8 +91,18 @@ impl PartialEq for RedisError {
             }
             (ErrorRepr::Parsing(a), ErrorRepr::Parsing(b)) => *a == *b,
             (ErrorRepr::Server(a), ErrorRepr::Server(b)) => *a == *b,
-            (ErrorRepr::Pipeline(a), ErrorRepr::Pipeline(b)) => *a == *b,
-            _ => false,
+            (ErrorRepr::Pipeline(a), ErrorRepr::Pipeline(b))
+            | (ErrorRepr::TransactionAborted(a), ErrorRepr::TransactionAborted(b)) => *a == *b,
+            // Internal errors hold a `dyn Error`, which can't be compared.
+            (
+                ErrorRepr::General(..)
+                | ErrorRepr::Internal { .. }
+                | ErrorRepr::Parsing(_)
+                | ErrorRepr::Server(_)
+                | ErrorRepr::Pipeline(_)
+                | ErrorRepr::TransactionAborted(_),
+                _,
+            ) => false,
         }
     }
 }
@@ -154,7 +164,9 @@ impl error::Error for RedisError {
             ErrorRepr::Internal { err, .. } => Some(err.as_ref()),
             ErrorRepr::Server(err) => Some(err),
             ErrorRepr::Parsing(err) => Some(err),
-            _ => None,
+            ErrorRepr::General(..) | ErrorRepr::Pipeline(_) | ErrorRepr::TransactionAborted(_) => {
+                None
+            }
         }
     }
 }
@@ -265,7 +277,11 @@ impl RedisError {
             ErrorRepr::General(_, _, detail) => detail.as_ref().map(|detail| detail.as_str()),
             ErrorRepr::Parsing(err) => Some(&err.description),
             ErrorRepr::Server(err) => err.details(),
-            _ => self.as_server_error().and_then(ServerError::details),
+            ErrorRepr::Internal { .. }
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => {
+                self.as_server_error().and_then(ServerError::details)
+            }
         }
     }
 
@@ -275,7 +291,11 @@ impl RedisError {
             ErrorKind::Server(kind) => Some(kind.code()),
             _ => match &self.repr {
                 ErrorRepr::Server(err) => Some(err.code()),
-                _ => self.as_server_error().map(ServerError::code),
+                ErrorRepr::General(..)
+                | ErrorRepr::Internal { .. }
+                | ErrorRepr::Parsing(_)
+                | ErrorRepr::Pipeline(_)
+                | ErrorRepr::TransactionAborted(_) => self.as_server_error().map(ServerError::code),
             },
         }
     }
@@ -293,7 +313,11 @@ impl RedisError {
     fn as_server_error(&self) -> Option<&ServerError> {
         match &self.repr {
             ErrorRepr::Internal { err, .. } => err.downcast_ref(),
-            _ => None,
+            ErrorRepr::General(..)
+            | ErrorRepr::Parsing(_)
+            | ErrorRepr::Server(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => None,
         }
     }
 
@@ -330,6 +354,7 @@ impl RedisError {
                 "Server declined unsubscribe related command in non-subscribed mode"
             }
             ErrorKind::Server(ServerErrorKind::NoPerm) => "",
+            ErrorKind::Server(ServerErrorKind::DbIndexOutOfRange) => "database index out of range",
         }
     }
 
@@ -341,7 +366,11 @@ impl RedisError {
     pub(crate) fn as_io_error(&self) -> Option<&io::Error> {
         match &self.repr {
             ErrorRepr::Internal { err, .. } => err.downcast_ref(),
-            _ => None,
+            ErrorRepr::General(..)
+            | ErrorRepr::Parsing(_)
+            | ErrorRepr::Server(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => None,
         }
     }
 
@@ -402,7 +431,10 @@ impl RedisError {
                 )
             }),
 
-            _ => false,
+            ErrorRepr::Parsing(_)
+            | ErrorRepr::Server(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => false,
         }
     }
 
@@ -487,7 +519,7 @@ impl RedisError {
             ErrorRepr::Pipeline(items) => Some(items),
             ErrorRepr::TransactionAborted(errs) => Some(errs),
             ErrorRepr::Server(err) => Some(Arc::from([(0, err)])),
-            _ => None,
+            ErrorRepr::General(..) | ErrorRepr::Internal { .. } | ErrorRepr::Parsing(_) => None,
         }
     }
 
@@ -599,7 +631,11 @@ impl TryFrom<RedisError> for ServerError {
     fn try_from(err: RedisError) -> Result<Self, RedisError> {
         match err.repr {
             ErrorRepr::Server(err) => Ok(err),
-            _ => Err(err),
+            ErrorRepr::General(..)
+            | ErrorRepr::Internal { .. }
+            | ErrorRepr::Parsing(_)
+            | ErrorRepr::Pipeline(_)
+            | ErrorRepr::TransactionAborted(_) => Err(err),
         }
     }
 }
@@ -608,12 +644,38 @@ impl TryFrom<RedisError> for ServerError {
 mod tests {
     use super::*;
     use crate::{Value, parse_redis_value};
+    use std::assert_matches;
 
     fn authentication_failure(reply: &[u8]) -> RedisError {
         let Value::ServerError(err) = parse_redis_value(reply).unwrap() else {
             unreachable!("not an error reply");
         };
         RedisError::authentication_failed(err)
+    }
+
+    #[test]
+    fn aborted_transactions_compare_their_server_errors() {
+        let errors = |index, reply: &[u8]| {
+            let Value::ServerError(err) = parse_redis_value(reply).unwrap() else {
+                unreachable!("not an error reply");
+            };
+            vec![(index, err)]
+        };
+        let aborted = RedisError::make_aborted_transaction(errors(0, b"-ERR a\r\n"));
+
+        assert_eq!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(0, b"-ERR a\r\n"))
+        );
+        assert_ne!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(1, b"-ERR a\r\n"))
+        );
+        assert_ne!(
+            aborted,
+            RedisError::make_aborted_transaction(errors(0, b"-ERR b\r\n"))
+        );
+        assert_ne!(aborted, RedisError::pipeline(errors(0, b"-ERR a\r\n")));
     }
 
     #[cfg(feature = "cluster")]
@@ -645,10 +707,7 @@ mod tests {
             let actionable = err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(actionable.kind(), Some(ServerErrorKind::Moved));
-            assert!(matches!(
-                actionable.retry_method(),
-                RetryMethod::MovedRedirect
-            ));
+            assert_matches!(actionable.retry_method(), RetryMethod::MovedRedirect);
             assert_eq!(actionable.redirect_node(), Some(("foo:6380", 123)));
         }
 
@@ -659,10 +718,7 @@ mod tests {
             let actionable = err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(actionable.kind(), Some(ServerErrorKind::Ask));
-            assert!(matches!(
-                actionable.retry_method(),
-                RetryMethod::AskRedirect
-            ));
+            assert_matches!(actionable.retry_method(), RetryMethod::AskRedirect);
             assert_eq!(actionable.redirect_node(), Some(("foo:6380", 123)));
         }
 
@@ -675,10 +731,7 @@ mod tests {
             let actionable = err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(actionable.kind(), Some(ServerErrorKind::TryAgain));
-            assert!(matches!(
-                actionable.retry_method(),
-                RetryMethod::WaitAndRetry
-            ));
+            assert_matches!(actionable.retry_method(), RetryMethod::WaitAndRetry);
         }
 
         #[test]
@@ -736,7 +789,7 @@ mod tests {
             err.actionable_error_in_aborted_transaction().unwrap();
 
             assert_eq!(err.kind(), ErrorKind::Server(ServerErrorKind::ExecAbort));
-            assert!(matches!(err.retry_method(), RetryMethod::NoRetry));
+            assert_matches!(err.retry_method(), RetryMethod::NoRetry);
             assert_eq!(err.redirect_node(), None);
         }
     }
@@ -748,7 +801,7 @@ mod tests {
         );
 
         assert_eq!(err.kind(), ErrorKind::AuthenticationFailed);
-        assert!(matches!(err.retry_method(), RetryMethod::Reconnect));
+        assert_matches!(err.retry_method(), RetryMethod::Reconnect);
         assert_eq!(err.code(), Some("WRONGPASS"));
         assert_eq!(
             err.detail(),
@@ -798,6 +851,30 @@ mod tests {
 
         assert_eq!(err.code(), None);
         assert_eq!(err.detail(), None);
+    }
+
+    #[test]
+    fn test_extract_error_returns_the_first_nested_error() {
+        for (reply, expected) in [
+            (&b"-A a\r\n"[..], "A"),
+            (b"*3\r\n:1\r\n*2\r\n:2\r\n-A a\r\n-B b\r\n", "A"),
+            (b"~2\r\n:1\r\n-A a\r\n", "A"),
+            (b"%2\r\n:1\r\n-A a\r\n-B b\r\n:2\r\n", "A"),
+            (b"%1\r\n-A a\r\n-B b\r\n", "A"),
+            (b">2\r\n+message\r\n-A a\r\n", "A"),
+            // The data comes before the attributes, although it's sent after them.
+            (b"|1\r\n:1\r\n-B b\r\n-A a\r\n", "A"),
+            (b"|1\r\n:1\r\n-B b\r\n:2\r\n", "B"),
+        ] {
+            let err = parse_redis_value(reply)
+                .unwrap()
+                .extract_error()
+                .unwrap_err();
+            assert_eq!(err.code(), Some(expected), "{reply:?}");
+        }
+
+        let value = parse_redis_value(b"%1\r\n:1\r\n*2\r\n~1\r\n:2\r\n$1\r\na\r\n").unwrap();
+        assert_eq!(value.clone().extract_error(), Ok(value));
     }
 
     #[test]

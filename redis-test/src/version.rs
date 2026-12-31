@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 // Version constants for version-gated tests
 pub const REDIS_CE_6_0: Component = ("redis", (6, 0, 0));
+pub const REDIS_CE_6_2: Component = ("redis", (6, 2, 0));
 pub const REDIS_CE_7_0: Component = ("redis", (7, 0, 0));
 pub const REDIS_CE_7_2: Component = ("redis", (7, 2, 0));
 pub const REDIS_CE_7_4: Component = ("redis", (7, 4, 0));

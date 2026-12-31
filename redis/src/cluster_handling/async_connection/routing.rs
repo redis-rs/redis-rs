@@ -44,6 +44,7 @@ pub(super) enum InternalSingleNodeRouting<C> {
     Random,
     SpecificNode(Route),
     ByAddress(NodeAddress),
+    ByUserAddress(NodeAddress),
     Connection {
         identifier: NodeAddress,
         conn: C,
@@ -59,7 +60,8 @@ impl<C> std::fmt::Debug for InternalSingleNodeRouting<C> {
         match self {
             Self::Random => write!(f, "Random"),
             Self::SpecificNode(arg0) => f.debug_tuple("SpecificNode").field(arg0).finish(),
-            Self::ByAddress(arg0) => f.debug_tuple("ByAddress").field(arg0).finish(),
+            Self::ByAddress(address) => f.debug_tuple("ByAddress").field(address).finish(),
+            Self::ByUserAddress(address) => f.debug_tuple("ByUserAddress").field(address).finish(),
             Self::Connection {
                 identifier,
                 conn: _conn,
@@ -85,7 +87,7 @@ impl<C> From<SingleNodeRoutingInfo> for InternalSingleNodeRouting<C> {
             SingleNodeRoutingInfo::Random => Self::Random,
             SingleNodeRoutingInfo::SpecificNode(route) => Self::SpecificNode(route),
             SingleNodeRoutingInfo::ByAddress { host, port } => {
-                Self::ByAddress(NodeAddress::new(host, port))
+                Self::ByUserAddress(NodeAddress::new(host, port))
             }
             SingleNodeRoutingInfo::RandomPrimary => Self::SpecificNode(Route::new_random_primary()),
         }

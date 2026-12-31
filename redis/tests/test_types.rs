@@ -682,7 +682,11 @@ mod types {
                 Arc::<[i32]>::from_redis_value_ref(&Value::BulkString("just a string".into()))
                     .unwrap_err()
                     .to_string(),
-                "Incompatible type - \"Conversion to alloc::sync::Arc<[i32]> failed.\" (value was bulk-string('\"just a string\"'))",
+                // The path in `type_name`'s output varies between compiler versions.
+                format!(
+                    "Incompatible type - \"Conversion to {} failed.\" (value was bulk-string('\"just a string\"'))",
+                    std::any::type_name::<Arc<[i32]>>()
+                ),
             );
         }
     }
@@ -1210,6 +1214,136 @@ mod types {
             Cow::<f64>::Owned(1.5).describe_numeric_behavior(),
             NumericBehavior::NumberIsFloat
         );
+    }
+
+    #[test]
+    fn test_tuple_num_of_args_counts_the_args_of_each_item() {
+        let tuple = ("key1", "key2");
+        assert_eq!(tuple.num_of_args(), 2);
+        assert_arg_metadata(&tuple);
+
+        let tuple = ("key1", vec!["key2", "key3"]);
+        assert_eq!(tuple.num_of_args(), 3);
+        assert_eq!(tuple.to_redis_args().len(), 3);
+        assert_arg_metadata(&tuple);
+
+        let tuple = (("key1", "key2"), "key3");
+        assert_eq!(tuple.num_of_args(), 3);
+        assert_arg_metadata(&tuple);
+
+        let tuple = ("key1", None::<&str>);
+        assert_eq!(tuple.num_of_args(), 1);
+        assert_eq!(tuple.to_redis_args().len(), 1);
+        assert_arg_metadata(&tuple);
+
+        let items = vec![("field1", Some("value1")), ("field2", None)];
+        assert_eq!(items.num_of_args(), 3);
+        assert_eq!(items.to_redis_args().len(), 3);
+    }
+
+    fn assert_num_of_args_matches_written<T: ToRedisArgs + std::fmt::Debug>(value: &T) {
+        assert_eq!(
+            value.num_of_args(),
+            value.to_redis_args().len(),
+            "num_of_args for {value:?}"
+        );
+    }
+
+    #[test]
+    fn test_enum_num_of_args_matches_written_args() {
+        for expiry in [
+            redis::Expiry::EX(1),
+            redis::Expiry::PX(1),
+            redis::Expiry::EXAT(1),
+            redis::Expiry::PXAT(1),
+            redis::Expiry::PERSIST,
+        ] {
+            assert_num_of_args_matches_written(&expiry);
+        }
+
+        let copy_options = redis::CopyOptions::default();
+        assert_num_of_args_matches_written(&copy_options);
+        assert_num_of_args_matches_written(&copy_options.replace(true));
+        assert_num_of_args_matches_written(&copy_options.db(1));
+        assert_num_of_args_matches_written(&copy_options.db(1).replace(true));
+
+        #[cfg(feature = "streams")]
+        {
+            use redis::streams::{
+                StreamIdempotencyMode, StreamMaxlen, StreamTrimStrategy, StreamTrimmingMode,
+            };
+            assert_num_of_args_matches_written(&StreamMaxlen::Equals(10));
+            assert_num_of_args_matches_written(&StreamMaxlen::Approx(10));
+            assert_num_of_args_matches_written(&StreamTrimStrategy::maxlen(
+                StreamTrimmingMode::Exact,
+                10,
+            ));
+            assert_num_of_args_matches_written(
+                &StreamTrimStrategy::minid(StreamTrimmingMode::Approx, "0-1").limit(5),
+            );
+            assert_num_of_args_matches_written(&StreamIdempotencyMode::Manual {
+                producer_id: "p".to_string(),
+                idempotent_id: "i".to_string(),
+            });
+            assert_num_of_args_matches_written(&StreamIdempotencyMode::Automatic {
+                producer_id: "p".to_string(),
+            });
+        }
+
+        #[cfg(feature = "search")]
+        for sortable in [redis::search::Sortable::Yes, redis::search::Sortable::Unf] {
+            assert_num_of_args_matches_written(&sortable);
+        }
+
+        #[cfg(feature = "vector-sets")]
+        {
+            use redis::vector_sets::{EmbeddingInput, VectorAddInput, VectorSimilaritySearchInput};
+            let floats = [1.0_f32, 2.0, 3.0];
+            let doubles = [1.0_f64, 2.0];
+            let strings = ["1", "2", "3", "4"];
+            for embedding in [
+                EmbeddingInput::Float32(&floats),
+                EmbeddingInput::Float64(&doubles),
+                EmbeddingInput::String(&strings),
+                EmbeddingInput::Float32(&[]),
+            ] {
+                assert_num_of_args_matches_written(&embedding);
+                assert_num_of_args_matches_written(&VectorAddInput::Values(embedding.clone()));
+                assert_num_of_args_matches_written(&VectorSimilaritySearchInput::Values(embedding));
+            }
+            assert_num_of_args_matches_written(&VectorAddInput::Fp32(&floats));
+            assert_num_of_args_matches_written(&VectorSimilaritySearchInput::Fp32(&floats));
+            assert_num_of_args_matches_written(&VectorSimilaritySearchInput::Element("e"));
+        }
+    }
+
+    #[test]
+    fn test_expire_option_none_generates_no_args() {
+        use redis::ExpireOption;
+
+        // `NONE` writes no argument, so it must not be counted as one:
+        // containers that sum `num_of_args` (tuples, slices) would
+        // otherwise report more arguments than are actually sent.
+        assert_eq!(ExpireOption::NONE.to_redis_args().len(), 0);
+        assert_eq!(ExpireOption::NONE.num_of_args(), 0);
+        assert_eq!(ExpireOption::NONE.args_size(), 0);
+        assert_arg_metadata(&ExpireOption::NONE);
+
+        let tuple = ("key1", ExpireOption::NONE);
+        assert_eq!(tuple.num_of_args(), 1);
+        assert_eq!(tuple.to_redis_args().len(), 1);
+
+        for option in [
+            ExpireOption::NX,
+            ExpireOption::XX,
+            ExpireOption::GT,
+            ExpireOption::LT,
+        ] {
+            assert_eq!(option.to_redis_args().len(), 1);
+            assert_eq!(option.num_of_args(), 1);
+            assert_eq!(option.args_size(), 2);
+            assert_arg_metadata(&option);
+        }
     }
 
     #[test]

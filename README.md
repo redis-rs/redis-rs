@@ -38,14 +38,14 @@ implements the `FromRedisValue` trait.
 ```rust
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> Option<isize> {
+fn fetch_an_integer() -> redis::RedisResult<Option<isize>> {
     // connect to redis
     let client = redis::Client::open("redis://127.0.0.1/")?;
     let mut con = client.get_connection()?;
-    // `set` returns a `()`, so we don't need to specify the return type manually unlike in the previous example.
+    // `set` returns a `()`, so we don't need to specify the return type manually unlike in the next example.
     con.set("my_key", 42)?;
-    // `get_int` returns Option<isize>, as the key may not be found.
-    con.get_int("my_key").unwrap()
+    // `get_int` returns `RedisResult<Option<isize>>`: an error if the request fails, and `None` if the key isn't found.
+    con.get_int("my_key")
 }
 ```
 
@@ -214,12 +214,12 @@ you can specify multiple.
 use redis::cluster::ClusterClient;
 use redis::TypedCommands;
 
-fn fetch_an_integer() -> String {
+fn fetch_a_string() -> redis::RedisResult<Option<String>> {
     let nodes = vec!["redis://127.0.0.1/"];
-    let client = ClusterClient::new(nodes).unwrap();
-    let mut connection = client.get_connection().unwrap();
-    connection.set("test", "test_data").unwrap();
-    return connection.get("test").unwrap();
+    let client = ClusterClient::new(nodes)?;
+    let mut connection = client.get_connection()?;
+    connection.set("test", "test_data")?;
+    connection.get("test")
 }
 ```
 
@@ -232,12 +232,12 @@ with your preferred async runtime, e.g.:
 use redis::cluster::ClusterClient;
 use redis::AsyncTypedCommands;
 
-async fn fetch_an_integer() -> String {
+async fn fetch_a_string() -> redis::RedisResult<Option<String>> {
     let nodes = vec!["redis://127.0.0.1/"];
-    let client = ClusterClient::new(nodes).unwrap();
-    let mut connection = client.get_async_connection().await.unwrap();
-    connection.set("test", "test_data").await.unwrap();
-    return connection.get("test").await.unwrap();
+    let client = ClusterClient::new(nodes)?;
+    let mut connection = client.get_async_connection().await?;
+    connection.set("test", "test_data").await?;
+    connection.get("test").await
 }
 ```
 
@@ -247,29 +247,30 @@ Support for the RedisJSON Module can be enabled by specifying "json" as a featur
 
 `redis = { version = "2", features = ["json"] }`
 
-Then you can simply import the `JsonCommands` trait which will add the `json` commands to all Redis Connections (not to be confused with just `Commands` which only adds the default commands)
+Then the `json` commands are part of the `Commands` and `TypedCommands` traits (and their async variants), like the default commands.
 
 ```rust
 use redis::Client;
-use redis::JsonCommands;
+use redis::Commands;
 use redis::RedisResult;
-use redis::ToRedisArgs;
+use redis::ToSingleRedisArg;
 
 // Result returns Ok(true) if the value was set
-// Result returns Err(e) if there was an error with the server itself OR serde_json was unable to serialize the boolean
-fn set_json_bool<P: ToRedisArgs>(key: P, path: P, b: bool) -> RedisResult<bool> {
-    let client = Client::open("redis://127.0.0.1").unwrap();
-    let connection = client.get_connection().unwrap();
+// Result returns Err(e) if connecting or the command failed, OR serde_json was unable to serialize the boolean
+fn set_json_bool<P: ToSingleRedisArg>(key: P, path: P, value: bool) -> RedisResult<bool> {
+    let client = Client::open("redis://127.0.0.1")?;
+    let mut connection = client.get_connection()?;
 
-    // runs `JSON.SET {key} {path} {b}`
-    connection.json_set(key, path, b)?
+    // runs `JSON.SET {key} {path} {value}`
+    connection.json_set(key, path, &value)
 }
 
 ```
 
 To parse the results, you'll need to use `serde_json` (or some other json lib) to deserialize
-the results from the bytes. It will always be a `Vec`, if no results were found at the path it'll
-be an empty `Vec`. If you want to handle deserialization and `Vec` unwrapping automatically,
+the results from the bytes. With a JSONPath path (one starting with `$`), the result is a JSON array, so
+deserialize it into a `Vec`; it is an empty `Vec` if nothing matched the path. A legacy path (like `.`)
+returns the single value instead. If you want to handle deserialization and `Vec` unwrapping automatically,
 you can use the `Json` wrapper from the
 [redis-macros](https://github.com/daniel7grant/redis-macros/#json-wrapper-with-redisjson) crate.
 

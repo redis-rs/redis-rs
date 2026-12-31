@@ -1,5 +1,7 @@
 //! Defines types to use with the ACL commands.
 
+use std::fmt;
+
 use crate::errors::ParsingError;
 use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, Value};
 
@@ -11,7 +13,7 @@ macro_rules! not_convertible_error {
 
 /// ACL rules are used in order to activate or remove a flag, or to perform a
 /// given change to the user ACL, which under the hood are just single words.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Rule {
     /// Enable the user: it is possible to authenticate as this user.
@@ -51,6 +53,12 @@ pub enum Rule {
 
     /// Add a pattern of keys that can be mentioned as part of commands.
     Pattern(String),
+    /// Add a pattern of keys that can only be read from (`%R~pattern`).
+    /// Only supported in Redis 7.0 and later.
+    ReadPattern(String),
+    /// Add a pattern of keys that can only be written to (`%W~pattern`).
+    /// Only supported in Redis 7.0 and later.
+    WritePattern(String),
     /// Alias for `~*`.
     AllKeys,
     /// Flush the list of allowed keys patterns.
@@ -83,6 +91,44 @@ pub enum Rule {
     Other(String),
 }
 
+impl fmt::Debug for Rule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use self::Rule::*;
+
+        // Passwords and their hashes must not be printed. There's no wildcard arm, so that adding
+        // a rule breaks this impl.
+        let (name, value): (_, &dyn fmt::Debug) = match self {
+            AddPass(_) => ("AddPass", &"<redacted>"),
+            RemovePass(_) => ("RemovePass", &"<redacted>"),
+            AddHashedPass(_) => ("AddHashedPass", &"<redacted>"),
+            RemoveHashedPass(_) => ("RemoveHashedPass", &"<redacted>"),
+
+            AddCommand(cmd) => ("AddCommand", cmd),
+            RemoveCommand(cmd) => ("RemoveCommand", cmd),
+            AddCategory(cat) => ("AddCategory", cat),
+            RemoveCategory(cat) => ("RemoveCategory", cat),
+            Pattern(pat) => ("Pattern", pat),
+            ReadPattern(pat) => ("ReadPattern", pat),
+            WritePattern(pat) => ("WritePattern", pat),
+            Channel(pat) => ("Channel", pat),
+            Selector(rules) => ("Selector", rules),
+            Other(raw) => ("Other", raw),
+
+            On => return f.write_str("On"),
+            Off => return f.write_str("Off"),
+            AllCommands => return f.write_str("AllCommands"),
+            NoCommands => return f.write_str("NoCommands"),
+            NoPass => return f.write_str("NoPass"),
+            ResetPass => return f.write_str("ResetPass"),
+            AllKeys => return f.write_str("AllKeys"),
+            ResetKeys => return f.write_str("ResetKeys"),
+            ResetChannels => return f.write_str("ResetChannels"),
+            Reset => return f.write_str("Reset"),
+        };
+        f.debug_tuple(name).field(value).finish()
+    }
+}
+
 impl ToRedisArgs for Rule {
     fn write_redis_args<W>(&self, out: &mut W)
     where
@@ -109,6 +155,8 @@ impl ToRedisArgs for Rule {
             ResetPass => out.write_arg(b"resetpass"),
 
             Pattern(pat) => out.write_arg_fmt(format_args!("~{pat}")),
+            ReadPattern(pat) => out.write_arg_fmt(format_args!("%R~{pat}")),
+            WritePattern(pat) => out.write_arg_fmt(format_args!("%W~{pat}")),
             AllKeys => out.write_arg(b"allkeys"),
             ResetKeys => out.write_arg(b"resetkeys"),
             Channel(pat) => out.write_arg_fmt(format_args!("&{pat}")),
@@ -194,9 +242,12 @@ pub struct AclInfo {
     /// [4]: ./enum.Rule.html#variant.RemoveCategory
     pub commands: Vec<Rule>,
     /// Describes patterns of keys which the user can access. Represented by
-    /// [`Rule::Pattern`][1].
+    /// [`Rule::Pattern`][1], or by [`Rule::ReadPattern`][2] and
+    /// [`Rule::WritePattern`][3] for read-only and write-only patterns.
     ///
     /// [1]: ./enum.Rule.html#variant.Pattern
+    /// [2]: ./enum.Rule.html#variant.ReadPattern
+    /// [3]: ./enum.Rule.html#variant.WritePattern
     pub keys: Vec<Rule>,
     /// Describes pub/sub channel patterns. Represented by [`Rule::Channel`][1].
     ///
@@ -309,14 +360,18 @@ impl AclInfo {
                         }
                         s.split_whitespace()
                             .map(|tok| {
-                                let tok = if let Some(tok) = tok.strip_prefix('~') {
-                                    tok
+                                if let Some(pattern) = tok.strip_prefix("%R~") {
+                                    Ok(Rule::ReadPattern(pattern.to_owned()))
+                                } else if let Some(pattern) = tok.strip_prefix("%W~") {
+                                    Ok(Rule::WritePattern(pattern.to_owned()))
+                                } else if tok.starts_with('%') {
+                                    // Sent as written, unlike `Pattern`, which gets a `~`.
+                                    Ok(Rule::Other(tok.to_owned()))
                                 } else {
-                                    tok
-                                };
-                                match tok {
-                                    "*" => Ok(Rule::AllKeys),
-                                    _ => Ok(Rule::Pattern(tok.to_owned())),
+                                    match tok.strip_prefix('~').unwrap_or(tok) {
+                                        "*" => Ok(Rule::AllKeys),
+                                        pattern => Ok(Rule::Pattern(pattern.to_owned())),
+                                    }
                                 }
                             })
                             .collect::<Result<_, ParsingError>>()?
@@ -466,6 +521,8 @@ mod tests {
         );
         assert_args!(NoPass, b"nopass");
         assert_args!(Pattern("pat:*".to_owned()), b"~pat:*");
+        assert_args!(ReadPattern("pat:*".to_owned()), b"%R~pat:*");
+        assert_args!(WritePattern("pat:*".to_owned()), b"%W~pat:*");
         assert_args!(AllKeys, b"allkeys");
         assert_args!(ResetKeys, b"resetkeys");
         assert_args!(Reset, b"reset");
@@ -564,6 +621,74 @@ mod tests {
                     Rule::Pattern("key2".to_owned()),
                 ],
             }
+        );
+    }
+
+    #[test]
+    fn test_read_and_write_only_key_patterns() {
+        let redis_value = Value::Array(vec![
+            Value::BulkString("keys".into()),
+            Value::BulkString("~app:* %R~config:* %W~* ~%odd".into()),
+            Value::BulkString("selectors".into()),
+            Value::Array(vec![Value::Array(vec![
+                Value::BulkString("keys".into()),
+                Value::BulkString("%R~key2".into()),
+            ])]),
+        ]);
+        let acl_info = AclInfo::from_redis_value_ref(&redis_value).unwrap();
+
+        assert_eq!(
+            acl_info.keys,
+            vec![
+                Rule::Pattern("app:*".to_owned()),
+                Rule::ReadPattern("config:*".to_owned()),
+                Rule::WritePattern("*".to_owned()),
+                Rule::Pattern("%odd".to_owned()),
+            ]
+        );
+        assert_eq!(
+            acl_info.selectors,
+            vec![Rule::ReadPattern("key2".to_owned())]
+        );
+        assert_eq!(
+            acl_info.keys.to_redis_args(),
+            vec![
+                b"~app:*".to_vec(),
+                b"%R~config:*".to_vec(),
+                b"%W~*".to_vec(),
+                b"~%odd".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_does_not_print_passwords() {
+        for rule in [
+            Rule::AddPass("hunter2".to_owned()),
+            Rule::RemovePass("hunter2".to_owned()),
+            Rule::AddHashedPass("hunter2".to_owned()),
+            Rule::RemoveHashedPass("hunter2".to_owned()),
+        ] {
+            let info = AclInfo {
+                passwords: vec![rule],
+                ..Default::default()
+            };
+            let debug = format!("{info:?}");
+            assert!(debug.contains("Pass(\"<redacted>\")"), "{debug}");
+            assert!(!debug.contains("hunter2"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn debug_prints_other_rules() {
+        let rules = vec![
+            Rule::On,
+            Rule::AddCommand("get".to_owned()),
+            Rule::Selector(vec![Rule::Pattern("a*".to_owned()), Rule::AllCommands]),
+        ];
+        assert_eq!(
+            format!("{rules:?}"),
+            r#"[On, AddCommand("get"), Selector([Pattern("a*"), AllCommands])]"#
         );
     }
 }

@@ -96,7 +96,7 @@ impl<T: ToRedisArgs> ToRedisArgs for Coord<T> {
     }
 
     fn num_of_args(&self) -> usize {
-        2
+        self.longitude.num_of_args() + self.latitude.num_of_args()
     }
 }
 
@@ -227,7 +227,7 @@ impl ToRedisArgs for RadiusOptions {
         match self.order {
             RadiusOrder::Asc => out.write_arg(b"ASC"),
             RadiusOrder::Desc => out.write_arg(b"DESC"),
-            _ => (),
+            RadiusOrder::Unsorted => (),
         }
 
         if let Some(ref store) = self.store {
@@ -261,10 +261,10 @@ impl ToRedisArgs for RadiusOptions {
         }
         match self.order {
             RadiusOrder::Asc | RadiusOrder::Desc => n += 1,
-            _ => {}
+            RadiusOrder::Unsorted => {}
         }
-        n += 1 + self.store.as_ref().map(|v| v.len()).unwrap_or(0);
-        n += 1 + self.store_dist.as_ref().map(|v| v.len()).unwrap_or(0);
+        n += self.store.as_ref().map_or(0, |v| 1 + v.len());
+        n += self.store_dist.as_ref().map_or(0, |v| 1 + v.len());
         n
     }
 }
@@ -419,5 +419,29 @@ mod tests {
             "10",
             "ASC"
         );
+    }
+
+    #[test]
+    fn test_num_of_args_matches_written_args() {
+        let options = [
+            RadiusOptions::default(),
+            RadiusOptions::default().order(RadiusOrder::Desc),
+            RadiusOptions::default()
+                .with_coord()
+                .with_dist()
+                .with_hash()
+                .limit(10)
+                .order(RadiusOrder::Asc)
+                .store("dst")
+                .store_dist("dst_dist"),
+        ];
+        for opts in options {
+            assert_eq!(opts.num_of_args(), opts.to_redis_args().len(), "{opts:?}");
+        }
+
+        let coord = Coord::lon_lat(Some(1.0), None::<f64>);
+        assert_eq!(coord.num_of_args(), coord.to_redis_args().len());
+        let coord = Coord::lon_lat(1.0, 2.0);
+        assert_eq!(coord.num_of_args(), coord.to_redis_args().len());
     }
 }

@@ -13,7 +13,7 @@ use crate::aio::{AsyncStream, RedisRuntime};
 use crate::types::RedisResult;
 
 #[cfg(all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp")))]
-use crate::connection::create_native_tls_connector_builder;
+use crate::connection::{create_native_tls_connector_builder, native_tls_handshake_error};
 #[cfg(all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp")))]
 use async_native_tls::{TlsConnector, TlsStream};
 
@@ -194,6 +194,7 @@ impl RedisRuntime for Smol {
         Ok(tls_connector
             .connect(hostname, tcp_stream)
             .await
+            .map_err(native_tls_handshake_error)
             .map(|con| Self::TcpTls(SmolWrapped::new(Box::new(con))))?)
     }
 

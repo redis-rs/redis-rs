@@ -1546,6 +1546,79 @@ mod basic_async {
             assert_matches!(rx.try_recv(), Err(_));
         }
 
+        // A server that sends the confirmations of a resubscription far apart, which happens with
+        // a real server when there are many channels or when the network is slow.
+        #[cfg(feature = "connection-manager")]
+        #[async_test]
+        async fn test_manager_resubscription_awaits_all_confirmations() {
+            fn fake_redis(listener: std::net::TcpListener) {
+                use std::io::Write;
+
+                for is_reconnected in [false, true] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut parser = redis::Parser::new();
+
+                    while let Ok(request) = parser.parse_value(&mut reader) {
+                        let args: Vec<String> = redis::from_redis_value(request).unwrap();
+                        match args[0].as_str() {
+                            "HELLO" => stream.write_all(b"%0\r\n").unwrap(),
+                            "CLIENT" => stream.write_all(b"+OK\r\n").unwrap(),
+                            "SUBSCRIBE" | "PSUBSCRIBE" => {
+                                for channel in &args[1..] {
+                                    if is_reconnected {
+                                        std::thread::sleep(Duration::from_millis(50));
+                                    }
+                                    let kind = args[0].to_lowercase();
+                                    write!(
+                                        stream,
+                                        ">3\r\n${}\r\n{kind}\r\n${}\r\n{channel}\r\n:1\r\n",
+                                        kind.len(),
+                                        channel.len()
+                                    )
+                                    .unwrap();
+                                }
+                                if !is_reconnected && args[0] == "PSUBSCRIBE" {
+                                    // Drops the connection.
+                                    break;
+                                }
+                            }
+                            "ECHO" => {
+                                write!(stream, "+{}\r\n", args[1]).unwrap();
+                            }
+                            command => panic!("unexpected command {command}"),
+                        }
+                    }
+                }
+            }
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || fake_redis(listener));
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let config = redis::aio::ConnectionManagerConfig::new()
+                .set_push_sender(tx)
+                .set_automatic_resubscription()
+                .set_response_timeout(Some(Duration::from_secs(5)));
+            let client =
+                redis::Client::open(format!("redis://127.0.0.1:{port}/?protocol=resp3")).unwrap();
+            let mut manager = client
+                .get_connection_manager_with_config(config)
+                .await
+                .unwrap();
+            manager.subscribe(&["a", "b", "c"]).await.unwrap();
+            manager.psubscribe(&["d*", "e*"]).await.unwrap();
+
+            while rx.recv().await.unwrap().kind != PushKind::Disconnection {}
+
+            // The confirmations of the resubscription must not be taken as these replies.
+            for i in 0..5 {
+                let reply: Value = cmd("ECHO").arg(i).query_async(&mut manager).await.unwrap();
+                assert_eq!(reply, Value::SimpleString(i.to_string()));
+            }
+        }
+
         // Runs `command` concurrently with a PING on a clone of the sink, and asserts that the
         // command succeeded and that the PING response wasn't corrupted by the command's
         // confirmations.
@@ -2288,6 +2361,26 @@ mod basic_async {
     }
 
     #[async_test]
+    async fn test_select_db_out_of_range() {
+        let ctx = TestContext::default();
+        let redis = redis_settings().set_db(100_000);
+        let connection_info = ctx.server.connection_info().set_redis_settings(redis);
+        let client = redis::Client::open(connection_info).unwrap();
+
+        let err = client
+            .get_multiplexed_async_connection()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.kind(),
+            ServerErrorKind::DbIndexOutOfRange.into(),
+            "{err}"
+        );
+        assert_eq!(err.code(), Some("ERR"));
+    }
+
+    #[async_test]
     async fn test_multiplexed_connection_send_single_disconnect_on_connection_failure() {
         let mut ctx = TestContext::default();
         if !ctx.protocol.supports_resp3() {
@@ -2528,6 +2621,97 @@ mod basic_async {
                 }
             }
             panic!("Failed to reconnect after multiple attempts");
+        }
+
+        #[async_test]
+        async fn test_lazy_connection_manager_reconnects_after_non_io_connection_error() {
+            let ctx = TestContext::default();
+
+            // The user doesn't exist yet, so connecting fails with a non-I/O error.
+            let connection_info = ctx.server.connection_info().set_redis_settings(
+                redis_settings()
+                    .set_username("manager_user")
+                    .set_password("password"),
+            );
+            let client = redis::Client::open(connection_info).unwrap();
+            let config = redis::aio::ConnectionManagerConfig::new().set_number_of_retries(0);
+            let mut manager = client.get_connection_manager_lazy(config).unwrap();
+
+            let err = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+            assert!(!err.is_io_error(), "{err}");
+
+            let mut admin = ctx.async_connection().await.unwrap();
+            cmd("ACL")
+                .arg("SETUSER")
+                .arg("manager_user")
+                .arg("on")
+                .arg(">password")
+                .arg("+@all")
+                .exec_async(&mut admin)
+                .await
+                .unwrap();
+
+            for _ in 0..5 {
+                if cmd("PING").exec_async(&mut manager).await.is_ok() {
+                    return;
+                }
+                sleep(Duration::from_millis(10).into()).await;
+            }
+            panic!("Failed to reconnect after a non-I/O connection error");
+        }
+
+        #[async_test]
+        async fn test_connection_manager_does_not_retry_config_errors() {
+            let ctx = TestContext::default();
+            let invalid_db_client = redis::Client::open(
+                ctx.server
+                    .connection_info()
+                    .set_redis_settings(redis_settings().set_db(100_000)),
+            )
+            .unwrap();
+
+            let base_config = redis::aio::ConnectionManagerConfig::new()
+                .set_min_delay(Duration::from_secs(10))
+                .set_number_of_retries(3);
+
+            let cases = [
+                (
+                    &ctx.client,
+                    base_config.clone().set_concurrency_limit(0),
+                    redis::ErrorKind::InvalidClientConfig,
+                ),
+                (
+                    &invalid_db_client,
+                    base_config,
+                    ServerErrorKind::DbIndexOutOfRange.into(),
+                ),
+            ];
+
+            for (client, config, expected_kind) in cases {
+                let start = std::time::Instant::now();
+                let err = client
+                    .get_connection_manager_with_config(config.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), expected_kind, "{err}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "config error should fail immediately without backoff retries (took {:?})",
+                    start.elapsed()
+                );
+
+                let mut manager = client.get_connection_manager_lazy(config).unwrap();
+                let start = std::time::Instant::now();
+                let err1 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+                let err2 = cmd("PING").exec_async(&mut manager).await.unwrap_err();
+                assert_eq!(err1.kind(), expected_kind, "{err1}");
+                assert_eq!(err2.kind(), expected_kind, "{err2}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "lazy manager should not retry config errors (took {:?})",
+                    start.elapsed()
+                );
+            }
         }
 
         #[async_test]

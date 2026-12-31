@@ -516,6 +516,25 @@ pub async fn assert_empty_unsubscribe_does_not_corrupt_connection_on<C: Subscrip
 
     // The staying subscription of the tested kind still receives messages.
     assert_message_push(kind, &mut request_conn, rx, &extra, &extra).await;
+
+    // Another zero-argument unsubscribe of the tested kind is confirmed once for each of the
+    // subscriptions that were added after the first one, which removed all of the others.
+    let extra_b = format!("{tag}-empty-extra-b");
+    kind.subscribe_on(&mut conn, &[&extra_b]).await.unwrap();
+    assert_confirmation(rx, kind.confirmation_push_kind(true), &extra_b, 2).await;
+
+    let mut command_conn = conn.clone();
+    assert_requests_uncorrupted_during(kind.unsubscribe_on(&mut command_conn, &[]), &conn, &key)
+        .await;
+
+    assert_unordered_confirmations(
+        rx,
+        kind.confirmation_push_kind(false),
+        &[extra.as_str(), extra_b.as_str()],
+        &[0, 1],
+    )
+    .await;
+    assert_no_more_pushes(rx);
 }
 
 /// A scenario that is tested on every connection type that the fix covers.

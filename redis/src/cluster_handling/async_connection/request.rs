@@ -25,6 +25,7 @@ use super::{
 };
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum CmdArg<C> {
     Cmd {
         cmd: Arc<Cmd>,
@@ -39,6 +40,7 @@ pub(super) enum CmdArg<C> {
     Reconnect(NodeAddress),
 }
 
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum Retry<C> {
     Immediately {
         request: PendingRequest<C>,
@@ -124,6 +126,7 @@ pin_project! {
 }
 
 // A wrapper that defines the expectation regarding the result of a request.
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum ResultExpectation {
     // request was received from the user, and so must continue as long as the sender is alive
     External(oneshot::Sender<RedisResult<Response>>),
@@ -147,6 +150,7 @@ impl ResultExpectation {
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct PendingRequest<C> {
     pub(super) retry: u32,
     pub(super) sender: ResultExpectation,
@@ -188,7 +192,7 @@ pub(crate) fn choose_response<C>(
                     .iter()
                     .position(|value| value.is_error_that_requires_action())
                     .map(|position| values[position].clone().extract_error().unwrap_err()),
-                _ => None,
+                Response::Single(_) => None,
             } {
                 error
             } else {
@@ -226,6 +230,10 @@ pub(crate) fn choose_response<C>(
         actionable_in_transaction.map_or_else(|| err.redirect_node(), ServerError::redirect_node);
 
     match (target, retry_method) {
+        (OperationTarget::UnknownUserRequestedAddress, _) => {
+            request.sender.send(Err(err));
+            (None, PollFlushAction::None)
+        }
         (_, RetryMethod::ReconnectFromInitialConnections) => {
             let retry = retry_or_send!(|mut request: PendingRequest<C>| {
                 request.cmd.reset_routing();
@@ -422,11 +430,11 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
-        if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Ask(ADDRESS)));
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::Immediately { request, .. })
+                if get_redirect(&request) == Some(Redirect::Ask(ADDRESS))
+        );
         assert_eq!(next, PollFlushAction::None);
 
         // try the same, without remaining retries
@@ -448,11 +456,11 @@ mod tests {
         let retry_params = RetryParams::default();
         let (retry, next) = choose_response(result, request, &retry_params);
 
-        if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::Immediately { request, .. })
+                if get_redirect(&request) == Some(Redirect::Moved(ADDRESS))
+        );
         assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 7 });
         assert_matches!(receiver.try_recv(), Err(_));
 
@@ -477,11 +485,10 @@ mod tests {
 
         // READONLY has no redirect address, so the request keeps its (slot-based) routing
         // and is retried after a sleep once the slot map has been rebuilt.
-        if let Some(super::Retry::MoveToPending { request }) = retry {
-            assert!(get_redirect(&request).is_none());
-        } else {
-            panic!("Expected a move-to-pending");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::MoveToPending { request }) if get_redirect(&request).is_none()
+        );
         assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
         assert_matches!(receiver.try_recv(), Err(_));
 
@@ -541,11 +548,11 @@ mod tests {
         );
         let (retry, next) = choose_response(result, request, &retry_params);
 
-        if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Moved(ADDRESS)));
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::Immediately { request, .. })
+                if get_redirect(&request) == Some(Redirect::Moved(ADDRESS))
+        );
         assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
         assert_matches!(receiver.try_recv(), Err(_));
 
@@ -579,11 +586,11 @@ mod tests {
         );
         let (retry, next) = choose_response(result, request, &retry_params);
 
-        if let Some(super::Retry::Immediately { request, .. }) = retry {
-            assert_eq!(get_redirect(&request), Some(Redirect::Ask(ADDRESS)));
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::Immediately { request, .. })
+                if get_redirect(&request) == Some(Redirect::Ask(ADDRESS))
+        );
         assert_eq!(next, PollFlushAction::None);
         assert_matches!(receiver.try_recv(), Err(_));
     }
@@ -628,11 +635,10 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
-        if let Some(super::Retry::AfterSleep { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::AfterSleep { request, .. }) if get_redirect(&request).is_none()
+        );
         assert_eq!(next, PollFlushAction::RebuildSlots { from_epoch: 0 });
 
         // try the same, without remaining retries
@@ -646,6 +652,26 @@ mod tests {
     }
 
     #[test]
+    fn unknown_user_requested_address_returns_error_without_retry_or_recovery() {
+        let retry_params = RetryParams::default();
+        let (request, mut receiver) = request_and_receiver(retry_params.number_of_retries - 1);
+        let error = RedisError::from((
+            crate::ErrorKind::ClusterConnectionNotFound,
+            "Requested connection not found",
+            ADDRESS.to_string(),
+        ));
+        let result = (OperationTarget::UnknownUserRequestedAddress, 0, Err(error));
+
+        let (retry, action) = choose_response(result, request, &retry_params);
+
+        let error = receiver.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::ClusterConnectionNotFound);
+        assert_eq!(error.detail(), Some(ADDRESS.to_string().as_str()));
+        assert!(retry.is_none());
+        assert_eq!(action, PollFlushAction::None);
+    }
+
+    #[test]
     fn complete_disconnect_should_reconnect_from_initial_nodes_regardless_of_target() {
         let err = || RedisError::from((crate::ErrorKind::ClusterConnectionNotFound, ""));
 
@@ -655,11 +681,10 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
-        if let Some(super::Retry::MoveToPending { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::MoveToPending { request, .. }) if get_redirect(&request).is_none()
+        );
         assert_eq!(next, PollFlushAction::ReconnectFromInitialConnections);
 
         // try the same, with a different target
@@ -668,11 +693,10 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
-        if let Some(super::Retry::MoveToPending { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::MoveToPending { request, .. }) if get_redirect(&request).is_none()
+        );
         assert_eq!(next, PollFlushAction::ReconnectFromInitialConnections);
 
         // and another target
@@ -681,11 +705,10 @@ mod tests {
         let (retry, next) = choose_response(result, request, &retry_params);
 
         assert_matches!(receiver.try_recv(), Err(_));
-        if let Some(super::Retry::MoveToPending { request, .. }) = retry {
-            assert!(get_redirect(&request).is_none());
-        } else {
-            panic!("Expected retry");
-        }
+        assert_matches!(
+            retry,
+            Some(Retry::MoveToPending { request, .. }) if get_redirect(&request).is_none()
+        );
         assert_eq!(next, PollFlushAction::ReconnectFromInitialConnections);
     }
 }

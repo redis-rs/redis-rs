@@ -97,9 +97,9 @@ use redis::{RedisFuture, aio::ConnectionLike as AioConnectionLike};
 
 pub use test_context::{TestContext, TestContextBuilder};
 pub use version::{
-    AvailableComponents, REDIS_BLOOM_ANY, REDIS_CE_6_0, REDIS_CE_7_0, REDIS_CE_7_2, REDIS_CE_7_4,
-    REDIS_CE_8_0, REDIS_CE_8_2, REDIS_CE_8_4, REDIS_CE_8_6, REDIS_CE_8_8, REDIS_JSON_8_8,
-    TestContextVersioning, VALKEY_8_1, VALKEY_9_0, VALKEY_9_1,
+    AvailableComponents, REDIS_BLOOM_ANY, REDIS_CE_6_0, REDIS_CE_6_2, REDIS_CE_7_0, REDIS_CE_7_2,
+    REDIS_CE_7_4, REDIS_CE_8_0, REDIS_CE_8_2, REDIS_CE_8_4, REDIS_CE_8_6, REDIS_CE_8_8,
+    REDIS_JSON_8_8, TestContextVersioning, VALKEY_8_1, VALKEY_9_0, VALKEY_9_1,
 };
 
 /// Helper trait for converting test values into a `redis::Value` returned from a

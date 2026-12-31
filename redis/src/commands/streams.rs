@@ -35,6 +35,12 @@ impl ToRedisArgs for StreamMaxlen {
         out.write_arg(ch.as_bytes());
         val.write_redis_args(out);
     }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::Equals(_) | Self::Approx(_) => 3,
+        }
+    }
 }
 
 /// Utility enum for passing the trim mode`[=|~]`
@@ -114,6 +120,12 @@ impl ToRedisArgs for StreamTrimStrategy {
         if let Some(limit) = limit {
             out.write_arg(b"LIMIT");
             limit.write_redis_args(out);
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::MaxLen(_, _, limit) | Self::MinId(_, _, limit) => 3 + limit.map_or(0, |_| 2),
         }
     }
 }
@@ -213,6 +225,13 @@ impl ToRedisArgs for StreamIdempotencyMode {
                 out.write_arg(b"IDMPAUTO");
                 out.write_arg(producer_id.as_bytes());
             }
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match self {
+            Self::Manual { .. } => 3,
+            Self::Automatic { .. } => 2,
         }
     }
 }
@@ -596,6 +615,39 @@ impl ToRedisArgs for StreamClaimOptions {
     }
 }
 
+/// Builder options for the [`xpending_options`] command.
+///
+/// [`xpending_options`]: ../trait.Commands.html#method.xpending_options
+#[derive(Default, Debug)]
+pub struct StreamPendingOptions {
+    idle: Option<usize>,
+    consumer: Vec<Vec<u8>>,
+}
+
+impl StreamPendingOptions {
+    /// Only return messages that have been idle for at least this many milliseconds.
+    ///
+    /// Requires Redis 6.2 or later.
+    pub fn idle(mut self, milliseconds: usize) -> Self {
+        self.idle = Some(milliseconds);
+        self
+    }
+
+    /// Only return messages owned by this consumer.
+    pub fn consumer(mut self, consumer: impl ToSingleRedisArg) -> Self {
+        self.consumer = consumer.to_redis_args();
+        self
+    }
+
+    pub(super) fn idle_args(&self) -> Option<(&'static str, usize)> {
+        self.idle.map(|milliseconds| ("IDLE", milliseconds))
+    }
+
+    pub(super) fn consumer_args(&self) -> &[Vec<u8>] {
+        &self.consumer
+    }
+}
+
 /// Argument to `StreamReadOptions`
 /// Represents the Redis `GROUP <groupname> <consumername>` cmd arg.
 /// This option will toggle the cmd from `XREAD` to `XREADGROUP`
@@ -801,7 +853,7 @@ impl StreamPendingReply {
 #[non_exhaustive]
 #[derive(Default, Debug, Clone)]
 pub struct StreamPendingData {
-    /// Limit on the number of messages to return per call.
+    /// Total number of pending messages in the consumer group.
     pub count: usize,
     /// ID for the first pending record.
     pub start_id: String,
@@ -813,14 +865,15 @@ pub struct StreamPendingData {
     pub consumers: Vec<StreamInfoConsumer>,
 }
 
-/// Reply type used with [`xpending_count`] and
-/// [`xpending_consumer_count`] commands.
+/// Reply type used with [`xpending_count`], [`xpending_consumer_count`], and
+/// [`xpending_options`] commands.
 ///
 /// Data returned here have been fetched from the stream without
 /// any acknowledgement.
 ///
 /// [`xpending_count`]: ../trait.Commands.html#method.xpending_count
 /// [`xpending_consumer_count`]: ../trait.Commands.html#method.xpending_consumer_count
+/// [`xpending_options`]: ../trait.Commands.html#method.xpending_options
 ///
 #[non_exhaustive]
 #[derive(Default, Debug, Clone)]
@@ -932,7 +985,7 @@ pub struct StreamInfoGroupsReply {
 #[non_exhaustive]
 #[derive(Default, Debug, Clone)]
 pub struct StreamInfoConsumer {
-    /// Name of the consumer group.
+    /// Name of the consumer.
     pub name: String,
     /// Number of pending messages for this specific consumer.
     pub pending: usize,
@@ -1135,16 +1188,25 @@ type SRRows = Vec<HashMap<String, Vec<HashMap<String, HashMap<String, Value>>>>>
 type SRClaimRows =
     Vec<HashMap<String, Vec<(String, HashMap<String, Value>, Option<usize>, Option<usize>)>>>;
 
+/// Converts `v` without taking it. For a RESP3 map, `from_redis_value_ref`
+/// clones each entry and then copies it again, so clone the map once instead.
+fn parse_borrowed<T: FromRedisValue>(v: &Value) -> Result<T, ParsingError> {
+    match v {
+        Value::Map(_) => from_redis_value(v.clone()),
+        _ => from_redis_value_ref(v),
+    }
+}
+
 impl FromRedisValue for StreamReadReply {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         // Try to parse as the standard format first
-        if let Ok(rows) = from_redis_value::<SRRows>(v.clone()) {
+        if let Ok(rows) = parse_borrowed::<SRRows>(&v) {
             return Ok(Self::from_standard_rows(rows));
         }
 
         // If that fails, try to parse as XREADGROUP with CLAIM format
         // Format: [[stream_name, [[id, [field, value, ...], ms_elapsed, delivery_count], ...]]]
-        if let Ok(rows) = from_redis_value::<SRClaimRows>(v.clone()) {
+        if let Ok(rows) = parse_borrowed::<SRClaimRows>(&v) {
             return Ok(Self::from_claim_rows(rows));
         }
 
@@ -1487,7 +1549,7 @@ impl FromRedisValue for XDelExStatusCode {
                 2 => Ok(Self::NotDeletedUnacknowledgedOrStillReferenced),
                 _ => Err(format!("Invalid XDelExStatusCode status code: {code}").into()),
             },
-            _ => Err(arcstr::literal!("Response type not XAckDelStatusCode compatible").into()),
+            _ => Err(arcstr::literal!("Response type not XDelExStatusCode compatible").into()),
         }
     }
 }
@@ -1595,7 +1657,7 @@ impl FromRedisValue for XAckDelStatusCode {
                 -1 => Ok(Self::IdNotFound),
                 1 => Ok(Self::AcknowledgedAndDeleted),
                 2 => Ok(Self::AcknowledgedNotDeletedStillReferenced),
-                _ => Err(arcstr::literal!("Invalid XAckDelStatusCode status code: {code}").into()),
+                _ => Err(format!("Invalid XAckDelStatusCode status code: {code}").into()),
             },
             _ => Err(arcstr::literal!("Response type not XAckDelStatusCode compatible").into()),
         }
@@ -1795,6 +1857,34 @@ mod tests {
             assert_eq!(reply.length, 1000);
             assert_eq!(reply.radix_tree_keys, 10);
             assert_eq!(reply.radix_tree_nodes, 26);
+        }
+    }
+
+    mod status_codes {
+        use super::*;
+        use crate::{ErrorKind, RedisError, Value};
+
+        #[test]
+        fn xackdel_unknown_code() {
+            let err =
+                RedisError::from(XAckDelStatusCode::from_redis_value(Value::Int(3)).unwrap_err());
+            assert_eq!(err.kind(), ErrorKind::Parse);
+            assert!(
+                err.to_string()
+                    .contains("Invalid XAckDelStatusCode status code: 3"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn xdelex_non_integer_reply() {
+            let err = RedisError::from(XDelExStatusCode::from_redis_value(Value::Nil).unwrap_err());
+            assert_eq!(err.kind(), ErrorKind::Parse);
+            assert!(
+                err.to_string()
+                    .contains("Response type not XDelExStatusCode compatible"),
+                "unexpected error: {err}"
+            );
         }
     }
 

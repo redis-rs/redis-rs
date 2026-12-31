@@ -357,7 +357,8 @@ mod cluster {
             .arg("foo")
             .arg(42)
             .ignore()
-            .cmd(" SCRIPT kill ")
+            .cmd("SCRIPT")
+            .arg("kill")
             .exec(&mut con)
             .unwrap_err();
 
@@ -484,6 +485,23 @@ mod cluster {
         let live_pipeline_key = format!("{{{live_tag}}}pipeline");
         let dead_key = format!("{{{dead_tag}}}value");
 
+        let live_slot: u16 = cmd("CLUSTER")
+            .arg("KEYSLOT")
+            .arg(&live_key)
+            .query(&mut con)
+            .unwrap();
+        let live_route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+            live_slot,
+            SlotAddr::Master,
+        )));
+        let live_client_id = |con: &mut ClusterConnection| -> i64 {
+            let value = con
+                .route_command(cmd("CLIENT").arg("ID"), live_route.clone())
+                .unwrap();
+            from_redis_value(value).unwrap()
+        };
+        let client_id = live_client_id(&mut con);
+
         cluster.cluster.servers[dead_node].stop();
 
         // The pipeline writes to the nodes in no fixed order. Whenever the live node comes first,
@@ -494,6 +512,10 @@ mod cluster {
             let mut pipe = cluster_pipe();
             pipe.get(&live_pipeline_key).get(&dead_key);
             pipe.query::<Vec<String>>(&mut con).unwrap_err();
+
+            // The pipeline's replies were read from the live node, so its connection was left in
+            // sync and kept, rather than dropped and reconnected on the next command.
+            assert_eq!(live_client_id(&mut con), client_id);
 
             let value: String = con.get(&live_key).unwrap();
             assert_eq!(value, live_key);

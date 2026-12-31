@@ -5,9 +5,10 @@ use crate::connection::{
     connection_setup_pipeline,
 };
 use crate::io::AsyncDNSResolver;
+use crate::known_commands::KnownCommand;
 use crate::pipeline::ExpectedConfirmations;
 use crate::types::{RedisFuture, RedisResult, Value};
-use crate::{ErrorKind, PushInfo, RedisError, ToRedisArgs, errors::closed_connection_error};
+use crate::{PushInfo, RedisError, ToRedisArgs, errors::closed_connection_error};
 use ::tokio::io::{AsyncRead, AsyncWrite};
 use futures_util::{
     future::{Future, FutureExt},
@@ -114,17 +115,17 @@ pub(crate) enum SubscribeLikeCommand {
 }
 
 impl SubscribeLikeCommand {
-    /// The name of the command as sent to the server.
-    pub(crate) fn name(self) -> &'static str {
+    /// The command as sent to the server.
+    pub(crate) const fn known_command(self) -> KnownCommand {
         match self {
-            Self::Subscribe => "SUBSCRIBE",
-            Self::Unsubscribe => "UNSUBSCRIBE",
-            Self::PSubscribe => "PSUBSCRIBE",
-            Self::PUnsubscribe => "PUNSUBSCRIBE",
+            Self::Subscribe => KnownCommand::Subscribe,
+            Self::Unsubscribe => KnownCommand::Unsubscribe,
+            Self::PSubscribe => KnownCommand::Psubscribe,
+            Self::PUnsubscribe => KnownCommand::Punsubscribe,
             #[cfg(feature = "cluster-async")]
-            Self::SSubscribe => "SSUBSCRIBE",
+            Self::SSubscribe => KnownCommand::Ssubscribe,
             #[cfg(feature = "cluster-async")]
-            Self::SUnsubscribe => "SUNSUBSCRIBE",
+            Self::SUnsubscribe => KnownCommand::Sunsubscribe,
         }
     }
 
@@ -161,7 +162,9 @@ pub(crate) async fn send_subscribe_like_command(
     let arg_count = args.num_of_args();
 
     let mut pipeline = crate::Pipeline::new();
-    pipeline.cmd(command.name()).arg(args);
+    pipeline
+        .add_command(Cmd::known(command.known_command()))
+        .arg(args);
     pipeline.subscription_confirmations = Some(command.expected_confirmations(arg_count));
 
     // The pipeline is a single server command, so it holds a single concurrency limit permit
@@ -395,8 +398,10 @@ impl AsyncDNSResolver for DefaultAsyncDNSResolver {
     }
 }
 
+// An empty result is not an error here: `resolve_socket_addrs` reports it as an I/O error for
+// every resolver, so callers that retry on I/O errors also retry on it.
 async fn get_socket_addrs(host: &str, port: u16) -> RedisResult<Vec<SocketAddr>> {
-    let socket_addrs: Vec<_> = match Runtime::locate() {
+    match Runtime::locate() {
         #[cfg(feature = "tokio-comp")]
         Runtime::Tokio => ::tokio::net::lookup_host((host, port))
             .await
@@ -407,14 +412,5 @@ async fn get_socket_addrs(host: &str, port: u16) -> RedisResult<Vec<SocketAddr>>
         Runtime::Smol => ::smol::net::resolve((host, port))
             .await
             .map_err(RedisError::from),
-    }?;
-
-    if socket_addrs.is_empty() {
-        Err(RedisError::from((
-            ErrorKind::InvalidClientConfig,
-            "No address found for host",
-        )))
-    } else {
-        Ok(socket_addrs)
     }
 }
