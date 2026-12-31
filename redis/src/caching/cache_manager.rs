@@ -20,6 +20,22 @@ pub(crate) enum CachingResult<'a> {
     Ignored,
 }
 
+/// How a command affects the client-side cache. See `CacheManager::command_effect`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandEffect {
+    /// Only reads data, so cached replies stay usable after it.
+    Read,
+    /// May write data. Cached replies for other keys stay usable, and the server
+    /// invalidates the keys it writes, but a read later in the same pipeline must
+    /// not be served from the cache, because the invalidation for the write has
+    /// not arrived yet when the pipeline is prepared.
+    MayWrite,
+    /// Changes which data cached replies refer to, or whether invalidations are
+    /// sent at all, so the whole cache is dropped. Declared per command in the
+    /// known commands table, see `KnownCommand::invalidates_cache`.
+    InvalidatesCache,
+}
+
 #[derive(Clone)]
 pub(crate) struct CacheManager {
     lru: Arc<ShardedLRU>,
@@ -117,27 +133,38 @@ impl CacheManager {
         }
     }
 
-    /// Drop every cached reply. A command that may write, or that changes
-    /// the connection context (database, authenticated user, tracking),
-    /// makes replies cached before it unsafe to serve after it, including
-    /// later in the same pipeline, where the server has not yet had a
-    /// chance to send an invalidation for the write.
-    fn invalidate_if_state_changing(&self, cmd: CmdRef<'_>) {
-        let Some(name) = cmd.arg_idx(0) else {
-            return;
+    /// How a command affects the cache, from its entry in the known commands table.
+    /// The first two arguments are passed, so that two-part names such as
+    /// `CLIENT TRACKING` are told apart from `CLIENT GETNAME`.
+    fn command_effect(cmd: CmdRef<'_>) -> CommandEffect {
+        let Some(known) = cmd
+            .arg_idx(0)
+            .and_then(|name| KnownCommand::from_parts(name, cmd.arg_idx(1)))
+        else {
+            // An unknown command is treated as a write, as documented for the table.
+            return CommandEffect::MayWrite;
         };
-        // SELECT, AUTH and friends are classified read-only for cluster
-        // routing, but they change which data later reads may see.
-        let changes_context = matches!(name, b"SELECT" | b"AUTH" | b"RESET" | b"HELLO" | b"CLIENT");
-        let may_write = KnownCommand::from_parts(name, cmd.arg_idx(1))
-            .is_none_or(|known| known.access() == Access::Write);
-        if changes_context || may_write {
-            self.lru.invalidate_all();
+        if known.invalidates_cache() {
+            CommandEffect::InvalidatesCache
+        } else if known.access() == Access::Write {
+            CommandEffect::MayWrite
+        } else {
+            CommandEffect::Read
         }
     }
 
     pub(crate) fn get_cached_cmd<'a>(&self, cmd: CmdRef<'a>) -> PrepCacheItem<'a> {
-        self.invalidate_if_state_changing(cmd);
+        // A single command that changes the connection context (database, authenticated
+        // user, tracking) makes every reply cached before it unsafe to serve after it,
+        // so the whole cache is dropped. An ordinary write needs no such handling: the
+        // server invalidates the keys it writes, and other keys stay cached.
+        if Self::command_effect(cmd) == CommandEffect::InvalidatesCache {
+            self.lru.invalidate_all();
+        }
+        self.prepare_cached_cmd(cmd)
+    }
+
+    fn prepare_cached_cmd<'a>(&self, cmd: CmdRef<'a>) -> PrepCacheItem<'a> {
         match self.cache_config.mode {
             CacheMode::All => self.get_cached_cmd_inner(cmd),
             CacheMode::OptIn => {
@@ -347,14 +374,36 @@ impl CacheManager {
         let transaction_mode = requested_pipeline.transaction_mode;
         let mut packed_pipeline = Pipeline::new();
 
+        // Once a command in the pipeline may have written, or has changed the
+        // connection context, later reads in the same pipeline go to the server
+        // and their replies are not stored: they may have been read in another
+        // database or as another user, or with tracking off, so caching them
+        // could serve them later in the wrong context or without invalidation.
+        // Reads before the first such command may still use the cache, because
+        // they precede it in the pipeline's order. An ordinary write does not
+        // drop cached replies for other keys; the server invalidates the keys
+        // it writes. A context-changing command drops the whole cache, because
+        // replies cached before it may refer to other data after it.
+        let mut bypass_cache = false;
         for cmd in requested_pipeline.cmd_iter() {
+            match Self::command_effect(cmd) {
+                CommandEffect::Read => {}
+                CommandEffect::MayWrite => bypass_cache = true,
+                CommandEffect::InvalidatesCache => {
+                    self.lru.invalidate_all();
+                    bypass_cache = true;
+                }
+            }
             if cmd.is_ignored() {
-                self.invalidate_if_state_changing(cmd);
                 commands.push(CachingResult::Ignored);
                 packed_pipeline.add_command_ref(cmd);
                 continue;
             }
-            let cacheable_command = self.get_cached_cmd(cmd);
+            let cacheable_command = if bypass_cache {
+                PrepCacheItem::NotCacheable
+            } else {
+                self.prepare_cached_cmd(cmd)
+            };
             match cacheable_command {
                 PrepCacheItem::Cached(_) => {}
                 PrepCacheItem::NotCached(ref cc) => {
@@ -723,54 +772,210 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_pipeline_read_after_write_is_not_served_from_cache() {
+    /// A cache primed as earlier `GET key` and `GET other` replies would prime it.
+    /// Every case below starts from its own primed cache, so that one case cannot
+    /// empty the cache for the next.
+    fn primed_cache_manager() -> CacheManager {
         let cache_manager = CacheManager::new(CacheConfig::new());
         let expire = Instant::now().add(Duration::from_secs(10));
+        for (key, value) in [("key", 1), ("other", 2)] {
+            let get = crate::cmd("GET").arg(key).clone();
+            let PrepCacheItem::NotCached(CacheableCommand::Single(scc)) =
+                cache_manager.get_cached_cmd(CmdRef::from_cmd(&get))
+            else {
+                panic!("GET {key} must be cacheable and not cached yet");
+            };
+            cache_manager.insert(
+                scc.redis_key,
+                scc.cmd_key,
+                scc.cmd_args,
+                Value::Int(value),
+                expire,
+                &Value::Nil,
+                scc.invalidation_count,
+            );
+        }
+        cache_manager
+    }
 
-        // Prime the cache as an earlier GET would.
-        let get = crate::cmd("GET").arg("key").clone();
-        let PrepCacheItem::NotCached(CacheableCommand::Single(scc)) =
-            cache_manager.get_cached_cmd(CmdRef::from_cmd(&get))
-        else {
-            panic!("GET must be cacheable and not cached yet");
-        };
-        cache_manager.insert(
-            scc.redis_key,
-            scc.cmd_key,
-            scc.cmd_args,
-            Value::Int(1),
-            expire,
-            &Value::Nil,
-            scc.invalidation_count,
-        );
+    fn assert_get(cache_manager: &CacheManager, key: &str, expected: Option<i64>) {
+        let get = crate::cmd("GET").arg(key).clone();
+        match (
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&get)),
+            expected,
+        ) {
+            (PrepCacheItem::Cached(Value::Int(value)), Some(expected)) => {
+                assert_eq!(value, expected, "GET {key}");
+            }
+            (PrepCacheItem::NotCached(_), None) => {}
+            (item, expected) => panic!(
+                "GET {key}: expected {}, got {}",
+                if expected.is_some() {
+                    "a cache hit"
+                } else {
+                    "a cache miss"
+                },
+                match item {
+                    PrepCacheItem::Cached(_) => "a cache hit",
+                    PrepCacheItem::NotCached(_) => "a cache miss",
+                    PrepCacheItem::NotCacheable => "not cacheable",
+                }
+            ),
+        }
+    }
 
-        // Negative control: a pipeline of reads only may use the cache.
+    #[test]
+    fn test_pipeline_of_reads_only_uses_the_cache() {
+        let cache_manager = primed_cache_manager();
+
         let mut reads = crate::pipe();
+        reads.cmd("PING");
         reads.cmd("GET").arg("key");
+        // A two-part read that does not change the connection context.
+        reads.cmd("CLIENT").arg("GETNAME");
+        reads.cmd("GET").arg("other");
         let (cacheable, packed, _) = cache_manager.get_cached_pipeline(&reads);
-        assert!(packed.is_empty());
+        assert!(matches!(
+            cacheable.commands[1],
+            CachingResult::Item(PrepCacheItem::Cached(Value::Int(1)))
+        ));
+        assert!(matches!(
+            cacheable.commands[3],
+            CachingResult::Item(PrepCacheItem::Cached(Value::Int(2)))
+        ));
+        // Only PING and CLIENT GETNAME are sent to the server.
+        assert_eq!(packed.len(), 2);
+    }
+
+    #[test]
+    fn test_pipeline_read_before_a_write_uses_the_cache() {
+        let cache_manager = primed_cache_manager();
+
+        let mut pipeline = crate::pipe();
+        pipeline.cmd("GET").arg("key");
+        pipeline.cmd("SET").arg("key").arg(3).ignore();
+        let (cacheable, packed, _) = cache_manager.get_cached_pipeline(&pipeline);
+        // The read precedes the write, so the cached reply is still in order.
         assert!(matches!(
             cacheable.commands[0],
             CachingResult::Item(PrepCacheItem::Cached(Value::Int(1)))
         ));
+        assert_eq!(packed.len(), 1);
+    }
 
-        // A read after a write in the same pipeline must go to the server:
-        // the cached value predates the write the pipeline itself performs.
-        for write in ["SET", "DEL", "SELECT", "AUTH"] {
+    #[test]
+    fn test_pipeline_read_after_a_write_is_not_served_from_cache() {
+        // Each write gets a freshly primed cache. The last two are a two-part
+        // write and an unknown command, which is treated as a write.
+        for write in [
+            vec!["SET", "key", "3"],
+            vec!["DEL", "key"],
+            vec!["set", "key", "3"],
+            vec!["XGROUP", "CREATE", "key", "group", "0"],
+            vec!["NOSUCHCOMMAND", "key"],
+        ] {
+            let cache_manager = primed_cache_manager();
+
             let mut pipeline = crate::pipe();
-            pipeline.cmd(write).arg("key").arg(2).ignore();
+            pipeline.cmd(write[0]).arg(&write[1..]).ignore();
+            pipeline.cmd("GET").arg("key");
+            let (cacheable, packed, _) = cache_manager.get_cached_pipeline(&pipeline);
+            // NotCacheable, not NotCached: the GET is sent as-is and its reply
+            // is not stored, so no PTTL is packed for it either.
+            assert!(
+                matches!(
+                    cacheable.commands[1],
+                    CachingResult::Item(PrepCacheItem::NotCacheable)
+                ),
+                "GET after {write:?} in one pipeline must go to the server"
+            );
+            assert_eq!(packed.len(), 2, "GET after {write:?} must be packed");
+            // The write does not drop the whole cache: the other key stays
+            // cached, and the server invalidates the written key.
+            assert_get(&cache_manager, "other", Some(2));
+        }
+    }
+
+    #[test]
+    fn test_pipeline_multi_key_read_after_a_write_is_not_served_from_cache() {
+        let cache_manager = primed_cache_manager();
+
+        let mut pipeline = crate::pipe();
+        pipeline.cmd("SET").arg("key").arg(3);
+        pipeline.cmd("MGET").arg("key").arg("other");
+        let (cacheable, packed, _) = cache_manager.get_cached_pipeline(&pipeline);
+        assert!(matches!(
+            cacheable.commands[1],
+            CachingResult::Item(PrepCacheItem::NotCacheable)
+        ));
+        assert_eq!(packed.len(), 2);
+        assert_get(&cache_manager, "other", Some(2));
+    }
+
+    #[test]
+    fn test_pipeline_read_after_a_context_change_is_not_served_from_cache() {
+        // Each command gets a freshly primed cache. These change the database,
+        // the authenticated user or client tracking, so replies cached before
+        // them may refer to other data, or no invalidation may follow.
+        for change in [
+            vec!["SELECT", "1"],
+            vec!["select", "1"],
+            vec!["AUTH", "password"],
+            vec!["HELLO", "3"],
+            vec!["RESET"],
+            vec!["CLIENT", "TRACKING", "OFF"],
+            vec!["CLIENT", "CACHING", "NO"],
+            vec!["CLIENT", "REPLY", "OFF"],
+            vec!["SWAPDB", "0", "1"],
+            vec!["FLUSHDB"],
+        ] {
+            let cache_manager = primed_cache_manager();
+
+            let mut pipeline = crate::pipe();
+            pipeline.cmd(change[0]).arg(&change[1..]).ignore();
             pipeline.cmd("GET").arg("key");
             let (cacheable, packed, _) = cache_manager.get_cached_pipeline(&pipeline);
             assert!(
-                !matches!(
+                matches!(
                     cacheable.commands[1],
-                    CachingResult::Item(PrepCacheItem::Cached(_))
+                    CachingResult::Item(PrepCacheItem::NotCacheable)
                 ),
-                "GET after {write} in one pipeline must not be served from cache"
+                "GET after {change:?} in one pipeline must go to the server"
             );
-            // Both the write and the GET are sent to the server.
-            assert_eq!(packed.len(), 3, "GET after {write} must be packed");
+            assert_eq!(packed.len(), 2, "GET after {change:?} must be packed");
+            // The whole cache is dropped, including keys the command did not name.
+            assert_get(&cache_manager, "key", None);
+            assert_get(&cache_manager, "other", None);
         }
+    }
+
+    #[test]
+    fn test_single_write_keeps_other_keys_and_single_context_change_drops_the_cache() {
+        let cache_manager = primed_cache_manager();
+        let set = crate::cmd("SET").arg("key").arg(3).clone();
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&set)),
+            PrepCacheItem::NotCacheable
+        ));
+        assert_get(&cache_manager, "other", Some(2));
+
+        let cache_manager = primed_cache_manager();
+        let select = crate::cmd("SELECT").arg(1).clone();
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&select)),
+            PrepCacheItem::NotCacheable
+        ));
+        assert_get(&cache_manager, "key", None);
+        assert_get(&cache_manager, "other", None);
+
+        // A two-part read that does not change the context drops nothing.
+        let cache_manager = primed_cache_manager();
+        let getname = crate::cmd("CLIENT").arg("GETNAME").clone();
+        assert!(matches!(
+            cache_manager.get_cached_cmd(CmdRef::from_cmd(&getname)),
+            PrepCacheItem::NotCacheable
+        ));
+        assert_get(&cache_manager, "key", Some(1));
+        assert_get(&cache_manager, "other", Some(2));
     }
 }

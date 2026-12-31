@@ -2,8 +2,9 @@
 //!
 //! Every command is declared once, as a row of the `known_commands!` table below, which holds
 //! everything the crate knows about it: its name, whether it only reads data and how it is
-//! cached, where its keys are or how it is routed without keys, and how its responses are
-//! combined in a cluster. To add a command, add a row.
+//! cached, where its keys are or how it is routed without keys, how its responses are combined in
+//! a cluster, whether it can be sent in a cluster pipeline, and whether it invalidates the
+//! client-side cache. To add a command, add a row.
 //!
 //! A command that isn't listed can still be sent with [`cmd`](crate::cmd()). It is treated as a
 //! write, isn't cached, and is routed by its first argument.
@@ -56,13 +57,20 @@ struct CommandSpec {
 
 /// Declares the commands known to this crate, one per row:
 ///
-/// `Variant => "NAME" ["SUB-COMMAND"]: Access, KeyPositions [, ResponsePolicy];`
+/// `Variant => "NAME" ["SUB-COMMAND"] [[Flag, ...]]: Access, KeyPositions [, ResponsePolicy];`
+///
+/// `NotInPipeline` marks the commands that a [`ClusterPipeline`] rejects. `InvalidatesCache`
+/// marks the commands after which replies cached client-side may no longer refer to the same
+/// data, because the command changes the connection's database or authenticated user, swaps or
+/// flushes databases, or changes client tracking, so the whole client-side cache is dropped.
 ///
 /// The response policy says how the responses are combined when the command is sent to several
 /// nodes. Giving one to a command that has keys also makes it split across the slots of its keys,
 /// see [`KnownCommand::is_split_across_slots`].
+///
+/// [`ClusterPipeline`]: crate::cluster::ClusterPipeline
 macro_rules! known_commands {
-    ($($variant:ident => $name:literal $($sub:literal)?:
+    ($($variant:ident => $name:literal $($sub:literal)? $([$($flag:ident),+])?:
         $access:expr, $key_positions:expr $(, $response_policy:expr)?;)*) => {
         /// A command known to this crate.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +106,27 @@ macro_rules! known_commands {
                     response_policy: known_commands!(@option $($response_policy)?),
                 },)*];
                 &SPECS[self as usize]
+            }
+
+            /// Returns `true` if this command can't be sent in a cluster pipeline.
+            #[cfg(feature = "cluster")]
+            pub(crate) fn is_illegal_in_pipeline(self) -> bool {
+                // In the order of the variants. This isn't in `CommandSpec`, because only
+                // cluster pipelines use it.
+                static IS_ILLEGAL: &[bool] =
+                    &[$(known_commands!(@not_in_pipeline $($($flag),+)?),)*];
+                IS_ILLEGAL[self as usize]
+            }
+
+            /// Returns `true` if replies cached client-side before this command may no longer
+            /// refer to the same data after it, so the client-side cache must be dropped.
+            #[cfg(feature = "cache-aio")]
+            pub(crate) fn invalidates_cache(self) -> bool {
+                // In the order of the variants. This isn't in `CommandSpec`, because only
+                // the client-side cache uses it.
+                static INVALIDATES_CACHE: &[bool] =
+                    &[$(known_commands!(@invalidates_cache $($($flag),+)?),)*];
+                INVALIDATES_CACHE[self as usize]
             }
 
             /// Finds a command by its uppercase name and sub-command.
@@ -139,6 +168,16 @@ macro_rules! known_commands {
     };
     (@option) => { None };
     (@option $value:expr) => { Some($value) };
+    (@not_in_pipeline) => { false };
+    (@not_in_pipeline NotInPipeline $(, $rest:ident)*) => { true };
+    (@not_in_pipeline InvalidatesCache $(, $rest:ident)*) => {
+        known_commands!(@not_in_pipeline $($rest),*)
+    };
+    (@invalidates_cache) => { false };
+    (@invalidates_cache InvalidatesCache $(, $rest:ident)*) => { true };
+    (@invalidates_cache NotInPipeline $(, $rest:ident)*) => {
+        known_commands!(@invalidates_cache $($rest),*)
+    };
 }
 
 known_commands! {
@@ -157,7 +196,7 @@ known_commands! {
     AclWhoami => "ACL" "WHOAMI": ReadOnly, Keyless(Random);
     Append => "APPEND": Write, First;
     Asking => "ASKING": Write, Keyless(Random);
-    Auth => "AUTH": ReadOnly, Keyless(AllNodes), AllSucceeded;
+    Auth => "AUTH" [InvalidatesCache]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     BfAdd => "BF.ADD": Write, First;
     BfCard => "BF.CARD": ReadOnly, First;
     BfExists => "BF.EXISTS": ReadOnly, First;
@@ -168,40 +207,40 @@ known_commands! {
     BfMexists => "BF.MEXISTS": ReadOnly, First;
     BfReserve => "BF.RESERVE": Write, First;
     BfScandump => "BF.SCANDUMP": ReadOnly, First;
-    Bgrewriteaof => "BGREWRITEAOF": ReadOnly, Keyless(AllPrimaries);
-    Bgsave => "BGSAVE": ReadOnly, Keyless(AllPrimaries);
+    Bgrewriteaof => "BGREWRITEAOF" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries);
+    Bgsave => "BGSAVE" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries);
     Bitcount => "BITCOUNT": Cached, First;
     Bitfield => "BITFIELD": Write, First;
     BitfieldRo => "BITFIELD_RO": Cached, First;
-    Bitop => "BITOP": Write, AllFrom(2);
+    Bitop => "BITOP" [NotInPipeline]: Write, AllFrom(2);
     Bitpos => "BITPOS": Cached, First;
     Blmove => "BLMOVE": Write, FirstTwo;
     Blmpop => "BLMPOP": Write, AfterKeyCount(2);
     Blpop => "BLPOP": Write, AllExceptLast;
     Brpop => "BRPOP": Write, AllExceptLast;
-    Brpoplpush => "BRPOPLPUSH": Write, FirstTwo;
+    Brpoplpush => "BRPOPLPUSH" [NotInPipeline]: Write, FirstTwo;
     Bzmpop => "BZMPOP": Write, AfterKeyCount(2);
     Bzpopmax => "BZPOPMAX": Write, AllExceptLast;
     Bzpopmin => "BZPOPMIN": Write, AllExceptLast;
-    ClientCaching => "CLIENT" "CACHING": ReadOnly, Keyless(Random);
-    ClientCapa => "CLIENT" "CAPA": ReadOnly, Keyless(Random);
-    ClientGetname => "CLIENT" "GETNAME": ReadOnly, Keyless(Random);
-    ClientGetredir => "CLIENT" "GETREDIR": ReadOnly, Keyless(Random);
-    ClientHelp => "CLIENT" "HELP": ReadOnly, Keyless(Random);
-    ClientId => "CLIENT" "ID": ReadOnly, Keyless(Random);
-    ClientInfo => "CLIENT" "INFO": ReadOnly, Keyless(Random);
-    ClientKill => "CLIENT" "KILL": ReadOnly, Keyless(AllNodes), Aggregate(AggregateOp::Sum);
-    ClientList => "CLIENT" "LIST": ReadOnly, Keyless(Random);
-    ClientNoEvict => "CLIENT" "NO-EVICT": ReadOnly, Keyless(Random);
-    ClientNoTouch => "CLIENT" "NO-TOUCH": ReadOnly, Keyless(Random);
-    ClientPause => "CLIENT" "PAUSE": ReadOnly, Keyless(AllPrimaries), AllSucceeded;
-    ClientReply => "CLIENT" "REPLY": ReadOnly, Keyless(Random);
-    ClientSetinfo => "CLIENT" "SETINFO": ReadOnly, Keyless(AllNodes), AllSucceeded;
-    ClientSetname => "CLIENT" "SETNAME": ReadOnly, Keyless(AllNodes), AllSucceeded;
-    ClientTracking => "CLIENT" "TRACKING": ReadOnly, Keyless(Random);
-    ClientTrackinginfo => "CLIENT" "TRACKINGINFO": ReadOnly, Keyless(Random);
-    ClientUnblock => "CLIENT" "UNBLOCK": ReadOnly, Keyless(Random);
-    ClientUnpause => "CLIENT" "UNPAUSE": ReadOnly, Keyless(AllPrimaries), AllSucceeded;
+    ClientCaching => "CLIENT" "CACHING" [NotInPipeline, InvalidatesCache]: ReadOnly, Keyless(Random);
+    ClientCapa => "CLIENT" "CAPA" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientGetname => "CLIENT" "GETNAME" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientGetredir => "CLIENT" "GETREDIR" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientHelp => "CLIENT" "HELP" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientId => "CLIENT" "ID" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientInfo => "CLIENT" "INFO" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientKill => "CLIENT" "KILL" [NotInPipeline]: ReadOnly, Keyless(AllNodes), Aggregate(AggregateOp::Sum);
+    ClientList => "CLIENT" "LIST" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientNoEvict => "CLIENT" "NO-EVICT" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientNoTouch => "CLIENT" "NO-TOUCH" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientPause => "CLIENT" "PAUSE" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), AllSucceeded;
+    ClientReply => "CLIENT" "REPLY" [NotInPipeline, InvalidatesCache]: ReadOnly, Keyless(Random);
+    ClientSetinfo => "CLIENT" "SETINFO" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
+    ClientSetname => "CLIENT" "SETNAME" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
+    ClientTracking => "CLIENT" "TRACKING" [NotInPipeline, InvalidatesCache]: ReadOnly, Keyless(Random);
+    ClientTrackinginfo => "CLIENT" "TRACKINGINFO" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientUnblock => "CLIENT" "UNBLOCK" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientUnpause => "CLIENT" "UNPAUSE" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), AllSucceeded;
     ClusterAddslots => "CLUSTER" "ADDSLOTS": Write, Keyless(SlotArg);
     ClusterAddslotsrange => "CLUSTER" "ADDSLOTSRANGE": Write, Keyless(Random);
     ClusterBumpepoch => "CLUSTER" "BUMPEPOCH": Write, Keyless(Random);
@@ -238,13 +277,13 @@ known_commands! {
     CommandHelp => "COMMAND" "HELP": ReadOnly, Keyless(Random);
     CommandInfo => "COMMAND" "INFO": ReadOnly, Keyless(Random);
     CommandList => "COMMAND" "LIST": ReadOnly, Keyless(Random);
-    ConfigGet => "CONFIG" "GET": ReadOnly, Keyless(Random);
-    ConfigHelp => "CONFIG" "HELP": ReadOnly, Keyless(Random);
-    ConfigResetstat => "CONFIG" "RESETSTAT": ReadOnly, Keyless(AllNodes), AllSucceeded;
-    ConfigRewrite => "CONFIG" "REWRITE": ReadOnly, Keyless(AllNodes), AllSucceeded;
-    ConfigSet => "CONFIG" "SET": ReadOnly, Keyless(AllNodes), AllSucceeded;
+    ConfigGet => "CONFIG" "GET" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ConfigHelp => "CONFIG" "HELP" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ConfigResetstat => "CONFIG" "RESETSTAT" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
+    ConfigRewrite => "CONFIG" "REWRITE" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
+    ConfigSet => "CONFIG" "SET" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     Copy => "COPY": Write, FirstTwo;
-    Dbsize => "DBSIZE": ReadOnly, Keyless(AllPrimaries), Aggregate(AggregateOp::Sum);
+    Dbsize => "DBSIZE" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), Aggregate(AggregateOp::Sum);
     Debug => "DEBUG": Write, Keyless(AllPrimaries);
     Decr => "DECR": Write, First;
     Decrby => "DECRBY": Write, First;
@@ -253,7 +292,7 @@ known_commands! {
     Digest => "DIGEST": ReadOnly, First;
     Discard => "DISCARD": Write, Keyless(Random);
     Dump => "DUMP": Cached, First;
-    Echo => "ECHO": ReadOnly, Keyless(Random);
+    Echo => "ECHO" [NotInPipeline]: ReadOnly, Keyless(Random);
     Eval => "EVAL": Write, AfterKeyCount(2);
     Evalsha => "EVALSHA": Write, AfterKeyCount(2);
     EvalshaRo => "EVALSHA_RO": ReadOnly, AfterKeyCount(2);
@@ -266,8 +305,8 @@ known_commands! {
     Failover => "FAILOVER": Write, Keyless(Random);
     Fcall => "FCALL": Write, AfterKeyCount(2);
     FcallRo => "FCALL_RO": ReadOnly, AfterKeyCount(2);
-    Flushall => "FLUSHALL": Write, Keyless(AllPrimaries), AllSucceeded;
-    Flushdb => "FLUSHDB": Write, Keyless(AllPrimaries), AllSucceeded;
+    Flushall => "FLUSHALL" [NotInPipeline, InvalidatesCache]: Write, Keyless(AllPrimaries), AllSucceeded;
+    Flushdb => "FLUSHDB" [NotInPipeline, InvalidatesCache]: Write, Keyless(AllPrimaries), AllSucceeded;
     FtAggregate => "FT.AGGREGATE": ReadOnly, Keyless(PinnedByFirstArgument);
     FtAliasadd => "FT.ALIASADD": Write, Keyless(RandomPrimary);
     FtAliasdel => "FT.ALIASDEL": Write, Keyless(RandomPrimary);
@@ -311,7 +350,7 @@ known_commands! {
     Getrange => "GETRANGE": Cached, First;
     Getset => "GETSET": Write, First;
     Hdel => "HDEL": Write, First;
-    Hello => "HELLO": ReadOnly, Keyless(Random);
+    Hello => "HELLO" [InvalidatesCache]: ReadOnly, Keyless(Random);
     Hexists => "HEXISTS": Cached, First;
     Hexpire => "HEXPIRE": Write, First;
     Hexpireat => "HEXPIREAT": Write, First;
@@ -344,7 +383,7 @@ known_commands! {
     Incrby => "INCRBY": Write, First;
     Incrbyfloat => "INCRBYFLOAT": Write, First;
     Increx => "INCREX": Write, First;
-    Info => "INFO": ReadOnly, Keyless(AllPrimaries), Special;
+    Info => "INFO" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), Special;
     JsonArrappend => "JSON.ARRAPPEND": Write, First;
     JsonArrindex => "JSON.ARRINDEX": Cached, First;
     JsonArrinsert => "JSON.ARRINSERT": Write, First;
@@ -366,8 +405,8 @@ known_commands! {
     JsonStrlen => "JSON.STRLEN": Cached, First;
     JsonToggle => "JSON.TOGGLE": Write, First;
     JsonType => "JSON.TYPE": Cached, First;
-    Keys => "KEYS": ReadOnly, Keyless(AllPrimaries), CombineArrays;
-    Lastsave => "LASTSAVE": ReadOnly, Keyless(Random);
+    Keys => "KEYS" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), CombineArrays;
+    Lastsave => "LASTSAVE" [NotInPipeline]: ReadOnly, Keyless(Random);
     LatencyDoctor => "LATENCY" "DOCTOR": ReadOnly, Keyless(AllPrimaries), Special;
     LatencyGraph => "LATENCY" "GRAPH": ReadOnly, Keyless(AllPrimaries), Special;
     LatencyHelp => "LATENCY" "HELP": ReadOnly, Keyless(Random);
@@ -396,7 +435,7 @@ known_commands! {
     MemoryPurge => "MEMORY" "PURGE": ReadOnly, Keyless(AllPrimaries), AllSucceeded;
     MemoryStats => "MEMORY" "STATS": ReadOnly, Keyless(AllPrimaries), Special;
     MemoryUsage => "MEMORY" "USAGE": ReadOnly, At(2);
-    Mget => "MGET": CachedPerKey(KnownCommand::Get), AllFrom(1), CombineArrays;
+    Mget => "MGET" [NotInPipeline]: CachedPerKey(KnownCommand::Get), AllFrom(1), CombineArrays;
     Migrate => "MIGRATE": Write, At(3);
     ModuleHelp => "MODULE" "HELP": ReadOnly, Keyless(Random);
     ModuleList => "MODULE" "LIST": ReadOnly, Keyless(Random);
@@ -404,10 +443,10 @@ known_commands! {
     ModuleLoadex => "MODULE" "LOADEX": ReadOnly, Keyless(Random);
     ModuleUnload => "MODULE" "UNLOAD": ReadOnly, Keyless(Random);
     Monitor => "MONITOR": Write, Keyless(Random);
-    Move => "MOVE": Write, First;
-    Mset => "MSET": Write, Pairs, AllSucceeded;
-    Msetex => "MSETEX": Write, PairsAfterKeyCount(1);
-    Msetnx => "MSETNX": Write, Pairs;
+    Move => "MOVE" [NotInPipeline]: Write, First;
+    Mset => "MSET" [NotInPipeline]: Write, Pairs, AllSucceeded;
+    Msetex => "MSETEX" [NotInPipeline]: Write, PairsAfterKeyCount(1);
+    Msetnx => "MSETNX" [NotInPipeline]: Write, Pairs;
     Multi => "MULTI": Write, Keyless(Random);
     ObjectEncoding => "OBJECT" "ENCODING": ReadOnly, At(2);
     ObjectFreq => "OBJECT" "FREQ": ReadOnly, At(2);
@@ -423,12 +462,12 @@ known_commands! {
     Pfdebug => "PFDEBUG": Write, At(2);
     Pfmerge => "PFMERGE": Write, AllFrom(1);
     Pfselftest => "PFSELFTEST": Write, Keyless(Random);
-    Ping => "PING": ReadOnly, Keyless(AllPrimaries), AllSucceeded;
+    Ping => "PING" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), AllSucceeded;
     Psetex => "PSETEX": Write, First;
     Psubscribe => "PSUBSCRIBE": Write, Keyless(PinnedByFirstArgument);
     Psync => "PSYNC": Write, Keyless(Random);
     Pttl => "PTTL": ReadOnly, First;
-    Publish => "PUBLISH": ReadOnly, First;
+    Publish => "PUBLISH" [NotInPipeline]: ReadOnly, First;
     PubsubChannels => "PUBSUB" "CHANNELS": ReadOnly, Keyless(AllNodes), CombineArrays;
     PubsubHelp => "PUBSUB" "HELP": ReadOnly, Keyless(Random);
     PubsubNumpat => "PUBSUB" "NUMPAT": ReadOnly, Keyless(AllNodes), Aggregate(AggregateOp::Sum);
@@ -437,62 +476,62 @@ known_commands! {
     PubsubShardnumsub => "PUBSUB" "SHARDNUMSUB": ReadOnly, Keyless(AllNodes), CombineMaps;
     Punsubscribe => "PUNSUBSCRIBE": Write, Keyless(PinnedByFirstArgument);
     Quit => "QUIT": Write, Keyless(Random);
-    Randomkey => "RANDOMKEY": ReadOnly, Keyless(AllPrimaries), FirstSucceededNonEmptyOrAllEmpty;
+    Randomkey => "RANDOMKEY" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), FirstSucceededNonEmptyOrAllEmpty;
     Readonly => "READONLY": Write, Keyless(Random);
     Readwrite => "READWRITE": Write, Keyless(Random);
-    Rename => "RENAME": Write, FirstTwo;
-    Renamenx => "RENAMENX": Write, FirstTwo;
+    Rename => "RENAME" [NotInPipeline]: Write, FirstTwo;
+    Renamenx => "RENAMENX" [NotInPipeline]: Write, FirstTwo;
     Replconf => "REPLCONF": Write, Keyless(Random);
     Replicaof => "REPLICAOF": ReadOnly, Keyless(Undefined);
-    Reset => "RESET": ReadOnly, Keyless(AllNodes), AllSucceeded;
+    Reset => "RESET" [InvalidatesCache]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     Restore => "RESTORE": Write, First;
     RestoreAsking => "RESTORE-ASKING": Write, First;
     Role => "ROLE": ReadOnly, Keyless(Random);
     Rpop => "RPOP": Write, First;
-    Rpoplpush => "RPOPLPUSH": Write, FirstTwo;
+    Rpoplpush => "RPOPLPUSH" [NotInPipeline]: Write, FirstTwo;
     Rpush => "RPUSH": Write, First;
     Rpushx => "RPUSHX": Write, First;
     Sadd => "SADD": Write, First;
-    Save => "SAVE": ReadOnly, Keyless(AllPrimaries), AllSucceeded;
-    Scan => "SCAN": ReadOnly, Keyless(Undefined);
+    Save => "SAVE" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), AllSucceeded;
+    Scan => "SCAN" [NotInPipeline]: ReadOnly, Keyless(Undefined);
     Scard => "SCARD": Cached, First;
-    ScriptDebug => "SCRIPT" "DEBUG": ReadOnly, Keyless(Random);
-    ScriptExists => "SCRIPT" "EXISTS": ReadOnly, Keyless(AllPrimaries), AggregateLogical(LogicalAggregateOp::And);
-    ScriptFlush => "SCRIPT" "FLUSH": ReadOnly, Keyless(AllNodes), AllSucceeded;
-    ScriptHelp => "SCRIPT" "HELP": Write, Keyless(Random);
-    ScriptKill => "SCRIPT" "KILL": ReadOnly, Keyless(AllNodes), OneSucceeded;
-    ScriptLoad => "SCRIPT" "LOAD": ReadOnly, Keyless(AllNodes), AllSucceeded;
-    ScriptShow => "SCRIPT" "SHOW": ReadOnly, Keyless(Random);
-    Sdiff => "SDIFF": Cached, AllFrom(1);
-    Sdiffstore => "SDIFFSTORE": Write, AllFrom(1);
-    Select => "SELECT": ReadOnly, Keyless(AllNodes), AllSucceeded;
-    SentinelGetMasterAddrByName => "SENTINEL" "GET-MASTER-ADDR-BY-NAME": Write, Keyless(Random);
-    SentinelMaster => "SENTINEL" "MASTER": Write, Keyless(Random);
-    SentinelMasters => "SENTINEL" "MASTERS": Write, Keyless(Random);
-    SentinelMonitor => "SENTINEL" "MONITOR": Write, Keyless(Random);
-    SentinelRemove => "SENTINEL" "REMOVE": Write, Keyless(Random);
-    SentinelSentinels => "SENTINEL" "SENTINELS": Write, Keyless(Random);
-    SentinelSet => "SENTINEL" "SET": Write, Keyless(Random);
-    SentinelSlaves => "SENTINEL" "SLAVES": Write, Keyless(Random);
+    ScriptDebug => "SCRIPT" "DEBUG" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ScriptExists => "SCRIPT" "EXISTS" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), AggregateLogical(LogicalAggregateOp::And);
+    ScriptFlush => "SCRIPT" "FLUSH" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
+    ScriptHelp => "SCRIPT" "HELP" [NotInPipeline]: Write, Keyless(Random);
+    ScriptKill => "SCRIPT" "KILL" [NotInPipeline]: ReadOnly, Keyless(AllNodes), OneSucceeded;
+    ScriptLoad => "SCRIPT" "LOAD" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
+    ScriptShow => "SCRIPT" "SHOW" [NotInPipeline]: ReadOnly, Keyless(Random);
+    Sdiff => "SDIFF" [NotInPipeline]: Cached, AllFrom(1);
+    Sdiffstore => "SDIFFSTORE" [NotInPipeline]: Write, AllFrom(1);
+    Select => "SELECT" [InvalidatesCache]: ReadOnly, Keyless(AllNodes), AllSucceeded;
+    SentinelGetMasterAddrByName => "SENTINEL" "GET-MASTER-ADDR-BY-NAME" [NotInPipeline]: Write, Keyless(Random);
+    SentinelMaster => "SENTINEL" "MASTER" [NotInPipeline]: Write, Keyless(Random);
+    SentinelMasters => "SENTINEL" "MASTERS" [NotInPipeline]: Write, Keyless(Random);
+    SentinelMonitor => "SENTINEL" "MONITOR" [NotInPipeline]: Write, Keyless(Random);
+    SentinelRemove => "SENTINEL" "REMOVE" [NotInPipeline]: Write, Keyless(Random);
+    SentinelSentinels => "SENTINEL" "SENTINELS" [NotInPipeline]: Write, Keyless(Random);
+    SentinelSet => "SENTINEL" "SET" [NotInPipeline]: Write, Keyless(Random);
+    SentinelSlaves => "SENTINEL" "SLAVES" [NotInPipeline]: Write, Keyless(Random);
     Set => "SET": Write, First;
     Setbit => "SETBIT": Write, First;
     Setex => "SETEX": Write, First;
     Setnx => "SETNX": Write, First;
     Setrange => "SETRANGE": Write, First;
-    Shutdown => "SHUTDOWN": ReadOnly, Keyless(Undefined);
-    Sinter => "SINTER": Cached, AllFrom(1);
+    Shutdown => "SHUTDOWN" [NotInPipeline]: ReadOnly, Keyless(Undefined);
+    Sinter => "SINTER" [NotInPipeline]: Cached, AllFrom(1);
     Sintercard => "SINTERCARD": Cached, AfterKeyCount(1);
-    Sinterstore => "SINTERSTORE": Write, AllFrom(1);
+    Sinterstore => "SINTERSTORE" [NotInPipeline]: Write, AllFrom(1);
     Sismember => "SISMEMBER": Cached, First;
-    Slaveof => "SLAVEOF": Write, Keyless(Undefined);
-    SlowlogGet => "SLOWLOG" "GET": ReadOnly, Keyless(AllNodes), CombineArrays;
-    SlowlogHelp => "SLOWLOG" "HELP": ReadOnly, Keyless(Random);
-    SlowlogLen => "SLOWLOG" "LEN": ReadOnly, Keyless(AllNodes), Aggregate(AggregateOp::Sum);
-    SlowlogReset => "SLOWLOG" "RESET": ReadOnly, Keyless(AllNodes), AllSucceeded;
+    Slaveof => "SLAVEOF" [NotInPipeline]: Write, Keyless(Undefined);
+    SlowlogGet => "SLOWLOG" "GET" [NotInPipeline]: ReadOnly, Keyless(AllNodes), CombineArrays;
+    SlowlogHelp => "SLOWLOG" "HELP" [NotInPipeline]: ReadOnly, Keyless(Random);
+    SlowlogLen => "SLOWLOG" "LEN" [NotInPipeline]: ReadOnly, Keyless(AllNodes), Aggregate(AggregateOp::Sum);
+    SlowlogReset => "SLOWLOG" "RESET" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     Smembers => "SMEMBERS": Cached, First;
     Smismember => "SMISMEMBER": Cached, First;
-    Smove => "SMOVE": Write, FirstTwo;
-    Sort => "SORT": Write, First;
+    Smove => "SMOVE" [NotInPipeline]: Write, FirstTwo;
+    Sort => "SORT" [NotInPipeline]: Write, First;
     SortRo => "SORT_RO": ReadOnly, First;
     Spop => "SPOP": Write, First;
     Spublish => "SPUBLISH": ReadOnly, First;
@@ -503,17 +542,17 @@ known_commands! {
     Strlen => "STRLEN": Cached, First;
     Subscribe => "SUBSCRIBE": ReadOnly, AllFrom(1);
     Substr => "SUBSTR": Cached, First;
-    Sunion => "SUNION": Cached, AllFrom(1);
-    Sunionstore => "SUNIONSTORE": Write, AllFrom(1);
+    Sunion => "SUNION" [NotInPipeline]: Cached, AllFrom(1);
+    Sunionstore => "SUNIONSTORE" [NotInPipeline]: Write, AllFrom(1);
     Sunsubscribe => "SUNSUBSCRIBE": ReadOnly, AllFrom(1);
-    Swapdb => "SWAPDB": Write, Keyless(Random);
+    Swapdb => "SWAPDB" [InvalidatesCache]: Write, Keyless(Random);
     Sync => "SYNC": Write, Keyless(Random);
     Tfcall => "TFCALL": Write, Keyless(Random);
     Tfcallasync => "TFCALLASYNC": Write, Keyless(Random);
     TfunctionDelete => "TFUNCTION" "DELETE": Write, Keyless(Random);
     TfunctionList => "TFUNCTION" "LIST": Write, Keyless(Random);
     TfunctionLoad => "TFUNCTION" "LOAD": Write, Keyless(Random);
-    Time => "TIME": ReadOnly, Keyless(Random);
+    Time => "TIME" [NotInPipeline]: ReadOnly, Keyless(Random);
     Touch => "TOUCH": ReadOnly, AllFrom(1), Aggregate(AggregateOp::Sum);
     Ttl => "TTL": ReadOnly, First;
     Type => "TYPE": Cached, First;
@@ -733,6 +772,35 @@ mod tests {
         );
         assert_eq!(KnownCommand::from_parts("GÉT".as_bytes(), None), None);
         assert_eq!(KnownCommand::from_parts(b"", None), None);
+    }
+
+    #[cfg(feature = "cache-aio")]
+    #[test]
+    fn cache_invalidating_commands_are_declared_in_the_table() {
+        for command in [
+            KnownCommand::Auth,
+            KnownCommand::ClientCaching,
+            KnownCommand::ClientReply,
+            KnownCommand::ClientTracking,
+            KnownCommand::Flushall,
+            KnownCommand::Flushdb,
+            KnownCommand::Hello,
+            KnownCommand::Reset,
+            KnownCommand::Select,
+            KnownCommand::Swapdb,
+        ] {
+            assert!(command.invalidates_cache(), "{command:?}");
+        }
+        // Only the sub-commands that change the connection context invalidate the cache,
+        // not every two-part command, and ordinary writes rely on server invalidations.
+        for command in [
+            KnownCommand::ClientGetname,
+            KnownCommand::ClientTrackinginfo,
+            KnownCommand::Get,
+            KnownCommand::Set,
+        ] {
+            assert!(!command.invalidates_cache(), "{command:?}");
+        }
     }
 
     /// The cache stores a response under the command's first argument, which has to be a key for
