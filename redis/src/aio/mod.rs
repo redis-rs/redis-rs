@@ -8,7 +8,7 @@ use crate::io::AsyncDNSResolver;
 use crate::known_commands::KnownCommand;
 use crate::pipeline::ExpectedConfirmations;
 use crate::types::{RedisFuture, RedisResult, Value};
-use crate::{PushInfo, RedisError, ToRedisArgs, errors::closed_connection_error};
+use crate::{PushInfo, PushKind, RedisError, ToRedisArgs, errors::closed_connection_error};
 use ::tokio::io::{AsyncRead, AsyncWrite};
 use futures_util::{
     future::{Future, FutureExt},
@@ -172,6 +172,20 @@ impl SubscribeLikeCommand {
             ExpectedConfirmations::Count(args_count)
         }
     }
+
+    /// Whether a push of `kind` is one of the command's confirmations, which are all of the
+    /// command's own kind.
+    pub(crate) fn is_confirmed_by(self, kind: &PushKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Subscribe, PushKind::Subscribe)
+                | (Self::Unsubscribe, PushKind::Unsubscribe)
+                | (Self::PSubscribe, PushKind::PSubscribe)
+                | (Self::PUnsubscribe, PushKind::PUnsubscribe)
+                | (Self::SSubscribe, PushKind::SSubscribe)
+                | (Self::SUnsubscribe, PushKind::SUnsubscribe)
+        )
+    }
 }
 
 /// Sends a subscription command through the given connection, returning only after the server
@@ -188,7 +202,8 @@ pub(crate) async fn send_subscribe_like_command(
     pipeline
         .add_command(Cmd::known(command.known_command()))
         .arg(args);
-    pipeline.subscription_confirmations = Some(command.expected_confirmations(arg_count));
+    pipeline.subscription_confirmations =
+        Some((command, command.expected_confirmations(arg_count)));
 
     // The pipeline is a single server command, so it holds a single concurrency limit permit
     // and expects a single response unit, regardless of the number of confirmations it will be

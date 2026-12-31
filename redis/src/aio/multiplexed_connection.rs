@@ -80,7 +80,7 @@ enum RequestKind {
     /// A subscription command: the server rejects it with a single error instead of with its
     /// confirmations, so waiting for confirmations that will never arrive would block the
     /// request until it times out.
-    SubscribeLike,
+    SubscribeLike(SubscribeLikeCommand),
 }
 
 impl PipelineResponseExpectation {
@@ -103,13 +103,17 @@ impl PipelineResponseExpectation {
         }
     }
 
-    /// An expectation for a pipeline that holds a single subscription command, which the server
-    /// confirms `expected` times (see [`ExpectedConfirmations`]).
-    fn subscribe_like(skipped_response_count: usize, expected: ExpectedConfirmations) -> Self {
+    /// An expectation for a pipeline that holds a single subscription command, `command`, which
+    /// the server confirms `expected` times (see [`ExpectedConfirmations`]).
+    fn subscribe_like(
+        skipped_response_count: usize,
+        command: SubscribeLikeCommand,
+        expected: ExpectedConfirmations,
+    ) -> Self {
         Self {
             skipped_response_count,
             expected,
-            kind: RequestKind::SubscribeLike,
+            kind: RequestKind::SubscribeLike(command),
             seen_responses: 0,
         }
     }
@@ -134,12 +138,21 @@ struct InFlight {
 }
 
 impl InFlight {
-    fn is_subscribe_like(&self) -> bool {
-        matches!(
-            &self.response_aggregate,
-            ResponseAggregate::Pipeline { expectation, .. }
-                if matches!(expectation.kind, RequestKind::SubscribeLike)
-        )
+    /// Whether a subscription push of `kind` is the reply of this request. A subscription command
+    /// only takes the confirmations of its own kind. Other requests take any subscription push
+    /// but `sunsubscribe`, which a cluster node also sends on its own (see `send_result`).
+    fn takes_subscription_push(&self, kind: &PushKind) -> bool {
+        match &self.response_aggregate {
+            ResponseAggregate::Pipeline {
+                expectation:
+                    PipelineResponseExpectation {
+                        kind: RequestKind::SubscribeLike(command),
+                        ..
+                    },
+                ..
+            } => command.is_confirmed_by(kind),
+            _ => *kind != PushKind::SUnsubscribe,
+        }
     }
 }
 
@@ -338,19 +351,15 @@ where
         }
 
         // A cluster node sends `sunsubscribe` on its own when a shard channel's slot moves away
-        // from it, which is the only subscription push the server isn't asked for. Unless the
-        // oldest request is a subscription request, the push isn't its reply, and consuming it
-        // would hand every following reply to the wrong request.
-        if matches!(
-            result,
-            Ok(Value::Push {
-                kind: PushKind::SUnsubscribe,
-                ..
-            })
-        ) && !self_
-            .in_flight
-            .front()
-            .is_some_and(InFlight::is_subscribe_like)
+        // from it, which is the only subscription push the server isn't asked for, so it can
+        // arrive while any request awaits its reply, including a subscription command that is
+        // confirmed by pushes of another kind. Consuming a push that isn't the oldest request's
+        // reply would hand every following reply to the wrong request.
+        if let Ok(Value::Push { kind, .. }) = &result
+            && !self_
+                .in_flight
+                .front()
+                .is_some_and(|request| request.takes_subscription_push(kind))
         {
             return;
         }
@@ -392,7 +401,7 @@ where
                     return;
                 }
 
-                if matches!(expectation.kind, RequestKind::SubscribeLike)
+                if matches!(expectation.kind, RequestKind::SubscribeLike(_))
                     && matches!(result, Err(_) | Ok(Value::ServerError(_)))
                 {
                     // The server rejected the subscription command with a single error instead
@@ -980,6 +989,7 @@ impl MultiplexedConnection {
         {
             let expectation = PipelineResponseExpectation::subscribe_like(
                 0,
+                command,
                 command.expected_confirmations(args_count),
             );
             let value = self
@@ -1073,7 +1083,9 @@ impl MultiplexedConnection {
             return cacheable_pipeline.resolve(cache_manager, result);
         }
         let expectation = match subscription_confirmations {
-            Some(expected) => PipelineResponseExpectation::subscribe_like(offset, expected),
+            Some((command, expected)) => {
+                PipelineResponseExpectation::subscribe_like(offset, command, expected)
+            }
             None => PipelineResponseExpectation::pipeline(offset, count, cmd.is_transaction()),
         };
         let value = self
@@ -2059,6 +2071,54 @@ mod tests {
             unsubscribed.unwrap(),
             confirmation(PushKind::SUnsubscribe, b"a", 1)
         );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn test_raw_subscribe_is_not_confirmed_by_unsolicited_sunsubscribe() {
+        // A cluster node unsubscribes the client from a shard channel whose slot moved away
+        // while a SUBSCRIBE awaits its confirmations.
+        let conn = create_resp3_connection_with_exchanges(vec![(
+            2,
+            b">3\r\n$12\r\nsunsubscribe\r\n$7\r\nchannel\r\n:0\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n\
+              $5\r\nvalue\r\n",
+        )])
+        .await;
+
+        let mut subscribe = cmd("SUBSCRIBE");
+        subscribe.arg("a").arg("b");
+        let (subscribed, value) = send_with_get_in_flight(&conn, &subscribe).await;
+
+        assert_eq!(
+            subscribed.unwrap(),
+            confirmation(PushKind::Subscribe, b"a", 1)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_is_not_confirmed_by_unsolicited_sunsubscribe() {
+        let conn = create_resp3_connection_with_exchanges(vec![(
+            2,
+            b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+              >3\r\n$12\r\nsunsubscribe\r\n$7\r\nchannel\r\n:0\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n\
+              $5\r\nvalue\r\n",
+        )])
+        .await;
+
+        let mut get = cmd("GET");
+        get.arg("key");
+        let (mut subscribe_conn, mut get_conn) = (conn.clone(), conn.clone());
+        let (subscribed, value) = futures_util::future::join(
+            subscribe_conn.subscribe(&["a", "b"]),
+            get_conn.send_packed_command(&get),
+        )
+        .await;
+
+        subscribed.unwrap();
         assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
     }
 

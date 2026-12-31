@@ -1,5 +1,7 @@
 #![macro_use]
 
+#[cfg(feature = "aio")]
+use crate::aio::SubscribeLikeCommand;
 #[cfg(feature = "cache-aio")]
 use crate::cmd::CommandCacheConfig;
 use crate::cmd::{Arg, Cmd, CmdRef, ReplyHint, args_len, write_command};
@@ -34,10 +36,10 @@ pub struct Pipeline {
     pub(crate) commands: Vec<CommandRecord>,
     pub(crate) transaction_mode: bool,
     pub(crate) ignore_errors: bool,
-    /// Set for a pipeline that holds a single subscription command, to describe how the server
-    /// will confirm it. See [`ExpectedConfirmations`].
+    /// Set for a pipeline that holds a single subscription command, to tell which command it is
+    /// and how the server will confirm it. See [`ExpectedConfirmations`].
     #[cfg(feature = "aio")]
-    pub(crate) subscription_confirmations: Option<ExpectedConfirmations>,
+    pub(crate) subscription_confirmations: Option<(SubscribeLikeCommand, ExpectedConfirmations)>,
 }
 
 /// How many confirmation messages the server sends for a pub/sub subscription command.
