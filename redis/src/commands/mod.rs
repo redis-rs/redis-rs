@@ -1815,6 +1815,36 @@ implement_commands! {
         ready_cmd!(KnownCommand::Georadiusbymember, key, member, radius, unit, options).take()
     }
 
+    /// Find members of a geospatial index within a radius or a bounding box.
+    /// The center can be an existing member or a longitude and latitude.
+    ///
+    /// Requires Redis 6.2 or later.
+    ///
+    /// ```rust,no_run
+    /// use redis::{Commands, RedisResult};
+    /// use redis::geo::{GeoSearchBy, GeoSearchFrom, GeoSearchOptions, RadiusOrder, RadiusSearchResult, Unit};
+    ///
+    /// fn nearby(con: &mut redis::Connection) -> RedisResult<Vec<RadiusSearchResult>> {
+    ///     con.geo_search(
+    ///         "my_gis",
+    ///         GeoSearchFrom::lon_lat(15.0, 37.0),
+    ///         GeoSearchBy::rectangle(200.0, 100.0, Unit::Kilometers),
+    ///         GeoSearchOptions::default().order(RadiusOrder::Asc).with_dist(),
+    ///     )
+    /// }
+    /// ```
+    /// [Redis Docs](https://redis.io/commands/GEOSEARCH)
+    #[cfg(feature = "geospatial")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "geospatial")))]
+    fn geo_search<K: ToSingleRedisArg>(
+        key: K,
+        from: geo::GeoSearchFrom,
+        by: geo::GeoSearchBy,
+        options: geo::GeoSearchOptions
+    ) -> (Vec<geo::RadiusSearchResult>) {
+        ready_cmd!(KnownCommand::Geosearch, key, from, by, options).take()
+    }
+
     //
     // streams commands
     //
