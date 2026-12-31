@@ -11,11 +11,9 @@ use redis_test::{TestContext, run_test_if_version_supported};
 
 mod support;
 
+use support::REDIS_CE_6_2;
 #[cfg(feature = "aio")]
 use support::{RuntimeType, block_on_all};
-
-/// The first version with `GEOSEARCH`.
-const GEOSEARCH_VERSION: (&str, (u32, u32, u32)) = ("redis", (6, 2, 0));
 
 const PALERMO: (&str, &str, &str) = ("13.361389", "38.115556", "Palermo");
 const CATANIA: (&str, &str, &str) = ("15.087269", "37.502669", "Catania");
@@ -263,7 +261,7 @@ fn test_georadius_by_member() {
 
 #[test]
 fn test_geo_search_shapes() {
-    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let ctx = run_test_if_version_supported!(REDIS_CE_6_2);
     let mut con = ctx.connection();
     assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA]), Ok(2));
 
@@ -289,11 +287,11 @@ fn test_geo_search_shapes() {
 
 #[test]
 fn test_geo_search_options() {
-    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let ctx = run_test_if_version_supported!(REDIS_CE_6_2);
     let mut con = ctx.connection();
     assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA]), Ok(2));
 
-    let mut search = |options| {
+    let search = |con: &mut redis::Connection, options| {
         con.geo_search(
             "my_gis",
             GeoSearchFrom::lon_lat(15.0, 37.0),
@@ -304,6 +302,7 @@ fn test_geo_search_options() {
     };
 
     let results = search(
+        &mut con,
         GeoSearchOptions::default()
             .order(RadiusOrder::Asc)
             .with_coord()
@@ -324,6 +323,7 @@ fn test_geo_search_options() {
     }
 
     let farthest = search(
+        &mut con,
         GeoSearchOptions::default()
             .order(RadiusOrder::Desc)
             .limit(1),
@@ -331,14 +331,19 @@ fn test_geo_search_options() {
     assert_eq!(farthest.len(), 1);
     assert_eq!(farthest[0].name, PALERMO.2);
 
-    let any = search(GeoSearchOptions::default().limit_any(1));
+    let any = search(&mut con, GeoSearchOptions::default().limit_any(1));
     assert_eq!(any.len(), 1);
     assert!([CATANIA.2, PALERMO.2].contains(&any[0].name.as_str()));
+
+    assert_eq!(con.geo_add("my_gis", AGRIGENTO), Ok(1));
+    let closest = search(&mut con, GeoSearchOptions::default().limit(2));
+    let names: Vec<_> = closest.iter().map(|result| result.name.as_str()).collect();
+    assert_eq!(names, [CATANIA.2, AGRIGENTO.2]);
 }
 
 #[test]
 fn test_geo_search_from_member() {
-    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let ctx = run_test_if_version_supported!(REDIS_CE_6_2);
     let mut con = ctx.connection();
     assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA, AGRIGENTO]), Ok(3));
 
@@ -362,7 +367,7 @@ fn test_geo_search_from_member() {
 async fn test_geo_search_async() {
     use redis::AsyncTypedCommands;
 
-    let ctx = run_test_if_version_supported!(GEOSEARCH_VERSION);
+    let ctx = run_test_if_version_supported!(REDIS_CE_6_2);
     let mut con = ctx.async_connection().await.unwrap();
     assert_eq!(con.geo_add("my_gis", &[PALERMO, CATANIA]).await, Ok(2));
 

@@ -8,7 +8,7 @@ use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, ToSingleRedisArg, Va
 /// [1]: ../trait.Commands.html#method.geo_dist
 /// [2]: ../trait.Commands.html#method.geo_radius
 /// [3]: ../trait.Commands.html#method.geo_search
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Unit {
     /// Represents meters.
@@ -50,7 +50,7 @@ impl ToSingleRedisArg for Unit {}
 /// * To keep the raw value from Redis, use `String`.
 #[allow(clippy::derive_partial_eq_without_eq)] // allow f32/f64 here, which don't implement Eq
 #[non_exhaustive]
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Coord<T> {
     /// Longitude
     pub longitude: T,
@@ -106,7 +106,7 @@ impl<T: ToRedisArgs> ToRedisArgs for Coord<T> {
 /// [1]: https://redis.io/commands/georadius
 /// [2]: https://redis.io/commands/georadiusbymember
 /// [3]: ../trait.Commands.html#method.geo_search
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 #[non_exhaustive]
 pub enum RadiusOrder {
     /// Don't sort the results
@@ -272,10 +272,10 @@ impl ToRedisArgs for RadiusOptions {
 }
 
 /// The center of a [`geo_search`](../trait.Commands.html#method.geo_search).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GeoSearchFrom(GeoSearchCenter);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum GeoSearchCenter {
     Member(Vec<Vec<u8>>),
     Coordinates(Coord<f64>),
@@ -323,10 +323,10 @@ impl ToRedisArgs for GeoSearchFrom {
 }
 
 /// The area of a [`geo_search`](../trait.Commands.html#method.geo_search).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GeoSearchBy(GeoSearchShape);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum GeoSearchShape {
     Radius(f64, Unit),
     Rectangle(f64, f64, Unit),
@@ -373,7 +373,7 @@ impl ToRedisArgs for GeoSearchBy {
 }
 
 /// Options for [`geo_search`](../trait.Commands.html#method.geo_search).
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct GeoSearchOptions {
     count: Option<(usize, bool)>,
     order: RadiusOrder,
@@ -384,6 +384,8 @@ pub struct GeoSearchOptions {
 
 impl GeoSearchOptions {
     /// Limit the results to the first `n` matching items in the requested order.
+    /// With no explicit ascending or descending order, Redis returns the `n` closest
+    /// matches, nearest first.
     /// The server rejects a limit of 0.
     /// This replaces any previous limit, including one set by [`Self::limit_any`].
     pub fn limit(mut self, n: usize) -> Self {
@@ -393,6 +395,7 @@ impl GeoSearchOptions {
 
     /// Stop searching once `n` matching items have been found.
     /// The returned items may omit closer matches, even when sorted.
+    /// With no explicit ascending or descending order, the results are unsorted.
     /// The server rejects a limit of 0.
     /// This replaces any previous limit.
     pub fn limit_any(mut self, n: usize) -> Self {
@@ -669,6 +672,19 @@ mod tests {
         assert_args!(opts().limit_any(10), "COUNT", "10", "ANY");
         assert_args!(opts().limit(10).limit_any(20), "COUNT", "20", "ANY");
         assert_args!(opts().limit_any(10).limit(20), "COUNT", "20");
+    }
+
+    #[test]
+    fn test_geo_search_clone() {
+        let args = (
+            GeoSearchFrom::member(b"\xff\0"),
+            GeoSearchBy::rectangle(10.5, 20.25, Unit::Kilometers),
+            GeoSearchOptions::default()
+                .order(RadiusOrder::Desc)
+                .limit_any(2)
+                .with_dist(),
+        );
+        assert_eq!(args.clone().to_redis_args(), args.to_redis_args());
     }
 
     #[test]
