@@ -229,7 +229,7 @@ impl CacheManager {
                     argument.is_some_and(|argument| argument.eq_ignore_ascii_case(b"STREAMS"))
                 })?;
                 let rest = args.len() - streams - 1;
-                if rest % 2 != 0 {
+                if !rest.is_multiple_of(2) {
                     return None;
                 }
                 keys_from(streams + 1, rest / 2)?
