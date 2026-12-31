@@ -377,26 +377,185 @@ async fn test_cache_with_pipeline(atomic: bool) {
         .unwrap();
 
     assert_eq!(mget_k1_k2, (41, 42));
-    // There are 2 miss for key_1, key_2 used with MGET
+    // MGET reads keys written earlier in the same pipeline, so it goes to the
+    // server and its reply is not stored: no hit and no miss.
+    assert_hit!(&con, 0);
+    assert_miss!(&con, 0);
+
+    for _ in 0..2 {
+        let (k1, mget_k1_k2, k_unknown): (i32, (i32, i32), Option<i32>) = get_pipe(atomic)
+            .cmd("GET")
+            .arg("key_1")
+            .cmd("MGET")
+            .arg(&["key_1", "key_2"])
+            .cmd("GET")
+            .arg("key_doesnt_exists")
+            .query_async(&mut con)
+            .await
+            .unwrap();
+
+        assert_eq!(k1, 41);
+        assert_eq!(mget_k1_k2, (41, 42));
+        assert_eq!(k_unknown, Option::None);
+    }
+    // The first read pipeline misses every key and stores the replies, the
+    // second one is served from the cache.
+    assert_hit!(&con, 4);
+    assert_miss!(&con, 4);
+}
+
+#[async_test]
+async fn test_cache_pipeline_write_then_read(atomic: bool) {
+    let ctx = TestContext::default();
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let mut con = ctx.async_connection_with_cache().await.unwrap();
+    let _: () = con.set("foo", 1).await.unwrap();
+    let _: () = con.set("bar", 2).await.unwrap();
+    // Prime the cache with both keys.
+    let val: i32 = con.get("foo").await.unwrap();
+    assert_eq!(val, 1);
+    let val: i32 = con.get("bar").await.unwrap();
+    assert_eq!(val, 2);
     assert_hit!(&con, 0);
     assert_miss!(&con, 2);
 
-    let (k1, mget_k1_k2, k_unknown): (i32, (i32, i32), Option<i32>) = get_pipe(atomic)
+    // The read of the written key must not be served the stale cached reply,
+    // while the read of the other key still uses the cache.
+    let (foo_val, bar_val): (i32, i32) = get_pipe(atomic)
+        .cmd("SET")
+        .arg("foo")
+        .arg(3)
+        .ignore()
         .cmd("GET")
-        .arg("key_1")
-        .cmd("MGET")
-        .arg(&["key_1", "key_2"])
+        .arg("foo")
         .cmd("GET")
-        .arg("key_doesnt_exists")
+        .arg("bar")
         .query_async(&mut con)
         .await
         .unwrap();
+    assert_eq!(foo_val, 3);
+    assert_eq!(bar_val, 2);
+    assert_hit!(&con, 1);
+    assert_miss!(&con, 2);
 
-    assert_eq!(k1, 41);
-    assert_eq!(mget_k1_k2, (41, 42));
-    assert_eq!(k_unknown, Option::None);
-    assert_hit!(&con, 3);
+    sleep(Duration::from_millis(50).into()).await; // Give time for the invalidation of foo.
+    // The pipeline reply for foo was not stored, so this misses and stores 3.
+    let val: i32 = con.get("foo").await.unwrap();
+    assert_eq!(val, 3);
+    let val: i32 = con.get("bar").await.unwrap();
+    assert_eq!(val, 2);
+    assert_hit!(&con, 2);
     assert_miss!(&con, 3);
+}
+
+#[async_test]
+async fn test_cache_pipeline_script_then_read(atomic: bool) {
+    let ctx = TestContext::default();
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let mut con = ctx.async_connection_with_cache().await.unwrap();
+    let _: () = con.set("foo", 1).await.unwrap();
+    let _: () = con.set("bar", 2).await.unwrap();
+    let val: i32 = con.get("foo").await.unwrap();
+    assert_eq!(val, 1);
+    let val: i32 = con.get("bar").await.unwrap();
+    assert_eq!(val, 2);
+    assert_hit!(&con, 0);
+    assert_miss!(&con, 2);
+
+    // A script may write keys it did not declare, so no read after it in the
+    // same pipeline may use the cache, not even a read of another key.
+    let (foo_val, bar_val): (i32, i32) = get_pipe(atomic)
+        .cmd("EVAL")
+        .arg("return redis.call('SET', 'foo', '3')")
+        .arg(0)
+        .ignore()
+        .cmd("GET")
+        .arg("foo")
+        .cmd("GET")
+        .arg("bar")
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(foo_val, 3);
+    assert_eq!(bar_val, 2);
+    assert_hit!(&con, 0);
+    assert_miss!(&con, 2);
+
+    // A read-only script cannot write, so the read after it uses the cache.
+    sleep(Duration::from_millis(50).into()).await; // Give time for the invalidation of foo.
+    let val: i32 = con.get("foo").await.unwrap();
+    assert_eq!(val, 3);
+    let (bar_val,): (i32,) = get_pipe(atomic)
+        .cmd("EVAL_RO")
+        .arg("return redis.call('GET', KEYS[1])")
+        .arg(1)
+        .arg("foo")
+        .ignore()
+        .cmd("GET")
+        .arg("bar")
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(bar_val, 2);
+    assert_hit!(&con, 1);
+    assert_miss!(&con, 3);
+}
+
+#[async_test]
+async fn test_cache_pipeline_client_caching() {
+    let ctx = TestContext::default();
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let cache_config = CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn);
+    let mut con = ctx
+        .async_connection_with_cache_config(cache_config)
+        .await
+        .unwrap();
+    let _: () = con.set("foo", 1).await.unwrap();
+    let val: i32 = redis::cmd("GET")
+        .arg("foo")
+        .set_cache_config(CommandCacheConfig::new().set_enable_cache(true))
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(val, 1);
+    assert_hit!(&con, 0);
+    assert_miss!(&con, 1);
+
+    // CLIENT CACHING NO applies to the next command, so that read goes to the
+    // server. It does not drop the cache, so the read after it still hits.
+    let (foo_val,): (i32,) = redis::pipe()
+        .cmd("CLIENT")
+        .arg("CACHING")
+        .arg("NO")
+        .ignore()
+        .cmd("GET")
+        .set_cache_config(CommandCacheConfig::new().set_enable_cache(true))
+        .arg("foo")
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(foo_val, 1);
+    assert_hit!(&con, 0);
+    assert_miss!(&con, 1);
+
+    let val: i32 = redis::cmd("GET")
+        .arg("foo")
+        .set_cache_config(CommandCacheConfig::new().set_enable_cache(true))
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(val, 1);
+    assert_hit!(&con, 1);
+    assert_miss!(&con, 1);
 }
 
 #[async_test]

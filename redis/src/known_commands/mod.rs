@@ -222,7 +222,7 @@ known_commands! {
     Bzmpop => "BZMPOP": Write, AfterKeyCount(2);
     Bzpopmax => "BZPOPMAX": Write, AllExceptLast;
     Bzpopmin => "BZPOPMIN": Write, AllExceptLast;
-    ClientCaching => "CLIENT" "CACHING" [NotInPipeline, InvalidatesCache]: ReadOnly, Keyless(Random);
+    ClientCaching => "CLIENT" "CACHING" [NotInPipeline]: ReadOnly, Keyless(Random);
     ClientCapa => "CLIENT" "CAPA" [NotInPipeline]: ReadOnly, Keyless(Random);
     ClientGetname => "CLIENT" "GETNAME" [NotInPipeline]: ReadOnly, Keyless(Random);
     ClientGetredir => "CLIENT" "GETREDIR" [NotInPipeline]: ReadOnly, Keyless(Random);
@@ -779,7 +779,6 @@ mod tests {
     fn cache_invalidating_commands_are_declared_in_the_table() {
         for command in [
             KnownCommand::Auth,
-            KnownCommand::ClientCaching,
             KnownCommand::ClientReply,
             KnownCommand::ClientTracking,
             KnownCommand::Flushall,
@@ -793,7 +792,10 @@ mod tests {
         }
         // Only the sub-commands that change the connection context invalidate the cache,
         // not every two-part command, and ordinary writes rely on server invalidations.
+        // CLIENT CACHING only decides whether the next command is tracked, so it does not
+        // invalidate replies that are already cached either.
         for command in [
+            KnownCommand::ClientCaching,
             KnownCommand::ClientGetname,
             KnownCommand::ClientTrackinginfo,
             KnownCommand::Get,
