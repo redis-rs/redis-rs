@@ -66,9 +66,9 @@ fn test_cmd_options() {
             .is_empty()
     );
     assert_args!(
-        StreamGroupSetIdOptions::default().entries_read(-1),
+        StreamGroupSetIdOptions::default().entries_read(2),
         "ENTRIESREAD",
-        "-1"
+        "2"
     );
 
     // test read options
@@ -272,6 +272,36 @@ fn test_xgroup_entries_read() {
 
     let setid = StreamGroupSetIdOptions::default().entries_read(2);
     con.xgroup_setid_options("stream", "group", "1000-2", &setid)
+        .unwrap();
+    assert_group_progress(con.xinfo_groups("stream").unwrap(), "1000-2", 2, 1);
+
+    // Omitting entries_read on XGROUP SETID resets the count and lag to unknown.
+    con.xgroup_setid_options(
+        "stream",
+        "group",
+        "1000-2",
+        &StreamGroupSetIdOptions::default(),
+    )
+    .unwrap();
+    let reply = con.xinfo_groups("stream").unwrap();
+    let [group] = reply.groups.as_slice() else {
+        panic!("expected one consumer group, got {:?}", reply.groups);
+    };
+    assert_eq!(group.entries_read, None);
+    assert_eq!(group.lag, None);
+    assert!(con.xgroup_destroy("stream", "group").unwrap());
+
+    // Without ENTRIESREAD, creating a group at an interior ID leaves lag unknown.
+    con.xgroup_create("stream", "group", "1000-2").unwrap();
+    let reply = con.xinfo_groups("stream").unwrap();
+    let [group] = reply.groups.as_slice() else {
+        panic!("expected one consumer group, got {:?}", reply.groups);
+    };
+    assert_eq!(group.lag, None);
+    assert!(con.xgroup_destroy("stream", "group").unwrap());
+
+    let create_interior = StreamGroupCreateOptions::default().entries_read(2);
+    con.xgroup_create_options("stream", "group", "1000-2", &create_interior)
         .unwrap();
     assert_group_progress(con.xinfo_groups("stream").unwrap(), "1000-2", 2, 1);
 }

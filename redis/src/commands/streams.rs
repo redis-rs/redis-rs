@@ -377,7 +377,7 @@ impl ToRedisArgs for StreamConfigOptions {
 #[derive(Default, Debug)]
 pub struct StreamGroupCreateOptions {
     mkstream: bool,
-    entries_read: Option<i64>,
+    entries_read: Option<u64>,
 }
 
 impl StreamGroupCreateOptions {
@@ -389,8 +389,8 @@ impl StreamGroupCreateOptions {
 
     /// Set the group's logical entries-read count for lag tracking (Redis 7.0+).
     ///
-    /// Use `-1` if the count is unknown.
-    pub fn entries_read(mut self, entries_read: i64) -> Self {
+    /// Omitting this leaves the count unknown (equivalent to Redis's `-1`).
+    pub fn entries_read(mut self, entries_read: u64) -> Self {
         self.entries_read = Some(entries_read);
         self
     }
@@ -414,14 +414,15 @@ impl ToRedisArgs for StreamGroupCreateOptions {
 /// Optional arguments for `XGROUP SETID`.
 #[derive(Default, Debug)]
 pub struct StreamGroupSetIdOptions {
-    entries_read: Option<i64>,
+    entries_read: Option<u64>,
 }
 
 impl StreamGroupSetIdOptions {
     /// Set the group's logical entries-read count for lag tracking (Redis 7.0+).
     ///
-    /// Use `-1` if the count is unknown.
-    pub fn entries_read(mut self, entries_read: i64) -> Self {
+    /// Omitting this resets the group's entries-read count to unknown
+    /// (equivalent to Redis's `-1`, clearing lag tracking).
+    pub fn entries_read(mut self, entries_read: u64) -> Self {
         self.entries_read = Some(entries_read);
         self
     }
