@@ -299,8 +299,8 @@ known_commands! {
     FtProfile => "FT.PROFILE": ReadOnly, Keyless(PinnedByFirstArgument);
     FtSearch => "FT.SEARCH": ReadOnly, Keyless(PinnedByFirstArgument);
     FtSynupdate => "FT.SYNUPDATE": Write, Keyless(RandomPrimary);
-    FtAliasList => "FT._ALIASLIST": ReadOnly, Keyless(AllPrimaries), CombineArrays;
-    FtList => "FT._LIST": ReadOnly, Keyless(AllPrimaries), CombineArrays;
+    FtAliasList => "FT._ALIASLIST": ReadOnly, Keyless(Random);
+    FtList => "FT._LIST": ReadOnly, Keyless(Random);
     FunctionDelete => "FUNCTION" "DELETE": Write, Keyless(AllPrimaries), AllSucceeded;
     FunctionDump => "FUNCTION" "DUMP": ReadOnly, Keyless(Random);
     FunctionFlush => "FUNCTION" "FLUSH": Write, Keyless(AllPrimaries), AllSucceeded;

@@ -1162,6 +1162,20 @@ mod tests_routing {
         }
     }
 
+    #[test]
+    fn test_search_lists_are_routed_to_a_single_node() {
+        // Every node knows all the indexes and aliases, so combining the replies of several nodes
+        // would repeat each name.
+        for cmd in [cmd("FT._LIST"), cmd("FT._ALIASLIST")] {
+            assert_eq!(
+                RoutingInfo::for_routable(&cmd),
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
+                "{}",
+                std::str::from_utf8(cmd.arg_idx(0).unwrap()).unwrap()
+            );
+        }
+    }
+
     #[cfg(feature = "search")]
     #[test]
     fn test_ft_create_command_builder_is_routed_to_a_random_primary() {
