@@ -289,40 +289,91 @@ impl TestClusterContext {
     /// Moves `key`'s (empty) slot to another primary, without the client noticing.
     /// Requests for the slot sent to the old owner are answered with `MOVED`.
     pub fn move_key_slot(&self, key: &str) {
-        let (mut old_owner, mut new_owner, slot) = self.key_slot_owner_and_other_primary(key);
-        let new_owner_id = Self::node_id(&mut new_owner);
-        for con in [&mut new_owner, &mut old_owner] {
-            redis::cmd("CLUSTER")
-                .arg("SETSLOT")
-                .arg(slot)
-                .arg("NODE")
-                .arg(&new_owner_id)
-                .exec(con)
-                .unwrap();
-        }
+        self.start_key_slot_migration(key).finish();
     }
 
-    /// Starts migrating `key`'s (empty) slot to another primary. Requests for missing keys in the
-    /// slot sent to the owner are answered with `ASK`.
-    pub fn start_key_slot_migration(&self, key: &str) {
+    /// Starts migrating `key`'s slot to another primary. Requests for missing keys in the slot sent
+    /// to the owner are answered with `ASK`, until the returned migration is finished.
+    pub fn start_key_slot_migration(&self, key: &str) -> KeySlotMigration {
         let (mut owner, mut target, slot) = self.key_slot_owner_and_other_primary(key);
         let owner_id = Self::node_id(&mut owner);
         let target_id = Self::node_id(&mut target);
-        redis::cmd("CLUSTER")
-            .arg("SETSLOT")
-            .arg(slot)
-            .arg("IMPORTING")
-            .arg(&owner_id)
-            .exec(&mut target)
-            .unwrap();
-        redis::cmd("CLUSTER")
-            .arg("SETSLOT")
-            .arg(slot)
-            .arg("MIGRATING")
-            .arg(&target_id)
-            .exec(&mut owner)
+        let setslot = |state: &str, node_id: &str| {
+            redis::cmd("CLUSTER")
+                .arg("SETSLOT")
+                .arg(slot)
+                .arg(state)
+                .arg(node_id)
+                .take()
+        };
+        // The target has to be importing the slot before it becomes the owner. Otherwise it keeps its
+        // config epoch, and the old owner's claim to the slot can win.
+        setslot("IMPORTING", &owner_id).exec(&mut target).unwrap();
+        setslot("MIGRATING", &target_id).exec(&mut owner).unwrap();
+        KeySlotMigration {
+            owner,
+            target,
+            slot,
+            target_id,
+        }
+    }
+}
+
+/// A slot that is being moved to another primary, see
+/// [`TestClusterContext::start_key_slot_migration`].
+pub struct KeySlotMigration {
+    owner: Connection,
+    target: Connection,
+    slot: u16,
+    target_id: String,
+}
+
+impl KeySlotMigration {
+    /// Moves `key` itself to the new owner.
+    pub fn migrate_key(&mut self, key: &str) {
+        let (host, port) = node_address(&mut self.target);
+        redis::cmd("MIGRATE")
+            .arg(host)
+            .arg(port)
+            .arg(key)
+            .arg(0)
+            .arg(5000)
+            .exec(&mut self.owner)
             .unwrap();
     }
+
+    /// Makes the new primary the owner of the slot. Requests for the slot sent to the old owner are
+    /// answered with `MOVED`.
+    pub fn finish(mut self) {
+        let setslot = redis::cmd("CLUSTER")
+            .arg("SETSLOT")
+            .arg(self.slot)
+            .arg("NODE")
+            .arg(&self.target_id)
+            .take();
+        setslot.exec(&mut self.target).unwrap();
+
+        // While the old owner still has keys in the slot, it refuses the command until it has heard
+        // about the new owner from the cluster.
+        let mut result = setslot.exec(&mut self.owner);
+        for _ in 0..200 {
+            if result.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+            result = setslot.exec(&mut self.owner);
+        }
+        result.unwrap();
+    }
+}
+
+/// The host and port that the other nodes of the cluster use for this one.
+fn node_address(con: &mut Connection) -> (String, u16) {
+    let nodes: String = redis::cmd("CLUSTER").arg("NODES").query(con).unwrap();
+    let myself = nodes.lines().find(|line| line.contains("myself")).unwrap();
+    let address = myself.split(' ').nth(1).unwrap();
+    let (host, port) = address.split_once('@').unwrap().0.rsplit_once(':').unwrap();
+    (host.to_string(), port.parse().unwrap())
 }
 
 impl TestContextVersioning for TestClusterContext {
