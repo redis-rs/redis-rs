@@ -608,7 +608,7 @@ impl Value {
 
     /// If `self` is a two-element collection, return its two elements.
     fn as_pair(&self) -> Option<(&Self, &Self)> {
-        match self {
+        match get_inner_value(self) {
             Self::Array(items) | Self::Set(items) if items.len() == 2 => {
                 Some((&items[0], &items[1]))
             }
@@ -619,7 +619,7 @@ impl Value {
 
     /// Owned counterpart of [`Self::as_pair`].
     fn into_pair(self) -> Result<(Self, Self), Self> {
-        match self {
+        match get_owned_inner_value(self) {
             Self::Array(items) | Self::Set(items) if items.len() == 2 => {
                 let mut it = items.into_iter();
                 let (a, b) = (it.next().unwrap(), it.next().unwrap());
@@ -694,7 +694,7 @@ impl Value {
     }
 
     fn is_collection_of_len(&self, len: usize) -> bool {
-        match self {
+        match get_inner_value(self) {
             Self::Array(values) | Self::Set(values) => values.len() == len,
             Self::Map(items) => items.len() * 2 == len,
             _ => false,
@@ -748,8 +748,9 @@ pub type RedisResult<T> = Result<T, RedisError>;
 
 impl<T: FromRedisValue> FromRedisValue for RedisResult<T> {
     fn from_redis_value_ref(v: &Value) -> Result<Self, ParsingError> {
-        match v {
+        match get_inner_value(v) {
             Value::ServerError(err) => Ok(Err(err.clone().into())),
+            // Pass the whole value, so that `RedisResult<Value>` keeps the attribute.
             _ => from_redis_value_ref(v).map(|result| Ok(result)),
         }
     }
@@ -757,6 +758,10 @@ impl<T: FromRedisValue> FromRedisValue for RedisResult<T> {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         match v {
             Value::ServerError(err) => Ok(Err(err.into())),
+            Value::Attribute { data, .. } if matches!(*data, Value::ServerError(_)) => {
+                Self::from_redis_value(*data)
+            }
+            // Pass the whole value, so that `RedisResult<Value>` keeps the attribute.
             _ => from_redis_value(v).map(|result| Ok(result)),
         }
     }
@@ -957,7 +962,7 @@ impl FromRedisValue for Role {
                 "Role array is too short, expected at least 2 elements"
             );
         }
-        match &v[0] {
+        match get_inner_value(&v[0]) {
             Value::BulkString(role) => match role.as_slice() {
                 b"master" => Self::new_primary(v),
                 b"slave" => Self::new_replica(v),
@@ -1903,6 +1908,7 @@ fn vec_to_array<T, const N: usize>(
 
 impl<T: FromRedisValue, const N: usize> FromRedisValue for [T; N] {
     fn from_redis_value_ref(v: &Value) -> Result<[T; N], ParsingError> {
+        let v = get_inner_value(v);
         match *v {
             Value::BulkString(ref bytes) => match FromRedisValue::from_byte_slice(bytes) {
                 Some(items) => vec_to_array(items, v),
@@ -1998,7 +2004,7 @@ pub trait FromRedisValue: Sized {
     }
 }
 
-fn get_inner_value(v: &Value) -> &Value {
+pub(crate) fn get_inner_value(v: &Value) -> &Value {
     if let Value::Attribute {
         data,
         attributes: _,
@@ -2010,7 +2016,7 @@ fn get_inner_value(v: &Value) -> &Value {
     }
 }
 
-fn get_owned_inner_value(v: Value) -> Value {
+pub(crate) fn get_owned_inner_value(v: Value) -> Value {
     if let Value::Attribute {
         data,
         attributes: _,
@@ -2547,7 +2553,7 @@ impl FromRedisValue for Value {
 
 impl FromRedisValue for () {
     fn from_redis_value_ref(v: &Value) -> Result<(), ParsingError> {
-        match v {
+        match get_inner_value(v) {
             Value::ServerError(err) => Err(ParsingError::from(err.to_string())),
             _ => Ok(()),
         }
@@ -3094,6 +3100,7 @@ impl<'a> From<&'a ValueType> for &'a str {
 
 impl FromRedisValue for ValueType {
     fn from_redis_value_ref(v: &Value) -> Result<Self, ParsingError> {
+        let v = get_inner_value(v);
         match v {
             Value::SimpleString(s) => Ok(s.into()),
             _ => crate::errors::invalid_type_error!(v, "Value type should be a simple string"),
@@ -3101,6 +3108,7 @@ impl FromRedisValue for ValueType {
     }
 
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
+        let v = get_owned_inner_value(v);
         match v {
             Value::SimpleString(s) => Ok(s.into()),
             _ => crate::errors::invalid_type_error!(v, "Value type should be a simple string"),
@@ -3154,6 +3162,7 @@ impl IntegerReplyOrNoOp {
 
 impl FromRedisValue for IntegerReplyOrNoOp {
     fn from_redis_value_ref(v: &Value) -> Result<Self, ParsingError> {
+        let v = get_inner_value(v);
         match v {
             Value::Int(s) => match s {
                 -2 => Ok(Self::NotExists),
@@ -3165,6 +3174,7 @@ impl FromRedisValue for IntegerReplyOrNoOp {
     }
 
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
+        let v = get_owned_inner_value(v);
         match v {
             Value::Int(s) => match s {
                 -2 => Ok(Self::NotExists),

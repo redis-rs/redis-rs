@@ -126,7 +126,9 @@
 //! ```
 
 use crate::errors::ParsingError;
-use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, Value};
+use crate::types::{
+    FromRedisValue, RedisWrite, ToRedisArgs, Value, get_inner_value, get_owned_inner_value,
+};
 use std::collections::HashMap;
 
 /// Minimum value for the COUNT parameter of HOTKEYS START.
@@ -478,7 +480,7 @@ fn parse_slot_ranges(arr: &[Value]) -> Result<Vec<SlotRange>, ParsingError> {
     let mut ranges = Vec::with_capacity(arr.len());
 
     for item in arr {
-        let Value::Array(range_arr) = item else {
+        let Value::Array(range_arr) = get_inner_value(item) else {
             crate::errors::invalid_type_error!("Expected array for slot range", item);
         };
 
@@ -512,8 +514,8 @@ impl FromRedisValue for HotkeysResponse {
         // parsed uniformly below. The passthrough arm keeps unit-test fixtures
         // that build the inner value directly working without needing to
         // mirror the server's outer wrapping.
-        let v = match v {
-            Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
+        let v = match get_owned_inner_value(v) {
+            Value::Array(mut arr) if arr.len() == 1 => get_owned_inner_value(arr.remove(0)),
             other => other,
         };
 
@@ -529,7 +531,7 @@ impl FromRedisValue for HotkeysResponse {
                     // Strip surrounding quotes if present (Redis returns quoted keys)
                     let key_str = strip_quotes(key_str);
                     if let Some(val) = iter.next() {
-                        map.insert(key_str, val);
+                        map.insert(key_str, get_owned_inner_value(val));
                     }
                 }
                 map
@@ -540,7 +542,7 @@ impl FromRedisValue for HotkeysResponse {
                 for (k, v) in pairs {
                     let key_str: String = from_redis_value(k)?;
                     let key_str = strip_quotes(key_str);
-                    map.insert(key_str, v);
+                    map.insert(key_str, get_owned_inner_value(v));
                 }
                 map
             }

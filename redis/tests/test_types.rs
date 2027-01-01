@@ -1466,6 +1466,146 @@ mod types {
         }
     }
 
+    /// Conversions drop RESP3 attributes, wherever the server put them in the reply.
+    mod attributes {
+        use super::RedisParseMode;
+        use redis::{FromRedisValue, Value};
+        use redis_test::redis_value;
+        use std::collections::BTreeMap;
+        use std::fmt::Debug;
+
+        fn attribute(data: Value) -> Value {
+            Value::Attribute {
+                data: Box::new(data),
+                attributes: vec![(redis_value!(simple:"ttl"), redis_value!(3600))],
+            }
+        }
+
+        /// Wraps the value, and every value nested in it, in an attribute.
+        fn wrap_all(value: Value) -> Value {
+            let wrap_items = |items: Vec<Value>| items.into_iter().map(wrap_all).collect();
+            attribute(match value {
+                Value::Array(items) => Value::Array(wrap_items(items)),
+                Value::Set(items) => Value::Set(wrap_items(items)),
+                Value::Map(pairs) => Value::Map(
+                    pairs
+                        .into_iter()
+                        .map(|(key, value)| (wrap_all(key), wrap_all(value)))
+                        .collect(),
+                ),
+                other => other,
+            })
+        }
+
+        /// Not all reply types implement `PartialEq`, so this compares their debug output.
+        #[track_caller]
+        fn assert_same<T: FromRedisValue + Debug>(plain: Value, wrapped: Value) {
+            let expected = format!("{:?}", T::from_redis_value_ref(&plain).unwrap());
+            for parse_mode in [RedisParseMode::Owned, RedisParseMode::Ref] {
+                let actual: T = parse_mode.parse_redis_value(wrapped.clone()).unwrap();
+                assert_eq!(format!("{actual:?}"), expected);
+            }
+        }
+
+        #[track_caller]
+        fn assert_unwraps<T: FromRedisValue + Debug>(value: Value) {
+            assert_same::<T>(value.clone(), attribute(value.clone()));
+            assert_same::<T>(value.clone(), wrap_all(value));
+        }
+
+        #[test]
+        fn server_errors() {
+            let error = redis::parse_redis_value(b"-ERR broken\r\n").unwrap();
+            for parse_mode in [RedisParseMode::Owned, RedisParseMode::Ref] {
+                let wrapped = attribute(error.clone());
+                let result: redis::RedisResult<i32> =
+                    parse_mode.parse_redis_value(wrapped.clone()).unwrap();
+                assert_eq!(result.unwrap_err().detail(), Some("broken"));
+                parse_mode.parse_redis_value::<()>(wrapped).unwrap_err();
+            }
+        }
+
+        #[test]
+        fn raw_values_keep_the_attribute() {
+            let wrapped = attribute(redis_value!(1));
+            for parse_mode in [RedisParseMode::Owned, RedisParseMode::Ref] {
+                let result: redis::RedisResult<Value> =
+                    parse_mode.parse_redis_value(wrapped.clone()).unwrap();
+                assert_eq!(result.unwrap(), wrapped);
+            }
+        }
+
+        #[test]
+        fn hotkeys_replies() {
+            assert_unwraps::<redis::HotkeysResponse>(redis_value!([[
+                "tracking-active",
+                1,
+                "selected-slots",
+                [[0, 100], [200]],
+                "by-cpu-time-us",
+                ["key", 1500],
+                "by-net-bytes",
+                ["key", 20]
+            ]]));
+            assert_unwraps::<redis::HotkeysResponse>(redis_value!({
+                "tracking-active": 1,
+                "selected-slots": [[0, 100]]
+            }));
+        }
+
+        #[cfg(feature = "acl")]
+        #[test]
+        fn acl_replies() {
+            assert_unwraps::<redis::acl::AclInfo>(redis_value!([
+                "flags",
+                ["on"],
+                "passwords",
+                ["abc"],
+                "commands",
+                "+@all -get",
+                "keys",
+                "~*",
+                "channels",
+                ["&chan"],
+                "selectors",
+                [["commands", "+get", "keys", "~a"]]
+            ]));
+        }
+
+        #[cfg(feature = "bloom")]
+        #[test]
+        fn bloom_replies() {
+            use redis::bloom::{BloomFilterDumpChunk, BloomFilterInfoTypeResponse};
+
+            assert_unwraps::<BloomFilterDumpChunk>(redis_value!([1, "data"]));
+            assert_unwraps::<BloomFilterInfoTypeResponse>(redis_value!([7]));
+            assert_unwraps::<BloomFilterInfoTypeResponse>(redis_value!({"Capacity": 7}));
+            assert_unwraps::<BloomFilterInfoTypeResponse>(Value::Nil);
+        }
+
+        #[cfg(feature = "search")]
+        #[test]
+        fn search_replies() {
+            use redis::search::AttributeInfo;
+
+            let value = redis_value!([
+                "identifier",
+                "title",
+                "attribute",
+                "title",
+                "type",
+                "TEXT",
+                "WEIGHT",
+                "1",
+                "SORTABLE",
+                "NOSTEM"
+            ]);
+            let info = AttributeInfo::from_redis_value_ref(&value).unwrap();
+            assert_eq!(info.flags, ["SORTABLE", "NOSTEM"]);
+            assert_unwraps::<AttributeInfo>(value);
+        }
+    }
+
     #[test]
     fn arrays_to_tuples() {
         for parse_mode in [RedisParseMode::Owned, RedisParseMode::Ref] {

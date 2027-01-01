@@ -3,7 +3,7 @@
 //! [`InfoReply`] parses the `FT.INFO` reply of both RESP2 and RESP3 into the same values.
 
 use crate::errors::ParsingError;
-use crate::types::{FromRedisValue, Value, from_redis_value};
+use crate::types::{FromRedisValue, Value, from_redis_value, get_owned_inner_value};
 use std::collections::HashMap;
 
 /// The reply to `FT.INFO`.
@@ -269,6 +269,7 @@ impl Entries {
     fn optional<T: FromRedisValue>(&mut self, name: &str) -> Result<Option<T>, ParsingError> {
         self.entries
             .remove(name)
+            .map(get_owned_inner_value)
             .filter(|value| *value != Value::Nil)
             .map(from_redis_value)
             .transpose()
@@ -367,8 +368,10 @@ impl FromRedisValue for IndexDefinition {
 
 impl FromRedisValue for AttributeInfo {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
-        let (value, mut flags) = match v {
-            Value::Array(items) => split_flags(items)?,
+        let (value, mut flags) = match get_owned_inner_value(v) {
+            Value::Array(items) => {
+                split_flags(items.into_iter().map(get_owned_inner_value).collect())?
+            }
             other => (other, Vec::new()),
         };
         let mut entries = Entries::new("FT.INFO attribute", value)?;
