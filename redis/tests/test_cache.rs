@@ -3,8 +3,6 @@
 use crate::support::*;
 use futures_time::task::sleep;
 use redis::CommandCacheConfig;
-#[cfg(feature = "cluster-async")]
-use redis::cluster_routing::*;
 use redis::{AsyncCommands, RedisError, caching::CacheConfig};
 #[cfg(feature = "json")]
 use redis_test::server::Module;
@@ -147,6 +145,71 @@ async fn test_cache_mget() {
         .unwrap();
     assert_hit!(&con, 3);
     assert_miss!(&con, 3);
+}
+
+#[async_test]
+async fn test_cache_mget_returns_server_error(test_with_optin: bool) {
+    let ctx = TestContext::default();
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let cache_config = if test_with_optin {
+        CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn)
+    } else {
+        CacheConfig::default()
+    };
+    let mut con = ctx
+        .async_connection_with_cache_config(cache_config)
+        .await
+        .unwrap();
+    let _: () = con.set("allowed", 1).await.unwrap();
+    let _: () = redis::cmd("ACL")
+        .arg(&["SETUSER", "default", "resetkeys", "~allowed"])
+        .query_async(&mut con)
+        .await
+        .unwrap();
+
+    let mget = get_cmd("MGET", test_with_optin)
+        .arg("forbidden_1")
+        .arg("forbidden_2")
+        .take();
+    let err = mget
+        .query_async::<Vec<Option<String>>>(&mut con)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), redis::ServerErrorKind::NoPerm.into());
+
+    // Errors aren't cached, so both keys missed.
+    assert_hit!(&con, 0);
+    assert_miss!(&con, 2);
+
+    // The commands after the one that failed still get their own replies, which are cached.
+    let mut pipe = redis::pipe();
+    pipe.add_command(mget)
+        .add_command(get_cmd("GET", test_with_optin).arg("allowed").take())
+        .ignore_errors();
+    for (hits, misses) in [(0, 5), (1, 7)] {
+        let (mget_result, get_result): (redis::RedisResult<Vec<Option<String>>>, usize) =
+            pipe.query_async(&mut con).await.unwrap();
+        assert_eq!(
+            mget_result.unwrap_err().kind(),
+            redis::ServerErrorKind::NoPerm.into()
+        );
+        assert_eq!(get_result, 1);
+        assert_hit!(&con, hits);
+        assert_miss!(&con, misses);
+    }
+
+    // A single command after the failed ones is served from the cache, too.
+    let get_result: usize = get_cmd("GET", test_with_optin)
+        .arg("allowed")
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(get_result, 1);
+    assert_hit!(&con, 2);
+    assert_miss!(&con, 7);
 }
 
 #[cfg(feature = "json")]
@@ -919,22 +982,6 @@ async fn test_cache_async_cluster_slot_change(migrate: bool) {
         run_test_if_version_supported!(REDIS_CE_7_2);
     }
 
-    struct NodeData {
-        id: String,
-        host: String,
-        port: u16,
-        range: std::ops::Range<u16>,
-    }
-    impl NodeData {
-        fn get_singe_route(&self) -> RoutingInfo {
-            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-                host: self.host.clone(),
-                port: self.port,
-            })
-        }
-    }
-    let key_slot = 11998; // equivalent get_slot("key_1".as_bytes());
-
     let mut con = ctx.async_connection().await;
     let _: redis::Value = redis::cmd("SET")
         .arg("key_1")
@@ -962,111 +1009,28 @@ async fn test_cache_async_cluster_slot_change(migrate: bool) {
     assert_hit!(&con, 1);
     assert_miss!(&con, 1);
 
-    let nodes_str: String = redis::cmd("CLUSTER")
-        .arg("NODES")
-        .query_async(&mut con)
-        .await
-        .unwrap();
-
-    let node_slot_data: Vec<_> = nodes_str
-        .split("\n")
-        .filter(|node_str| !node_str.is_empty())
-        .map(|node_str| {
-            let node_sep: Vec<&str> = node_str.split(" ").collect();
-            let node_id = node_sep[0];
-            let (node_addr, _cport) = node_sep[1].split_once("@").unwrap();
-            let (node_host, node_port) = node_addr.split_once(":").unwrap();
-            let (slot_start, slot_end) = node_sep[8].split_once("-").unwrap();
-            let range = std::ops::Range {
-                start: slot_start.parse().unwrap(),
-                end: slot_end.parse::<u16>().unwrap() + 1,
-            };
-            NodeData {
-                id: node_id.to_string(),
-                host: node_host.to_string(),
-                port: node_port.parse::<u16>().unwrap(),
-                range,
-            }
-        })
-        .collect();
-    let old_slot_owner = node_slot_data
-        .iter()
-        .find(|node_data| node_data.range.contains(&key_slot))
-        .unwrap();
-    let new_slot_owner = node_slot_data
-        .iter()
-        .find(|node_data| !node_data.range.contains(&key_slot))
-        .unwrap();
-
-    con.route_command(
-        redis::cmd("CLUSTER")
-            .arg("SETSLOT")
-            .arg(key_slot)
-            .arg("IMPORTING")
-            .arg(&old_slot_owner.id)
-            .to_owned(),
-        new_slot_owner.get_singe_route(),
-    )
-    .await
-    .unwrap();
-
-    con.route_command(
-        redis::cmd("CLUSTER")
-            .arg("SETSLOT")
-            .arg(key_slot)
-            .arg("MIGRATING")
-            .arg(&new_slot_owner.id)
-            .to_owned(),
-        old_slot_owner.get_singe_route(),
-    )
-    .await
-    .unwrap();
+    let mut migration = ctx.start_key_slot_migration("key_1");
 
     if migrate {
-        con.route_command(
-            redis::cmd("MIGRATE")
-                .arg(&new_slot_owner.host)
-                .arg(new_slot_owner.port)
-                .arg("key_1")
-                .arg(0)
-                .arg(5000)
-                .to_owned(),
-            old_slot_owner.get_singe_route(),
-        )
-        .await
-        .unwrap();
+        migration.migrate_key("key_1");
         sleep(Duration::from_millis(50).into()).await;
         // Migrating should invalidate
         assert_invalidate!(&con, 1);
     } else {
         assert_invalidate!(&con, 0);
-        // Without migration invalidation will happen when receiving `MOVED` from server,
-        // which triggers a topology change.
+        // Without migration invalidation will happen when the slot changes its owner.
     }
 
-    con.route_command(
-        redis::cmd("CLUSTER")
-            .arg("SETSLOT")
-            .arg(key_slot)
-            .arg("NODE")
-            .arg(&new_slot_owner.id)
-            .take(),
-        new_slot_owner.get_singe_route(),
-    )
-    .await
-    .unwrap();
-
-    con.route_command(
-        redis::cmd("CLUSTER")
-            .arg("SETSLOT")
-            .arg(key_slot)
-            .arg("NODE")
-            .arg(&new_slot_owner.id)
-            .take(),
-        old_slot_owner.get_singe_route(),
-    )
-    .await
-    .unwrap();
+    migration.finish();
+    // The old owner drops the keys of the slot and then sends an invalidation, which has to arrive
+    // before the next read.
+    for _ in 0..200 {
+        if con.get_cache_statistics().unwrap().invalidate > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(10).into()).await;
+    }
+    assert_invalidate!(&con, 1);
 
     assert_miss!(&con, 1);
     let val: Option<usize> = redis::cmd("GET")
@@ -1085,6 +1049,28 @@ async fn test_cache_async_cluster_slot_change(migrate: bool) {
     // `MOVED` error from server
     assert_miss!(&con, 3);
     assert_invalidate!(&con, 1);
+}
+
+#[cfg(feature = "cluster-async")]
+#[async_test]
+async fn test_cache_async_cluster_mget_follows_redirect() {
+    let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
+        builder.cache_config(CacheConfig::default())
+    });
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+
+    let mut con = ctx.async_connection().await;
+
+    ctx.move_key_slot("key_1");
+
+    let res: Vec<Option<String>> = redis::cmd("MGET")
+        .arg("key_1")
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    assert_eq!(res, vec![None]);
 }
 
 // Support function for testing cases where CacheMode::All == CacheMode::OptIn
