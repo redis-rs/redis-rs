@@ -373,6 +373,73 @@ impl ToRedisArgs for StreamConfigOptions {
     }
 }
 
+/// Optional arguments for `XGROUP CREATE`.
+#[derive(Default, Debug)]
+pub struct StreamGroupCreateOptions {
+    mkstream: bool,
+    entries_read: Option<u64>,
+}
+
+impl StreamGroupCreateOptions {
+    /// Create an empty stream if the key does not exist.
+    pub fn mkstream(mut self) -> Self {
+        self.mkstream = true;
+        self
+    }
+
+    /// Set the group's logical entries-read count for lag tracking (Redis 7.0+).
+    ///
+    /// Omitting this leaves the count unknown (equivalent to Redis's `-1`).
+    pub fn entries_read(mut self, entries_read: u64) -> Self {
+        self.entries_read = Some(entries_read);
+        self
+    }
+}
+
+impl ToRedisArgs for StreamGroupCreateOptions {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
+        if self.mkstream {
+            out.write_arg(b"MKSTREAM");
+        }
+        if let Some(entries_read) = self.entries_read {
+            out.write_arg(b"ENTRIESREAD");
+            entries_read.write_redis_args(out);
+        }
+    }
+}
+
+/// Optional arguments for `XGROUP SETID`.
+#[derive(Default, Debug)]
+pub struct StreamGroupSetIdOptions {
+    entries_read: Option<u64>,
+}
+
+impl StreamGroupSetIdOptions {
+    /// Set the group's logical entries-read count for lag tracking (Redis 7.0+).
+    ///
+    /// Omitting this resets the group's entries-read count to unknown
+    /// (equivalent to Redis's `-1`, clearing lag tracking).
+    pub fn entries_read(mut self, entries_read: u64) -> Self {
+        self.entries_read = Some(entries_read);
+        self
+    }
+}
+
+impl ToRedisArgs for StreamGroupSetIdOptions {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
+        if let Some(entries_read) = self.entries_read {
+            out.write_arg(b"ENTRIESREAD");
+            entries_read.write_redis_args(out);
+        }
+    }
+}
+
 /// Builder options for [`xadd_options`] command
 ///
 /// [`xadd_options`]: ../trait.Commands.html#method.xadd_options
@@ -1478,17 +1545,15 @@ impl FromRedisValue for StreamInfoGroupsReply {
                 g.last_delivered_id = from_redis_value(v)?;
             }
             if let Some(v) = map.remove("entries-read") {
-                g.entries_read = if let Value::Nil = v {
-                    None
-                } else {
-                    Some(from_redis_value(v)?)
+                g.entries_read = match v {
+                    Value::Nil | Value::Int(-1) => None,
+                    other => Some(from_redis_value(other)?),
                 };
             }
             if let Some(v) = map.remove("lag") {
-                g.lag = if let Value::Nil = v {
-                    None
-                } else {
-                    Some(from_redis_value(v)?)
+                g.lag = match v {
+                    Value::Nil | Value::Int(-1) => None,
+                    other => Some(from_redis_value(other)?),
                 };
             }
             reply.groups.push(g);
