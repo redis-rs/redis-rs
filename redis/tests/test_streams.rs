@@ -339,6 +339,51 @@ async fn test_xgroup_entries_read_async() {
         .await
         .unwrap();
     assert_group_progress(con.xinfo_groups("stream").await.unwrap(), "1000-3", 3, 1);
+
+    // Omitting entries_read on XGROUP SETID resets the count and lag to unknown.
+    con.xgroup_setid_options(
+        "stream",
+        "group",
+        "1000-3",
+        &StreamGroupSetIdOptions::default(),
+    )
+    .await
+    .unwrap();
+    let reply = con.xinfo_groups("stream").await.unwrap();
+    let [group] = reply.groups.as_slice() else {
+        panic!("expected one consumer group, got {:?}", reply.groups);
+    };
+    assert_eq!(group.entries_read, None);
+    assert_eq!(group.lag, None);
+}
+
+#[test]
+fn test_stream_info_groups_reply_negative_one_entries_read() {
+    use redis::{FromRedisValue, Value};
+
+    let raw = Value::Array(vec![Value::Array(vec![
+        Value::BulkString(b"name".to_vec()),
+        Value::BulkString(b"group".to_vec()),
+        Value::BulkString(b"consumers".to_vec()),
+        Value::Int(0),
+        Value::BulkString(b"pending".to_vec()),
+        Value::Int(0),
+        Value::BulkString(b"last-delivered-id".to_vec()),
+        Value::BulkString(b"1000-2".to_vec()),
+        Value::BulkString(b"entries-read".to_vec()),
+        Value::Int(-1),
+        Value::BulkString(b"lag".to_vec()),
+        Value::Int(-1),
+    ])]);
+
+    let reply = StreamInfoGroupsReply::from_redis_value(raw).unwrap();
+    let [group] = reply.groups.as_slice() else {
+        panic!("expected one consumer group, got {:?}", reply.groups);
+    };
+    assert_eq!(group.name, "group");
+    assert_eq!(group.last_delivered_id, "1000-2");
+    assert_eq!(group.entries_read, None);
+    assert_eq!(group.lag, None);
 }
 
 #[test]

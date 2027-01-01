@@ -1511,17 +1511,15 @@ impl FromRedisValue for StreamInfoGroupsReply {
                 g.last_delivered_id = from_redis_value(v)?;
             }
             if let Some(v) = map.remove("entries-read") {
-                g.entries_read = if let Value::Nil = v {
-                    None
-                } else {
-                    Some(from_redis_value(v)?)
+                g.entries_read = match v {
+                    Value::Nil | Value::Int(-1) => None,
+                    other => Some(from_redis_value(other)?),
                 };
             }
             if let Some(v) = map.remove("lag") {
-                g.lag = if let Value::Nil = v {
-                    None
-                } else {
-                    Some(from_redis_value(v)?)
+                g.lag = match v {
+                    Value::Nil | Value::Int(-1) => None,
+                    other => Some(from_redis_value(other)?),
                 };
             }
             reply.groups.push(g);
