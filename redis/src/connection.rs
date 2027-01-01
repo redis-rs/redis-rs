@@ -122,6 +122,18 @@ pub(crate) fn create_native_tls_connector_builder(
     builder
 }
 
+/// Reports a failed handshake as a dropped connection, because `native_tls::Error` doesn't say why
+/// it failed.
+#[cfg(any(
+    all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
+    all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
+))]
+pub(crate) fn native_tls_handshake_error(err: native_tls::Error) -> io::Error {
+    // `io::Error::source` skips the error it wraps, so `err` is wrapped once more.
+    let err = native_tls::HandshakeError::<()>::Failure(err);
+    io::Error::new(io::ErrorKind::ConnectionAborted, err)
+}
+
 static DEFAULT_PORT: u16 = 6379;
 
 /// Default library name to connect with
