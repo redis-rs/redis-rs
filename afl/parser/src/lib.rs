@@ -1,8 +1,10 @@
 //! Differential checks shared by the fuzz targets and `reproduce`. Each check
-//! panics if the fast path decodes anything differently from `combine`.
+//! panics if the fast path decodes anything differently from `combine`, or if
+//! trimming the codec's buffer changes what it decodes.
 
 use bytes::BytesMut;
 use redis::{Parser, RedisResult, Value, ValueCodec, parse_redis_value};
+use std::num::NonZeroUsize;
 use tokio_util::codec::Decoder;
 
 /// `Value` compared through `Debug`, since `Double(NaN) != Double(NaN)`.
@@ -104,6 +106,13 @@ fn decode_in_reads(mut codec: ValueCodec, wire: &[u8], reads: &[usize]) -> Decod
     }
 }
 
+fn same_decoded(a: &Decoded, b: &Decoded) -> bool {
+    a.failed == b.failed
+        && a.calls == b.calls
+        && a.values.len() == b.values.len()
+        && a.values.iter().zip(&b.values).all(|(a, b)| same(a, b))
+}
+
 /// `ValueCodec` must decode a stream, split into reads as encoded by the
 /// first byte of `data`, the way a `combine`-only codec does.
 ///
@@ -113,6 +122,8 @@ fn decode_in_reads(mut codec: ValueCodec, wire: &[u8], reads: &[usize]) -> Decod
 /// the whole stream in one read. When the stream decodes without error, the
 /// codec must also return each value on the same call as `combine` does, so
 /// that no value, server errors included, is delayed.
+///
+/// A codec that trims its buffer whenever it can must decode exactly what the default one does.
 pub fn check_codec(data: &[u8]) -> Decoded {
     let Some((&seed, wire)) = data.split_first() else {
         return Decoded {
@@ -123,6 +134,11 @@ pub fn check_codec(data: &[u8]) -> Decoded {
     };
     let reads = read_sizes(seed, wire.len());
     let got = decode_in_reads(ValueCodec::default(), wire, &reads);
+    let trimmed = decode_in_reads(ValueCodec::trim_above(NonZeroUsize::MIN), wire, &reads);
+    assert!(
+        same_decoded(&got, &trimmed),
+        "reads {reads:?}: codec {got:?}, trimming codec {trimmed:?}"
+    );
     let same_reads = decode_in_reads(ValueCodec::combine_only(), wire, &reads);
     let one_read = decode_in_reads(ValueCodec::combine_only(), wire, &[usize::MAX]);
     let matches = |want: &Decoded| {
