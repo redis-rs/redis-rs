@@ -1301,10 +1301,10 @@ mod basic_async {
 
         #[async_test]
         async fn test_multiplexed_pub_sub_subscribe_on_multiple_channels() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
+            if !use_protocol().supports_resp3() {
                 return;
             }
+            let ctx = TestContext::default();
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::AsyncConnectionConfig::new().set_push_sender(tx);
@@ -1454,10 +1454,10 @@ mod basic_async {
         #[cfg(feature = "connection-manager")]
         #[async_test]
         async fn test_manager_should_resubscribe_to_pubsub_channels_after_disconnect() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
+            if !use_protocol().supports_resp3() {
                 return;
             }
+            let ctx = TestContext::default();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
             let max_delay_between_attempts = Duration::from_millis(2);
@@ -1812,10 +1812,10 @@ mod basic_async {
         // Runs a scenario on a fresh multiplexed connection that passes its pushes to the
         // returned channel. Subscriptions on a multiplexed connection require RESP3.
         async fn assert_scenario_on_multiplexed(kind: SubscriptionKind, scenario: Scenario) {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
+            if !use_protocol().supports_resp3() {
                 return;
             }
+            let ctx = TestContext::default();
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::AsyncConnectionConfig::new().set_push_sender(tx);
@@ -1877,10 +1877,10 @@ mod basic_async {
         // will never arrive.
         #[async_test]
         async fn test_multiplexed_rejected_subscribe_fails_without_waiting_issue_2423() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
+            if !use_protocol().supports_resp3() {
                 return;
             }
+            let ctx = TestContext::default();
 
             let mut conn = ctx.client.get_multiplexed_async_connection().await.unwrap();
 
@@ -1900,10 +1900,10 @@ mod basic_async {
         // channel. Subscriptions on a connection manager require RESP3.
         #[cfg(feature = "connection-manager")]
         async fn assert_scenario_on_connection_manager(kind: SubscriptionKind, scenario: Scenario) {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
+            if !use_protocol().supports_resp3() {
                 return;
             }
+            let ctx = TestContext::default();
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::aio::ConnectionManagerConfig::new().set_push_sender(tx);
@@ -2076,10 +2076,10 @@ mod basic_async {
     #[cfg(feature = "connection-manager")]
     #[async_test]
     async fn test_manager_should_reconnect_without_actions_if_resp3_is_set() {
-        let ctx = TestContext::default();
-        if !ctx.protocol.supports_resp3() {
+        if !use_protocol().supports_resp3() {
             return;
         }
+        let ctx = TestContext::default();
 
         let max_delay_between_attempts = Duration::from_millis(2);
         let config = redis::aio::ConnectionManagerConfig::new()
@@ -2146,10 +2146,10 @@ mod basic_async {
     #[async_test]
     async fn test_manager_should_reconnect_without_actions_if_push_sender_is_set_even_after_sender_returns_error()
      {
-        let ctx = TestContext::default();
-        if !ctx.protocol.supports_resp3() {
+        if !use_protocol().supports_resp3() {
             return;
         }
+        let ctx = TestContext::default();
         println!("running");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -2382,10 +2382,10 @@ mod basic_async {
 
     #[async_test]
     async fn test_multiplexed_connection_send_single_disconnect_on_connection_failure() {
-        let mut ctx = TestContext::default();
-        if !ctx.protocol.supports_resp3() {
+        if !use_protocol().supports_resp3() {
             return;
         }
+        let mut ctx = TestContext::default();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let config = redis::AsyncConnectionConfig::new().set_push_sender(tx);
@@ -2735,10 +2735,10 @@ mod basic_async {
 
         #[async_test]
         async fn test_lazy_connection_manager_with_resp3_push() {
-            let ctx = TestContext::default();
-            if !ctx.protocol.supports_resp3() {
+            if !use_protocol().supports_resp3() {
                 return;
             }
+            let ctx = TestContext::default();
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let config = redis::aio::ConnectionManagerConfig::new().set_push_sender(tx);

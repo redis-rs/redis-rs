@@ -29,7 +29,7 @@ mod basic {
         EmbeddingInput, VAddOptions, VEmbOptions, VSimOptions, VectorAddInput, VectorQuantization,
         VectorSimilaritySearchInput,
     };
-    use redis_test::server::redis_settings;
+    use redis_test::server::{redis_settings, use_protocol};
     use redis_test::utils::get_listener_on_free_port;
     use redis_test::*;
 
@@ -4438,14 +4438,18 @@ mod basic {
 
     /// Opens a RESP3 connection that passes its pushes to the returned receiver, and a second
     /// connection to publish and set the probe key with, or returns `None` if the tests run over
-    /// RESP2. The read timeout makes a command that waits for more confirmations than the server
-    /// sends fail instead of blocking.
-    fn resp3_subscription_connections(
-        ctx: &TestContext,
-    ) -> Option<(Connection, Connection, std::sync::mpsc::Receiver<PushInfo>)> {
-        if !ctx.protocol.supports_resp3() {
+    /// RESP2. The returned context keeps the server alive. The read timeout makes a command that
+    /// waits for more confirmations than the server sends fail instead of blocking.
+    fn resp3_subscription_connections() -> Option<(
+        TestContext,
+        Connection,
+        Connection,
+        std::sync::mpsc::Receiver<PushInfo>,
+    )> {
+        if !use_protocol().supports_resp3() {
             return None;
         }
+        let ctx = TestContext::default();
         let mut con = ctx.connection();
         con.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4454,7 +4458,7 @@ mod basic {
         let _: () = publish_con
             .set(RESP3_SUBSCRIPTION_PROBE_KEY, "value")
             .unwrap();
-        Some((con, publish_con, rx))
+        Some((ctx, con, publish_con, rx))
     }
 
     /// Asserts that the next push passed to `rx` confirms `name`, with `count` subscriptions left
@@ -4538,8 +4542,7 @@ mod basic {
     }
 
     fn assert_resp3_subscribe_awaits_all_confirmations(kind: Resp3SubscriptionKind) {
-        let ctx = TestContext::default();
-        let Some((mut con, mut publish_con, rx)) = resp3_subscription_connections(&ctx) else {
+        let Some((_ctx, mut con, mut publish_con, rx)) = resp3_subscription_connections() else {
             return;
         };
 
@@ -4567,8 +4570,7 @@ mod basic {
     }
 
     fn assert_resp3_unsubscribe_awaits_all_confirmations(kind: Resp3SubscriptionKind) {
-        let ctx = TestContext::default();
-        let Some((mut con, mut publish_con, rx)) = resp3_subscription_connections(&ctx) else {
+        let Some((_ctx, mut con, mut publish_con, rx)) = resp3_subscription_connections() else {
             return;
         };
 
@@ -4609,8 +4611,7 @@ mod basic {
     /// The server confirms every argument of an unsubscribe, including the ones that weren't
     /// subscribed.
     fn assert_resp3_partial_unsubscribe_awaits_all_confirmations(kind: Resp3SubscriptionKind) {
-        let ctx = TestContext::default();
-        let Some((mut con, mut publish_con, rx)) = resp3_subscription_connections(&ctx) else {
+        let Some((_ctx, mut con, mut publish_con, rx)) = resp3_subscription_connections() else {
             return;
         };
 
@@ -4653,8 +4654,7 @@ mod basic {
     /// nil channel when there are none, so the number of confirmations comes from the
     /// subscriptions the connection has seen confirmed.
     fn assert_resp3_empty_unsubscribe_awaits_all_confirmations(kind: Resp3SubscriptionKind) {
-        let ctx = TestContext::default();
-        let Some((mut con, mut publish_con, rx)) = resp3_subscription_connections(&ctx) else {
+        let Some((_ctx, mut con, mut publish_con, rx)) = resp3_subscription_connections() else {
             return;
         };
 
@@ -4715,8 +4715,7 @@ mod basic {
     /// confirmations.
     #[test]
     fn test_resp3_rejected_subscribe_fails_without_waiting() {
-        let ctx = TestContext::default();
-        let Some((mut con, _, rx)) = resp3_subscription_connections(&ctx) else {
+        let Some((_ctx, mut con, _, rx)) = resp3_subscription_connections() else {
             return;
         };
 
@@ -5782,10 +5781,10 @@ mod basic {
     #[test]
     fn test_raw_pubsub_with_push_manager() {
         // Tests PubSub usage with raw connection.
-        let ctx = TestContext::default();
-        if !ctx.protocol.supports_resp3() {
+        if !use_protocol().supports_resp3() {
             return;
         }
+        let ctx = TestContext::default();
         let mut con = ctx.connection();
 
         let (tx, rx) = std::sync::mpsc::channel();
