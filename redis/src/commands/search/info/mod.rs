@@ -762,82 +762,86 @@ mod tests {
 
     #[test]
     fn test_redis_reply() {
-        let reply = redis_reply(false);
+        for resp3 in [false, true] {
+            let reply = redis_reply(resp3);
 
-        assert_eq!(reply.index_name, "products");
-        assert!(reply.index_options.is_empty());
-        assert_eq!(reply.index_definition.key_type, "HASH");
-        assert_eq!(reply.index_definition.prefixes, vec!["product:"]);
-        assert_eq!(reply.index_definition.default_score, Some(1.0));
-        assert_eq!(reply.index_definition.indexes_all, Some(false));
-        assert_eq!(reply.index_definition.filter, None);
+            assert_eq!(reply.index_name, "products");
+            assert!(reply.index_options.is_empty());
+            assert_eq!(reply.index_definition.key_type, "HASH");
+            assert_eq!(reply.index_definition.prefixes, vec!["product:"]);
+            assert_eq!(reply.index_definition.default_score, Some(1.0));
+            assert_eq!(reply.index_definition.indexes_all, Some(false));
+            assert_eq!(reply.index_definition.filter, None);
 
-        assert_eq!(reply.num_docs, 2);
-        assert_eq!(reply.num_records, Some(9));
-        assert_eq!(reply.max_doc_id, None);
-        assert_eq!(reply.inverted_sz_mb, Some(7.123947143554688e-4));
-        assert_eq!(reply.percent_indexed, Some(1.0));
-        assert_eq!(
-            reply.stopwords_list,
-            Some(vec!["bar".to_string(), "foo".to_string()])
-        );
-        let dialect_stats = reply.dialect_stats.unwrap();
-        assert!(!dialect_stats["dialect_1"]);
-        assert!(dialect_stats["dialect_2"]);
+            assert_eq!(reply.num_docs, 2);
+            assert_eq!(reply.num_records, Some(9));
+            assert_eq!(reply.max_doc_id, None);
+            assert_eq!(reply.inverted_sz_mb, Some(7.123947143554688e-4));
+            assert_eq!(reply.percent_indexed, Some(1.0));
+            assert_eq!(
+                reply.stopwords_list,
+                Some(vec!["bar".to_string(), "foo".to_string()])
+            );
+            let dialect_stats = reply.dialect_stats.unwrap();
+            assert!(!dialect_stats["dialect_1"]);
+            assert!(dialect_stats["dialect_2"]);
 
-        let gc_stats = reply.gc_stats.unwrap();
-        assert_eq!(gc_stats.bytes_collected, Some(0));
-        assert_eq!(gc_stats.total_cycles, Some(0));
-        assert!(gc_stats.average_cycle_time_ms.unwrap().is_nan());
-        let cursor_stats = reply.cursor_stats.unwrap();
-        assert_eq!(cursor_stats.index_capacity, Some(128));
-        assert_eq!(cursor_stats.index_total_internal, Some(0));
-        assert_eq!(reply.number_of_admin_ops, Some(1));
+            let gc_stats = reply.gc_stats.unwrap();
+            assert_eq!(gc_stats.bytes_collected, Some(0));
+            assert_eq!(gc_stats.total_cycles, Some(0));
+            assert!(gc_stats.average_cycle_time_ms.unwrap().is_nan());
+            let cursor_stats = reply.cursor_stats.unwrap();
+            assert_eq!(cursor_stats.index_capacity, Some(128));
+            assert_eq!(cursor_stats.index_total_internal, Some(0));
+            assert_eq!(reply.number_of_admin_ops, Some(1));
 
-        let index_errors = reply.index_errors.unwrap();
-        assert_eq!(index_errors.indexing_failures, Some(0));
-        assert_eq!(index_errors.last_indexing_error.as_deref(), Some("N/A"));
-        assert_eq!(
-            index_errors.last_indexing_error_key.as_deref(),
-            Some(&b"N/A"[..])
-        );
-        assert_eq!(
-            index_errors.background_indexing_status.as_deref(),
-            Some("OK")
-        );
+            let index_errors = reply.index_errors.unwrap();
+            assert_eq!(index_errors.indexing_failures, Some(0));
+            assert_eq!(index_errors.last_indexing_error.as_deref(), Some("N/A"));
+            assert_eq!(
+                index_errors.last_indexing_error_key.as_deref(),
+                Some(&b"N/A"[..])
+            );
+            assert_eq!(
+                index_errors.background_indexing_status.as_deref(),
+                Some("OK")
+            );
 
-        let field_statistics = reply.field_statistics.unwrap();
-        assert_eq!(field_statistics.len(), 1);
-        assert_eq!(field_statistics[0].attribute, "name");
-        assert_eq!(
-            field_statistics[0]
-                .index_errors
-                .as_ref()
-                .unwrap()
-                .indexing_failures,
-            Some(0)
-        );
+            let field_statistics = reply.field_statistics.unwrap();
+            assert_eq!(field_statistics.len(), 1);
+            assert_eq!(field_statistics[0].attribute, "name");
+            assert_eq!(
+                field_statistics[0]
+                    .index_errors
+                    .as_ref()
+                    .unwrap()
+                    .indexing_failures,
+                Some(0)
+            );
+        }
     }
 
     #[test]
     fn test_redis_reply_attributes() {
-        let reply = redis_reply(false);
-        assert_eq!(reply.attributes.len(), 3);
+        for resp3 in [false, true] {
+            let reply = redis_reply(resp3);
+            assert_eq!(reply.attributes.len(), 3);
 
-        let title = attribute(&reply, "name");
-        assert_eq!(title.identifier, "title");
-        assert_eq!(title.field_type, "TEXT");
-        assert_eq!(title.weight, Some(2.0));
-        assert_eq!(title.flags, vec!["SORTABLE", "NOSTEM"]);
+            let title = attribute(&reply, "name");
+            assert_eq!(title.identifier, "title");
+            assert_eq!(title.field_type, "TEXT");
+            assert_eq!(title.weight, Some(2.0));
+            assert_eq!(title.flags, vec!["SORTABLE", "NOSTEM"]);
 
-        let tags = attribute(&reply, "tags");
-        assert_eq!(tags.field_type, "TAG");
-        assert_eq!(tags.separator.as_deref(), Some(";"));
-        assert_eq!(tags.flags, vec!["CASESENSITIVE"]);
+            let tags = attribute(&reply, "tags");
+            assert_eq!(tags.field_type, "TAG");
+            assert_eq!(tags.separator.as_deref(), Some(";"));
+            assert_eq!(tags.flags, vec!["CASESENSITIVE"]);
 
-        let embedding = attribute(&reply, "embedding");
-        assert_eq!(embedding.field_type, "VECTOR");
-        assert!(embedding.flags.is_empty());
+            let embedding = attribute(&reply, "embedding");
+            assert_eq!(embedding.field_type, "VECTOR");
+            assert!(embedding.flags.is_empty());
+        }
     }
 
     #[test]
@@ -957,93 +961,102 @@ mod tests {
 
     #[test]
     fn test_reply_without_index_name_is_an_error() {
-        let reply = Value::Array(vec![simple("num_docs"), Value::Int(0)]);
-        assert_eq!(
-            InfoReply::from_redis_value(reply).unwrap_err().to_string(),
-            "Incompatible type - FT.INFO reply has no `index_name` entry"
-        );
+        for resp3 in [false, true] {
+            let reply = entries(resp3, vec![("num_docs", Value::Int(0))]);
+            assert_eq!(
+                InfoReply::from_redis_value(reply).unwrap_err().to_string(),
+                "Incompatible type - FT.INFO reply has no `index_name` entry"
+            );
+        }
     }
 
-    fn text_attribute(tail: &[&str]) -> AttributeInfo {
-        let head = [
-            "identifier",
-            "title",
-            "attribute",
-            "title",
-            "type",
-            "TEXT",
-            "WEIGHT",
-            "1",
+    fn parse_redis_attribute(
+        resp3: bool,
+        head: Vec<(&str, Value)>,
+        flags: &[&str],
+    ) -> AttributeInfo {
+        AttributeInfo::from_redis_value(redis_attribute(resp3, head, flags)).unwrap()
+    }
+
+    fn text_attribute(resp3: bool, flags: &[&str]) -> AttributeInfo {
+        let head = vec![
+            ("identifier", simple("title")),
+            ("attribute", simple("title")),
+            ("type", simple("TEXT")),
+            ("WEIGHT", double(resp3, "1")),
         ];
-        let items = head.iter().chain(tail).map(|word| simple(word)).collect();
-        AttributeInfo::from_redis_value(Value::Array(items)).unwrap()
+        parse_redis_attribute(resp3, head, flags)
     }
 
     #[test]
     fn test_unknown_flag_alone_is_a_flag() {
-        let attribute = text_attribute(&["NEWFLAG"]);
-        assert_eq!(attribute.flags, vec!["NEWFLAG"]);
-        assert_eq!(attribute.weight, Some(1.0));
+        for resp3 in [false, true] {
+            let attribute = text_attribute(resp3, &["NEWFLAG"]);
+            assert_eq!(attribute.flags, vec!["NEWFLAG"]);
+            assert_eq!(attribute.weight, Some(1.0));
+        }
     }
 
     #[test]
     fn test_unknown_flag_before_a_known_flag_is_a_flag() {
-        let attribute = text_attribute(&["NEWFLAG", "SORTABLE"]);
-        assert_eq!(attribute.flags, vec!["NEWFLAG", "SORTABLE"]);
+        for resp3 in [false, true] {
+            let attribute = text_attribute(resp3, &["NEWFLAG", "SORTABLE"]);
+            assert_eq!(attribute.flags, vec!["NEWFLAG", "SORTABLE"]);
+        }
     }
 
     #[test]
     fn test_unknown_flags_around_a_known_flag_are_flags() {
-        let attribute = text_attribute(&["NEWFLAG", "SORTABLE", "OTHERFLAG"]);
-        assert_eq!(attribute.flags, vec!["NEWFLAG", "SORTABLE", "OTHERFLAG"]);
+        for resp3 in [false, true] {
+            let attribute = text_attribute(resp3, &["NEWFLAG", "SORTABLE", "OTHERFLAG"]);
+            assert_eq!(attribute.flags, vec!["NEWFLAG", "SORTABLE", "OTHERFLAG"]);
+        }
     }
 
     #[test]
     fn test_unknown_flags_after_a_known_flag_are_flags() {
-        let attribute = text_attribute(&["SORTABLE", "NEWFLAG", "OTHERFLAG"]);
-        assert_eq!(attribute.flags, vec!["SORTABLE", "NEWFLAG", "OTHERFLAG"]);
-    }
-
-    fn attribute_from_words(words: &[&str]) -> Result<AttributeInfo, ParsingError> {
-        let items = words.iter().map(|word| bulk(word)).collect();
-        AttributeInfo::from_redis_value(Value::Array(items))
+        for resp3 in [false, true] {
+            let attribute = text_attribute(resp3, &["SORTABLE", "NEWFLAG", "OTHERFLAG"]);
+            assert_eq!(attribute.flags, vec!["SORTABLE", "NEWFLAG", "OTHERFLAG"]);
+        }
     }
 
     #[test]
     fn test_redis_field_named_like_a_flag() {
-        let attribute = attribute_from_words(&[
-            "identifier",
-            "SORTABLE",
-            "attribute",
-            "SORTABLE",
-            "type",
-            "TAG",
-            "SEPARATOR",
-            ",",
-            "SORTABLE",
-        ])
-        .unwrap();
-        assert_eq!(attribute.identifier, "SORTABLE");
-        assert_eq!(attribute.attribute, "SORTABLE");
-        assert_eq!(attribute.field_type, "TAG");
-        assert_eq!(attribute.flags, vec!["SORTABLE"]);
+        for resp3 in [false, true] {
+            let attribute = parse_redis_attribute(
+                resp3,
+                vec![
+                    ("identifier", simple("SORTABLE")),
+                    ("attribute", simple("SORTABLE")),
+                    ("type", simple("TAG")),
+                    ("SEPARATOR", simple(",")),
+                ],
+                &["SORTABLE"],
+            );
+            assert_eq!(attribute.identifier, "SORTABLE");
+            assert_eq!(attribute.attribute, "SORTABLE");
+            assert_eq!(attribute.field_type, "TAG");
+            assert_eq!(attribute.flags, vec!["SORTABLE"]);
+        }
     }
 
+    // valkey-search sends the same reply in RESP2 and RESP3, so its tests need only one form.
     #[test]
     fn test_valkey_field_named_like_a_flag() {
-        let attribute = attribute_from_words(&[
-            "identifier",
-            "NOSTEM",
-            "attribute",
-            "NOSTEM",
-            "user_indexed_memory",
-            "0",
-            "type",
-            "NUMERIC",
-            "size",
-            "0",
-        ])
-        .unwrap();
+        let reply = Value::Array(vec![
+            simple("identifier"),
+            simple("NOSTEM"),
+            simple("attribute"),
+            simple("NOSTEM"),
+            simple("user_indexed_memory"),
+            Value::Int(0),
+            simple("type"),
+            simple("NUMERIC"),
+            simple("size"),
+            bulk("0"),
+        ]);
+        let attribute = AttributeInfo::from_redis_value(reply).unwrap();
         assert_eq!(attribute.identifier, "NOSTEM");
         assert_eq!(attribute.attribute, "NOSTEM");
         assert_eq!(attribute.field_type, "NUMERIC");
@@ -1052,91 +1065,80 @@ mod tests {
 
     #[test]
     fn test_redis_vector_attribute() {
-        let attribute = attribute_from_words(&[
-            "identifier",
-            "embedding",
-            "attribute",
-            "embedding",
-            "type",
-            "VECTOR",
-            "algorithm",
-            "HNSW",
-            "data_type",
-            "FLOAT32",
-            "dim",
-            "4",
-            "distance_metric",
-            "COSINE",
-            "M",
-            "8",
-            "ef_construction",
-            "100",
-            "ef_runtime",
-            "10",
-        ])
-        .unwrap();
-        let vector = attribute.vector.unwrap();
-        assert_eq!(vector.algorithm.as_deref(), Some("HNSW"));
-        assert_eq!(vector.data_type.as_deref(), Some("FLOAT32"));
-        assert_eq!(vector.dim, Some(4));
-        assert_eq!(vector.distance_metric.as_deref(), Some("COSINE"));
-        assert_eq!(vector.m, Some(8));
-        assert_eq!(vector.ef_construction, Some(100));
-        assert_eq!(vector.ef_runtime, Some(10));
-        assert!(attribute.flags.is_empty());
+        for resp3 in [false, true] {
+            let attribute = parse_redis_attribute(
+                resp3,
+                vec![
+                    ("identifier", simple("embedding")),
+                    ("attribute", simple("embedding")),
+                    ("type", simple("VECTOR")),
+                    ("algorithm", simple("HNSW")),
+                    ("data_type", simple("FLOAT32")),
+                    ("dim", Value::Int(4)),
+                    ("distance_metric", simple("COSINE")),
+                    ("M", Value::Int(8)),
+                    ("ef_construction", Value::Int(100)),
+                    ("ef_runtime", Value::Int(10)),
+                ],
+                &[],
+            );
+            let vector = attribute.vector.unwrap();
+            assert_eq!(vector.algorithm.as_deref(), Some("HNSW"));
+            assert_eq!(vector.data_type.as_deref(), Some("FLOAT32"));
+            assert_eq!(vector.dim, Some(4));
+            assert_eq!(vector.distance_metric.as_deref(), Some("COSINE"));
+            assert_eq!(vector.m, Some(8));
+            assert_eq!(vector.ef_construction, Some(100));
+            assert_eq!(vector.ef_runtime, Some(10));
+            assert!(attribute.flags.is_empty());
+        }
     }
 
     #[test]
     fn test_redis_svs_vamana_vector_attribute() {
-        let attribute = attribute_from_words(&[
-            "identifier",
-            "embedding",
-            "attribute",
-            "embedding",
-            "type",
-            "VECTOR",
-            "algorithm",
-            "SVS-VAMANA",
-            "data_type",
-            "FLOAT16",
-            "dim",
-            "4",
-            "distance_metric",
-            "L2",
-            "graph_max_degree",
-            "128",
-            "construction_window_size",
-            "300",
-            "compression",
-            "GlobalSQ8",
-            "training_threshold",
-            "2048",
-        ])
-        .unwrap();
-        let vector = attribute.vector.unwrap();
-        assert_eq!(vector.algorithm.as_deref(), Some("SVS-VAMANA"));
-        assert_eq!(vector.graph_max_degree, Some(128));
-        assert_eq!(vector.construction_window_size, Some(300));
-        assert_eq!(vector.compression.as_deref(), Some("GlobalSQ8"));
-        assert_eq!(vector.training_threshold, Some(2048));
+        for resp3 in [false, true] {
+            let attribute = parse_redis_attribute(
+                resp3,
+                vec![
+                    ("identifier", simple("embedding")),
+                    ("attribute", simple("embedding")),
+                    ("type", simple("VECTOR")),
+                    ("algorithm", simple("SVS-VAMANA")),
+                    ("data_type", simple("FLOAT16")),
+                    ("dim", Value::Int(4)),
+                    ("distance_metric", simple("L2")),
+                    ("graph_max_degree", Value::Int(128)),
+                    ("construction_window_size", Value::Int(300)),
+                    ("compression", simple("GlobalSQ8")),
+                    ("training_threshold", Value::Int(2048)),
+                ],
+                &[],
+            );
+            let vector = attribute.vector.unwrap();
+            assert_eq!(vector.algorithm.as_deref(), Some("SVS-VAMANA"));
+            assert_eq!(vector.graph_max_degree, Some(128));
+            assert_eq!(vector.construction_window_size, Some(300));
+            assert_eq!(vector.compression.as_deref(), Some("GlobalSQ8"));
+            assert_eq!(vector.training_threshold, Some(2048));
+        }
     }
 
     #[test]
     fn test_redis_geoshape_attribute() {
-        let attribute = attribute_from_words(&[
-            "identifier",
-            "area",
-            "attribute",
-            "area",
-            "type",
-            "GEOSHAPE",
-            "coord_system",
-            "FLAT",
-            "INDEXMISSING",
-        ])
-        .unwrap();
-        assert_eq!(attribute.coord_system.as_deref(), Some("FLAT"));
-        assert_eq!(attribute.flags, vec!["INDEXMISSING"]);
+        for resp3 in [false, true] {
+            let attribute = parse_redis_attribute(
+                resp3,
+                vec![
+                    ("identifier", simple("area")),
+                    ("attribute", simple("area")),
+                    ("type", simple("GEOSHAPE")),
+                    ("coord_system", simple("FLAT")),
+                ],
+                &["INDEXMISSING"],
+            );
+            assert_eq!(attribute.coord_system.as_deref(), Some("FLAT"));
+            assert_eq!(attribute.flags, vec!["INDEXMISSING"]);
+        }
     }
 
     #[test]
@@ -1191,41 +1193,51 @@ mod tests {
 
     #[test]
     fn test_negative_bytes_collected() {
-        let reply = Value::Array(vec![simple("bytes_collected"), Value::Int(-512)]);
-        let stats = GcStats::from_redis_value(reply).unwrap();
-        assert_eq!(stats.bytes_collected, Some(-512));
+        for resp3 in [false, true] {
+            let reply = entries(resp3, vec![("bytes_collected", double(resp3, "-512"))]);
+            let stats = GcStats::from_redis_value(reply).unwrap();
+            assert_eq!(stats.bytes_collected, Some(-512));
+        }
     }
 
     #[test]
     fn test_null_entry_is_none() {
-        let reply = Value::Array(vec![
-            simple("key_type"),
-            simple("HASH"),
-            simple("filter"),
-            Value::Nil,
-        ]);
-        let definition = IndexDefinition::from_redis_value(reply).unwrap();
-        assert_eq!(definition.filter, None);
+        for resp3 in [false, true] {
+            let reply = entries(
+                resp3,
+                vec![("key_type", simple("HASH")), ("filter", Value::Nil)],
+            );
+            let definition = IndexDefinition::from_redis_value(reply).unwrap();
+            assert_eq!(definition.filter, None);
+        }
     }
 
     #[test]
     fn test_attribute_without_name_is_an_error() {
-        let reply = Value::Array(vec![
-            simple("index_name"),
-            simple("products"),
-            simple("index_definition"),
-            Value::Array(vec![simple("key_type"), simple("HASH")]),
-            simple("num_docs"),
-            Value::Int(0),
-            simple("attributes"),
-            Value::Array(vec![Value::Array(vec![
-                simple("identifier"),
-                simple("title"),
-            ])]),
-        ]);
-        assert_eq!(
-            InfoReply::from_redis_value(reply).unwrap_err().to_string(),
-            "Incompatible type - FT.INFO attribute has no `attribute` entry"
-        );
+        for resp3 in [false, true] {
+            let reply = entries(
+                resp3,
+                vec![
+                    ("index_name", simple("products")),
+                    (
+                        "index_definition",
+                        entries(resp3, vec![("key_type", simple("HASH"))]),
+                    ),
+                    ("num_docs", Value::Int(0)),
+                    (
+                        "attributes",
+                        Value::Array(vec![redis_attribute(
+                            resp3,
+                            vec![("identifier", simple("title"))],
+                            &[],
+                        )]),
+                    ),
+                ],
+            );
+            assert_eq!(
+                InfoReply::from_redis_value(reply).unwrap_err().to_string(),
+                "Incompatible type - FT.INFO attribute has no `attribute` entry"
+            );
+        }
     }
 }
