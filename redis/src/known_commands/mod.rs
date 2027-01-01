@@ -3,7 +3,8 @@
 //! Every command is declared once, as a row of the `known_commands!` table below, which holds
 //! everything the crate knows about it: its name, whether it only reads data and how it is
 //! cached, where its keys are or how it is routed without keys, how its responses are combined in
-//! a cluster, and whether it can be sent in a cluster pipeline. To add a command, add a row.
+//! a cluster, whether it can be sent in a cluster pipeline, and whether it invalidates the
+//! client-side cache. To add a command, add a row.
 //!
 //! A command that isn't listed can still be sent with [`cmd`](crate::cmd()). It is treated as a
 //! write, isn't cached, and is routed by its first argument.
@@ -56,9 +57,12 @@ struct CommandSpec {
 
 /// Declares the commands known to this crate, one per row:
 ///
-/// `Variant => "NAME" ["SUB-COMMAND"] [[NotInPipeline]]: Access, KeyPositions [, ResponsePolicy];`
+/// `Variant => "NAME" ["SUB-COMMAND"] [[Flag, ...]]: Access, KeyPositions [, ResponsePolicy];`
 ///
-/// `[NotInPipeline]` marks the commands that a [`ClusterPipeline`] rejects.
+/// `NotInPipeline` marks the commands that a [`ClusterPipeline`] rejects. `InvalidatesCache`
+/// marks the commands after which replies cached client-side may no longer refer to the same
+/// data, because the command changes the connection's database or authenticated user, swaps or
+/// flushes databases, or changes client tracking, so the whole client-side cache is dropped.
 ///
 /// The response policy says how the responses are combined when the command is sent to several
 /// nodes. Giving one to a command that has keys also makes it split across the slots of its keys,
@@ -66,7 +70,7 @@ struct CommandSpec {
 ///
 /// [`ClusterPipeline`]: crate::cluster::ClusterPipeline
 macro_rules! known_commands {
-    ($($variant:ident => $name:literal $($sub:literal)? $([$pipeline:ident])?:
+    ($($variant:ident => $name:literal $($sub:literal)? $([$($flag:ident),+])?:
         $access:expr, $key_positions:expr $(, $response_policy:expr)?;)*) => {
         /// A command known to this crate.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +114,19 @@ macro_rules! known_commands {
                 // In the order of the variants. This isn't in `CommandSpec`, because only
                 // cluster pipelines use it.
                 static IS_ILLEGAL: &[bool] =
-                    &[$(known_commands!(@not_in_pipeline $($pipeline)?),)*];
+                    &[$(known_commands!(@not_in_pipeline $($($flag),+)?),)*];
                 IS_ILLEGAL[self as usize]
+            }
+
+            /// Returns `true` if replies cached client-side before this command may no longer
+            /// refer to the same data after it, so the client-side cache must be dropped.
+            #[cfg(feature = "cache-aio")]
+            pub(crate) fn invalidates_cache(self) -> bool {
+                // In the order of the variants. This isn't in `CommandSpec`, because only
+                // the client-side cache uses it.
+                static INVALIDATES_CACHE: &[bool] =
+                    &[$(known_commands!(@invalidates_cache $($($flag),+)?),)*];
+                INVALIDATES_CACHE[self as usize]
             }
 
             /// Finds a command by its uppercase name and sub-command.
@@ -154,7 +169,15 @@ macro_rules! known_commands {
     (@option) => { None };
     (@option $value:expr) => { Some($value) };
     (@not_in_pipeline) => { false };
-    (@not_in_pipeline NotInPipeline) => { true };
+    (@not_in_pipeline NotInPipeline $(, $rest:ident)*) => { true };
+    (@not_in_pipeline InvalidatesCache $(, $rest:ident)*) => {
+        known_commands!(@not_in_pipeline $($rest),*)
+    };
+    (@invalidates_cache) => { false };
+    (@invalidates_cache InvalidatesCache $(, $rest:ident)*) => { true };
+    (@invalidates_cache NotInPipeline $(, $rest:ident)*) => {
+        known_commands!(@invalidates_cache $($rest),*)
+    };
 }
 
 known_commands! {
@@ -173,7 +196,7 @@ known_commands! {
     AclWhoami => "ACL" "WHOAMI": ReadOnly, Keyless(Random);
     Append => "APPEND": Write, First;
     Asking => "ASKING": Write, Keyless(Random);
-    Auth => "AUTH": ReadOnly, Keyless(AllNodes), AllSucceeded;
+    Auth => "AUTH" [InvalidatesCache]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     BfAdd => "BF.ADD": Write, First;
     BfCard => "BF.CARD": ReadOnly, First;
     BfExists => "BF.EXISTS": ReadOnly, First;
@@ -211,10 +234,10 @@ known_commands! {
     ClientNoEvict => "CLIENT" "NO-EVICT" [NotInPipeline]: ReadOnly, Keyless(Random);
     ClientNoTouch => "CLIENT" "NO-TOUCH" [NotInPipeline]: ReadOnly, Keyless(Random);
     ClientPause => "CLIENT" "PAUSE" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), AllSucceeded;
-    ClientReply => "CLIENT" "REPLY" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientReply => "CLIENT" "REPLY" [NotInPipeline, InvalidatesCache]: ReadOnly, Keyless(Random);
     ClientSetinfo => "CLIENT" "SETINFO" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     ClientSetname => "CLIENT" "SETNAME" [NotInPipeline]: ReadOnly, Keyless(AllNodes), AllSucceeded;
-    ClientTracking => "CLIENT" "TRACKING" [NotInPipeline]: ReadOnly, Keyless(Random);
+    ClientTracking => "CLIENT" "TRACKING" [NotInPipeline, InvalidatesCache]: ReadOnly, Keyless(Random);
     ClientTrackinginfo => "CLIENT" "TRACKINGINFO" [NotInPipeline]: ReadOnly, Keyless(Random);
     ClientUnblock => "CLIENT" "UNBLOCK" [NotInPipeline]: ReadOnly, Keyless(Random);
     ClientUnpause => "CLIENT" "UNPAUSE" [NotInPipeline]: ReadOnly, Keyless(AllPrimaries), AllSucceeded;
@@ -282,8 +305,8 @@ known_commands! {
     Failover => "FAILOVER": Write, Keyless(Random);
     Fcall => "FCALL": Write, AfterKeyCount(2);
     FcallRo => "FCALL_RO": ReadOnly, AfterKeyCount(2);
-    Flushall => "FLUSHALL" [NotInPipeline]: Write, Keyless(AllPrimaries), AllSucceeded;
-    Flushdb => "FLUSHDB" [NotInPipeline]: Write, Keyless(AllPrimaries), AllSucceeded;
+    Flushall => "FLUSHALL" [NotInPipeline, InvalidatesCache]: Write, Keyless(AllPrimaries), AllSucceeded;
+    Flushdb => "FLUSHDB" [NotInPipeline, InvalidatesCache]: Write, Keyless(AllPrimaries), AllSucceeded;
     FtAggregate => "FT.AGGREGATE": ReadOnly, Keyless(PinnedByFirstArgument);
     FtAliasadd => "FT.ALIASADD": Write, Keyless(RandomPrimary);
     FtAliasdel => "FT.ALIASDEL": Write, Keyless(RandomPrimary);
@@ -327,7 +350,7 @@ known_commands! {
     Getrange => "GETRANGE": Cached, First;
     Getset => "GETSET": Write, First;
     Hdel => "HDEL": Write, First;
-    Hello => "HELLO": ReadOnly, Keyless(Random);
+    Hello => "HELLO" [InvalidatesCache]: ReadOnly, Keyless(Random);
     Hexists => "HEXISTS": Cached, First;
     Hexpire => "HEXPIRE": Write, First;
     Hexpireat => "HEXPIREAT": Write, First;
@@ -460,7 +483,7 @@ known_commands! {
     Renamenx => "RENAMENX" [NotInPipeline]: Write, FirstTwo;
     Replconf => "REPLCONF": Write, Keyless(Random);
     Replicaof => "REPLICAOF": ReadOnly, Keyless(Undefined);
-    Reset => "RESET": ReadOnly, Keyless(AllNodes), AllSucceeded;
+    Reset => "RESET" [InvalidatesCache]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     Restore => "RESTORE": Write, First;
     RestoreAsking => "RESTORE-ASKING": Write, First;
     Role => "ROLE": ReadOnly, Keyless(Random);
@@ -481,7 +504,7 @@ known_commands! {
     ScriptShow => "SCRIPT" "SHOW" [NotInPipeline]: ReadOnly, Keyless(Random);
     Sdiff => "SDIFF" [NotInPipeline]: Cached, AllFrom(1);
     Sdiffstore => "SDIFFSTORE" [NotInPipeline]: Write, AllFrom(1);
-    Select => "SELECT": ReadOnly, Keyless(AllNodes), AllSucceeded;
+    Select => "SELECT" [InvalidatesCache]: ReadOnly, Keyless(AllNodes), AllSucceeded;
     SentinelGetMasterAddrByName => "SENTINEL" "GET-MASTER-ADDR-BY-NAME" [NotInPipeline]: Write, Keyless(Random);
     SentinelMaster => "SENTINEL" "MASTER" [NotInPipeline]: Write, Keyless(Random);
     SentinelMasters => "SENTINEL" "MASTERS" [NotInPipeline]: Write, Keyless(Random);
@@ -522,7 +545,7 @@ known_commands! {
     Sunion => "SUNION" [NotInPipeline]: Cached, AllFrom(1);
     Sunionstore => "SUNIONSTORE" [NotInPipeline]: Write, AllFrom(1);
     Sunsubscribe => "SUNSUBSCRIBE": ReadOnly, AllFrom(1);
-    Swapdb => "SWAPDB": Write, Keyless(Random);
+    Swapdb => "SWAPDB" [InvalidatesCache]: Write, Keyless(Random);
     Sync => "SYNC": Write, Keyless(Random);
     Tfcall => "TFCALL": Write, Keyless(Random);
     Tfcallasync => "TFCALLASYNC": Write, Keyless(Random);
@@ -749,6 +772,37 @@ mod tests {
         );
         assert_eq!(KnownCommand::from_parts("GÉT".as_bytes(), None), None);
         assert_eq!(KnownCommand::from_parts(b"", None), None);
+    }
+
+    #[cfg(feature = "cache-aio")]
+    #[test]
+    fn cache_invalidating_commands_are_declared_in_the_table() {
+        for command in [
+            KnownCommand::Auth,
+            KnownCommand::ClientReply,
+            KnownCommand::ClientTracking,
+            KnownCommand::Flushall,
+            KnownCommand::Flushdb,
+            KnownCommand::Hello,
+            KnownCommand::Reset,
+            KnownCommand::Select,
+            KnownCommand::Swapdb,
+        ] {
+            assert!(command.invalidates_cache(), "{command:?}");
+        }
+        // Only the sub-commands that change the connection context invalidate the cache,
+        // not every two-part command, and ordinary writes rely on server invalidations.
+        // CLIENT CACHING only decides whether the next command is tracked, so it does not
+        // invalidate replies that are already cached either.
+        for command in [
+            KnownCommand::ClientCaching,
+            KnownCommand::ClientGetname,
+            KnownCommand::ClientTrackinginfo,
+            KnownCommand::Get,
+            KnownCommand::Set,
+        ] {
+            assert!(!command.invalidates_cache(), "{command:?}");
+        }
     }
 
     /// The cache stores a response under the command's first argument, which has to be a key for
