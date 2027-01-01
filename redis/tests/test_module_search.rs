@@ -19,6 +19,58 @@ static GEOSHAPE_FIELD_NAME: &str = "area";
 /// One modifier applies a single setting to a field (or to the create options) and returns it.
 type Modifier<T> = fn(T) -> T;
 
+/// Tells whether an FT.INFO reply shows the setting of one modifier.
+type Check = fn(&InfoReply) -> bool;
+
+/// A named modifier and its check. The check is `None` when the reply can't show that the
+/// setting was sent.
+type Entry<T> = (&'static str, Modifier<T>, Option<Check>);
+
+/// Read the index back with FT.INFO and assert every check against the reply.
+fn assert_info_shows<C>(
+    con: &mut C,
+    index_name: &str,
+    checks: &[(&str, Option<Check>)],
+) -> InfoReply
+where
+    C: redis::ConnectionLike,
+{
+    let info: InfoReply = con.ft_info(index_name).unwrap();
+    for (name, check) in checks {
+        if let Some(check) = check {
+            assert!(
+                check(&info),
+                "FT.INFO {index_name} doesn't show `{name}`: {info:#?}"
+            );
+        }
+    }
+    info
+}
+
+fn attribute<'a>(info: &'a InfoReply, identifier: &str) -> &'a AttributeInfo {
+    info.attributes
+        .iter()
+        .find(|attribute| attribute.identifier == identifier)
+        .unwrap()
+}
+
+fn has_flag(info: &InfoReply, identifier: &str, flag: &str) -> bool {
+    attribute(info, identifier)
+        .flags
+        .iter()
+        .any(|reported| reported == flag)
+}
+
+fn has_index_option(info: &InfoReply, option: &str) -> bool {
+    info.index_options.iter().any(|reported| reported == option)
+}
+
+fn has_stopwords(info: &InfoReply, stopwords: &[&str]) -> bool {
+    info.stopwords_list
+        .as_ref()
+        .is_some_and(|list| stopwords.iter().all(|word| list.iter().any(|w| w == word)))
+}
+
 fn assert_no_index_and_index_missing_exclusivity_for_field(
     result: redis::RedisResult<String>,
     field_name: &str,
@@ -68,15 +120,17 @@ where
 /// valkey-search rejects everything past block 2, so the run stops there when `is_valkey`.
 /// `base` builds a fresh value, `create` runs FT.CREATE for one accumulated value, and
 /// `on_created` receives every created index name (the clustered tests use it to check
-/// propagation).
+/// propagation). After each FT.CREATE, FT.INFO must pass `base_check` and the check of every
+/// modifier in the value, where the check is `Some`.
 #[allow(clippy::too_many_arguments)]
 fn run_modifier_matrix<C, T>(
     con: &mut C,
     index_prefix: &str,
     base: impl Fn() -> T,
-    portable: &[(&str, Modifier<T>)],
-    redis_only: &[(&str, Modifier<T>)],
-    mutually_exclusive: &[(&str, Modifier<T>)],
+    base_check: Option<Check>,
+    portable: &[Entry<T>],
+    redis_only: &[Entry<T>],
+    mutually_exclusive: &[Entry<T>],
     is_valkey: bool,
     mut on_created: impl FnMut(&str),
     create: impl Fn(&mut C, &str, &T) -> redis::RedisResult<String>,
@@ -84,23 +138,27 @@ fn run_modifier_matrix<C, T>(
     C: redis::ConnectionLike,
     T: Clone,
 {
+    let mut create_and_check =
+        |con: &mut C, index_name: &str, value: &T, checks: &[(&str, Option<Check>)]| {
+            assert_eq!(create(con, index_name, value), Ok("OK".to_string()));
+            on_created(index_name);
+            assert_info_shows(con, index_name, &[checks, &[("base", base_check)]].concat());
+        };
+
     // 1. Each portable modifier on a fresh base.
-    for (suffix, modifier) in portable {
+    for (suffix, modifier, check) in portable {
         let index_name = format!("index_for_{index_prefix}_with_{suffix}");
-        assert_eq!(
-            create(con, &index_name, &modifier(base())),
-            Ok("OK".to_string())
-        );
-        on_created(&index_name);
+        create_and_check(con, &index_name, &modifier(base()), &[(*suffix, *check)]);
     }
 
     // 2. Portable modifiers combined cumulatively.
     let mut combined = base();
-    for (suffix, modifier) in portable {
+    let mut combined_checks = Vec::new();
+    for (suffix, modifier, check) in portable {
         let index_name = format!("index_for_{index_prefix}_combined_until_{suffix}");
         combined = modifier(combined);
-        assert_eq!(create(con, &index_name, &combined), Ok("OK".to_string()));
-        on_created(&index_name);
+        combined_checks.push((*suffix, *check));
+        create_and_check(con, &index_name, &combined, &combined_checks);
     }
 
     // valkey-search rejects everything below, so stop here for it.
@@ -109,31 +167,25 @@ fn run_modifier_matrix<C, T>(
     }
 
     // 3. Each Redis-only and mutually-exclusive modifier on a fresh base.
-    for (suffix, modifier) in redis_only.iter().chain(mutually_exclusive) {
+    for (suffix, modifier, check) in redis_only.iter().chain(mutually_exclusive) {
         let index_name = format!("index_for_{index_prefix}_with_{suffix}");
-        assert_eq!(
-            create(con, &index_name, &modifier(base())),
-            Ok("OK".to_string())
-        );
-        on_created(&index_name);
+        create_and_check(con, &index_name, &modifier(base()), &[(*suffix, *check)]);
     }
 
     // 4. Redis-only modifiers added onto the combined base cumulatively.
-    for (suffix, modifier) in redis_only {
+    for (suffix, modifier, check) in redis_only {
         let index_name = format!("index_for_{index_prefix}_combined_until_{suffix}");
         combined = modifier(combined);
-        assert_eq!(create(con, &index_name, &combined), Ok("OK".to_string()));
-        on_created(&index_name);
+        combined_checks.push((*suffix, *check));
+        create_and_check(con, &index_name, &combined, &combined_checks);
     }
 
     // 5. Each mutually-exclusive modifier added onto the fully combined base.
-    for (suffix, modifier) in mutually_exclusive {
+    for (suffix, modifier, check) in mutually_exclusive {
         let index_name = format!("index_for_{index_prefix}_all_combined_with_{suffix}");
-        assert_eq!(
-            create(con, &index_name, &modifier(combined.clone())),
-            Ok("OK".to_string())
-        );
-        on_created(&index_name);
+        let mut checks = combined_checks.clone();
+        checks.push((*suffix, *check));
+        create_and_check(con, &index_name, &modifier(combined.clone()), &checks);
     }
 }
 
@@ -207,45 +259,111 @@ fn test_module_search_ft_create_create_options() {
     };
 
     // Portable options — accepted by both Redis and valkey-search.
-    let portable: Vec<(&'static str, Modifier<CreateOptions>)> = vec![
-        ("on_hash", |opts| opts.on(IndexDataType::Hash)),
-        ("single_prefix", |opts| opts.prefix("pref1")),
-        ("multiple_prefixes", |opts| {
-            opts.prefix("pref2").prefix("pref3")
-        }),
-        ("language", |opts| opts.language(SearchLanguage::English)),
-        ("score", |opts| opts.score(1.0)),
-        ("no_offsets", |opts| opts.no_offsets()),
-        ("single_stopword", |opts| opts.stopword("stopword1")),
-        ("multiple_stopwords", |opts| {
-            opts.stopword("stopword2").stopword("stopword3")
-        }),
-        ("skip_initial_scan", |opts| opts.skip_initial_scan()),
+    let portable: Vec<Entry<CreateOptions>> = vec![
+        // HASH is the default.
+        ("on_hash", |opts| opts.on(IndexDataType::Hash), None),
+        (
+            "single_prefix",
+            |opts| opts.prefix("pref1"),
+            Some(|info| info.index_definition.prefixes.iter().any(|p| p == "pref1")),
+        ),
+        (
+            "multiple_prefixes",
+            |opts| opts.prefix("pref2").prefix("pref3"),
+            Some(|info| {
+                let prefixes = &info.index_definition.prefixes;
+                prefixes.iter().any(|p| p == "pref2") && prefixes.iter().any(|p| p == "pref3")
+            }),
+        ),
+        // valkey-search accepts only these values, which are also the server defaults, so the
+        // Redis-only list repeats both options with other values.
+        (
+            "language",
+            |opts| opts.language(SearchLanguage::English),
+            None,
+        ),
+        ("score", |opts| opts.score(1.0), None),
+        (
+            "no_offsets",
+            |opts| opts.no_offsets(),
+            Some(|info| has_index_option(info, "NOOFFSETS")),
+        ),
+        (
+            "single_stopword",
+            |opts| opts.stopword("stopword1"),
+            Some(|info| has_stopwords(info, &["stopword1"])),
+        ),
+        (
+            "multiple_stopwords",
+            |opts| opts.stopword("stopword2").stopword("stopword3"),
+            Some(|info| has_stopwords(info, &["stopword2", "stopword3"])),
+        ),
+        // FT.INFO doesn't report SKIPINITIALSCAN.
+        ("skip_initial_scan", |opts| opts.skip_initial_scan(), None),
     ];
 
     // Redis-only options.
-    let redis_only: Vec<(&'static str, Modifier<CreateOptions>)> = vec![
-        ("filter", |opts| opts.filter("@field == \"value\"")),
-        ("language_field", |opts| {
-            opts.language_field("language_field")
-        }),
-        ("score_field", |opts| opts.score_field("score_field")),
-        ("temporary", |opts| opts.temporary(1)),
-        ("no_highlight", |opts| opts.no_highlight()),
-        ("no_freqs", |opts| opts.no_freqs()),
+    let redis_only: Vec<Entry<CreateOptions>> = vec![
+        (
+            "non_default_language",
+            |opts| opts.language(SearchLanguage::German),
+            Some(|info| info.index_definition.default_language.as_deref() == Some("german")),
+        ),
+        (
+            "non_default_score",
+            |opts| opts.score(0.5),
+            Some(|info| info.index_definition.default_score == Some(0.5)),
+        ),
+        (
+            "filter",
+            |opts| opts.filter("@field == \"value\""),
+            Some(|info| info.index_definition.filter.as_deref() == Some("@field == \"value\"")),
+        ),
+        (
+            "language_field",
+            |opts| opts.language_field("language_field"),
+            Some(|info| info.index_definition.language_field.as_deref() == Some("language_field")),
+        ),
+        (
+            "score_field",
+            |opts| opts.score_field("score_field"),
+            Some(|info| info.index_definition.score_field.as_deref() == Some("score_field")),
+        ),
+        // FT.INFO doesn't report TEMPORARY. The value is long enough that the index can't
+        // expire before the test reads it back.
+        ("temporary", |opts| opts.temporary(300), None),
+        (
+            "no_highlight",
+            |opts| opts.no_highlight(),
+            Some(|info| has_index_option(info, "NOHL")),
+        ),
+        (
+            "no_freqs",
+            |opts| opts.no_freqs(),
+            Some(|info| has_index_option(info, "NOFREQS")),
+        ),
     ];
 
     // `max_text_fields` (MAXTEXTFIELDS) and `no_fields` (NOFIELDS) are mutually exclusive on
     // newer versions of RediSearch, so they shouldn't be combined with each other.
-    let mutually_exclusive: Vec<(&'static str, Modifier<CreateOptions>)> = vec![
-        ("max_text_fields", |opts| opts.max_text_fields()),
-        ("no_fields", |opts| opts.no_fields()),
+    let mutually_exclusive: Vec<Entry<CreateOptions>> = vec![
+        (
+            "max_text_fields",
+            |opts| opts.max_text_fields(),
+            Some(|info| has_index_option(info, "MAXTEXTFIELDS")),
+        ),
+        (
+            "no_fields",
+            |opts| opts.no_fields(),
+            Some(|info| has_index_option(info, "NOFIELDS")),
+        ),
     ];
 
     run_modifier_matrix(
         &mut con,
         "options",
         CreateOptions::new,
+        None,
         &portable,
         &redis_only,
         &mutually_exclusive,
@@ -324,32 +442,84 @@ where
     C: redis::ConnectionLike,
     F: FnMut(&str),
 {
+    // valkey-search before 1.3 doesn't report SORTABLE.
+    let sortable_check: Option<Check> = if is_valkey {
+        None
+    } else {
+        Some(|info| has_flag(info, TEXT_FIELD_NAME, "SORTABLE"))
+    };
+
     // Portable modifiers — accepted by both Redis and valkey-search.
-    let portable: Vec<(&'static str, Modifier<SchemaTextField>)> = vec![
-        ("alias", |field| field.alias("text_alias")),
-        ("sortable", |field| field.sortable(Sortable::Yes)),
-        ("no_stem", |field| field.no_stem(true)),
-        ("weight", |field| field.weight(1.0)),
-        ("with_suffix_trie", |field| field.with_suffix_trie(true)),
+    let portable: Vec<Entry<SchemaTextField>> = vec![
+        (
+            "alias",
+            |field| field.alias("text_alias"),
+            Some(|info| attribute(info, TEXT_FIELD_NAME).attribute == "text_alias"),
+        ),
+        (
+            "sortable",
+            |field| field.sortable(Sortable::Yes),
+            sortable_check,
+        ),
+        (
+            "no_stem",
+            |field| field.no_stem(true),
+            Some(|info| has_flag(info, TEXT_FIELD_NAME, "NOSTEM")),
+        ),
+        // valkey-search accepts only the default weight, so the Redis-only list repeats it
+        // with another value.
+        ("weight", |field| field.weight(1.0), None),
+        (
+            "with_suffix_trie",
+            |field| field.with_suffix_trie(true),
+            Some(|info| has_flag(info, TEXT_FIELD_NAME, "WITHSUFFIXTRIE")),
+        ),
     ];
 
     // Redis-only modifiers.
-    let redis_only: Vec<(&'static str, Modifier<SchemaTextField>)> = vec![
-        ("sortable_unf", |field| field.sortable(Sortable::Unf)),
-        ("phonetic", |field| field.phonetic(Phonetic::DmEnglish)),
-        ("index_empty", |field| field.index_empty(true)),
+    let redis_only: Vec<Entry<SchemaTextField>> = vec![
+        (
+            "non_default_weight",
+            |field| field.weight(2.0),
+            Some(|info| attribute(info, TEXT_FIELD_NAME).weight == Some(2.0)),
+        ),
+        (
+            "sortable_unf",
+            |field| field.sortable(Sortable::Unf),
+            Some(|info| has_flag(info, TEXT_FIELD_NAME, "UNF")),
+        ),
+        // FT.INFO doesn't report PHONETIC.
+        (
+            "phonetic",
+            |field| field.phonetic(Phonetic::DmEnglish),
+            None,
+        ),
+        (
+            "index_empty",
+            |field| field.index_empty(true),
+            Some(|info| has_flag(info, TEXT_FIELD_NAME, "INDEXEMPTY")),
+        ),
     ];
 
     // Redis-only modifiers that are mutually exclusive.
-    let mutually_exclusive: Vec<(&'static str, Modifier<SchemaTextField>)> = vec![
-        ("index_missing", |field| field.index_missing(true)),
-        ("no_index", |field| field.no_index(true)),
+    let mutually_exclusive: Vec<Entry<SchemaTextField>> = vec![
+        (
+            "index_missing",
+            |field| field.index_missing(true),
+            Some(|info| has_flag(info, TEXT_FIELD_NAME, "INDEXMISSING")),
+        ),
+        (
+            "no_index",
+            |field| field.no_index(true),
+            Some(|info| has_flag(info, TEXT_FIELD_NAME, "NOINDEX")),
+        ),
     ];
 
     run_modifier_matrix(
         con,
         "text_field",
         SchemaTextField::new,
+        None,
         &portable,
         &redis_only,
         &mutually_exclusive,
@@ -391,31 +561,75 @@ where
     C: redis::ConnectionLike,
     F: FnMut(&str),
 {
+    // valkey-search before 1.3 doesn't report SORTABLE.
+    let sortable_check: Option<Check> = if is_valkey {
+        None
+    } else {
+        Some(|info| has_flag(info, TAG_FIELD_NAME, "SORTABLE"))
+    };
+
     // Portable modifiers — accepted by both Redis and valkey-search.
-    let portable: Vec<(&'static str, Modifier<SchemaTagField>)> = vec![
-        ("alias", |field| field.alias("tag_alias")),
-        ("sortable", |field| field.sortable(Sortable::Yes)),
-        ("separator", |field| field.separator(',')),
-        ("case_sensitive", |field| field.case_sensitive(true)),
+    let portable: Vec<Entry<SchemaTagField>> = vec![
+        (
+            "alias",
+            |field| field.alias("tag_alias"),
+            Some(|info| attribute(info, TAG_FIELD_NAME).attribute == "tag_alias"),
+        ),
+        (
+            "sortable",
+            |field| field.sortable(Sortable::Yes),
+            sortable_check,
+        ),
+        (
+            "separator",
+            |field| field.separator(';'),
+            Some(|info| attribute(info, TAG_FIELD_NAME).separator.as_deref() == Some(";")),
+        ),
+        (
+            "case_sensitive",
+            |field| field.case_sensitive(true),
+            Some(|info| has_flag(info, TAG_FIELD_NAME, "CASESENSITIVE")),
+        ),
     ];
 
     // Redis-only modifiers.
-    let redis_only: Vec<(&'static str, Modifier<SchemaTagField>)> = vec![
-        ("sortable_unf", |field| field.sortable(Sortable::Unf)),
-        ("with_suffix_trie", |field| field.with_suffix_trie(true)),
-        ("index_empty", |field| field.index_empty(true)),
+    let redis_only: Vec<Entry<SchemaTagField>> = vec![
+        (
+            "sortable_unf",
+            |field| field.sortable(Sortable::Unf),
+            Some(|info| has_flag(info, TAG_FIELD_NAME, "UNF")),
+        ),
+        (
+            "with_suffix_trie",
+            |field| field.with_suffix_trie(true),
+            Some(|info| has_flag(info, TAG_FIELD_NAME, "WITHSUFFIXTRIE")),
+        ),
+        (
+            "index_empty",
+            |field| field.index_empty(true),
+            Some(|info| has_flag(info, TAG_FIELD_NAME, "INDEXEMPTY")),
+        ),
     ];
 
     // Redis-only modifiers that are mutually exclusive.
-    let mutually_exclusive: Vec<(&'static str, Modifier<SchemaTagField>)> = vec![
-        ("index_missing", |field| field.index_missing(true)),
-        ("no_index", |field| field.no_index(true)),
+    let mutually_exclusive: Vec<Entry<SchemaTagField>> = vec![
+        (
+            "index_missing",
+            |field| field.index_missing(true),
+            Some(|info| has_flag(info, TAG_FIELD_NAME, "INDEXMISSING")),
+        ),
+        (
+            "no_index",
+            |field| field.no_index(true),
+            Some(|info| has_flag(info, TAG_FIELD_NAME, "NOINDEX")),
+        ),
     ];
 
     run_modifier_matrix(
         con,
         "tag_field",
         SchemaTagField::new,
+        None,
         &portable,
         &redis_only,
         &mutually_exclusive,
@@ -457,26 +671,56 @@ where
     C: redis::ConnectionLike,
     F: FnMut(&str),
 {
+    // valkey-search before 1.3 doesn't report SORTABLE.
+    let sortable_check: Option<Check> = if is_valkey {
+        None
+    } else {
+        Some(|info| has_flag(info, NUMERIC_FIELD_NAME, "SORTABLE"))
+    };
+
     // Portable modifiers — accepted by both Redis and valkey-search.
-    let portable: Vec<(&'static str, Modifier<SchemaNumericField>)> = vec![
-        ("alias", |field| field.alias("numeric_alias")),
-        ("sortable", |field| field.sortable(Sortable::Yes)),
+    let portable: Vec<Entry<SchemaNumericField>> = vec![
+        (
+            "alias",
+            |field| field.alias("numeric_alias"),
+            Some(|info| attribute(info, NUMERIC_FIELD_NAME).attribute == "numeric_alias"),
+        ),
+        (
+            "sortable",
+            |field| field.sortable(Sortable::Yes),
+            sortable_check,
+        ),
     ];
 
     // Redis-only modifiers.
-    let redis_only: Vec<(&'static str, Modifier<SchemaNumericField>)> =
-        vec![("sortable_unf", |field| field.sortable(Sortable::Unf))];
+    let redis_only: Vec<Entry<SchemaNumericField>> = vec![
+        // Redis reports UNF for every sortable numeric field, so only SORTABLE can be checked.
+        (
+            "sortable_unf",
+            |field| field.sortable(Sortable::Unf),
+            Some(|info| has_flag(info, NUMERIC_FIELD_NAME, "SORTABLE")),
+        ),
+    ];
 
     // Redis-only modifiers that are mutually exclusive.
-    let mutually_exclusive: Vec<(&'static str, Modifier<SchemaNumericField>)> = vec![
-        ("index_missing", |field| field.index_missing(true)),
-        ("no_index", |field| field.no_index(true)),
+    let mutually_exclusive: Vec<Entry<SchemaNumericField>> = vec![
+        (
+            "index_missing",
+            |field| field.index_missing(true),
+            Some(|info| has_flag(info, NUMERIC_FIELD_NAME, "INDEXMISSING")),
+        ),
+        (
+            "no_index",
+            |field| field.no_index(true),
+            Some(|info| has_flag(info, NUMERIC_FIELD_NAME, "NOINDEX")),
+        ),
     ];
 
     run_modifier_matrix(
         con,
         "numeric_field",
         SchemaNumericField::new,
+        None,
         &portable,
         &redis_only,
         &mutually_exclusive,
@@ -519,22 +763,43 @@ where
     F: FnMut(&str),
 {
     // GEO is Redis-only, so every modifier runs on Redis (`is_valkey` is always false here).
-    let field_modifiers: Vec<(&'static str, Modifier<SchemaGeoField>)> = vec![
-        ("alias", |field| field.alias("geo_alias")),
-        ("sortable", |field| field.sortable(Sortable::Yes)),
-        ("sortable_unf", |field| field.sortable(Sortable::Unf)),
+    let field_modifiers: Vec<Entry<SchemaGeoField>> = vec![
+        (
+            "alias",
+            |field| field.alias("geo_alias"),
+            Some(|info| attribute(info, GEO_FIELD_NAME).attribute == "geo_alias"),
+        ),
+        (
+            "sortable",
+            |field| field.sortable(Sortable::Yes),
+            Some(|info| has_flag(info, GEO_FIELD_NAME, "SORTABLE")),
+        ),
+        (
+            "sortable_unf",
+            |field| field.sortable(Sortable::Unf),
+            Some(|info| has_flag(info, GEO_FIELD_NAME, "UNF")),
+        ),
     ];
 
     // Modifiers that are mutually exclusive.
-    let mutually_exclusive: Vec<(&'static str, Modifier<SchemaGeoField>)> = vec![
-        ("index_missing", |field| field.index_missing(true)),
-        ("no_index", |field| field.no_index(true)),
+    let mutually_exclusive: Vec<Entry<SchemaGeoField>> = vec![
+        (
+            "index_missing",
+            |field| field.index_missing(true),
+            Some(|info| has_flag(info, GEO_FIELD_NAME, "INDEXMISSING")),
+        ),
+        (
+            "no_index",
+            |field| field.no_index(true),
+            Some(|info| has_flag(info, GEO_FIELD_NAME, "NOINDEX")),
+        ),
     ];
 
     run_modifier_matrix(
         con,
         "geo_field",
         SchemaGeoField::new,
+        None,
         &field_modifiers,
         &[],
         &mutually_exclusive,
@@ -895,13 +1160,24 @@ where
     F: FnMut(&str),
 {
     // GEOSHAPE is Redis-only, so every modifier runs on Redis (`is_valkey` is always false here).
-    let field_modifiers: Vec<(&'static str, Modifier<SchemaGeoShapeField>)> =
-        vec![("alias", |field| field.alias("geo_shape_alias"))];
+    let field_modifiers: Vec<Entry<SchemaGeoShapeField>> = vec![(
+        "alias",
+        |field| field.alias("geo_shape_alias"),
+        Some(|info| attribute(info, GEOSHAPE_FIELD_NAME).attribute == "geo_shape_alias"),
+    )];
 
     // Modifiers that are mutually exclusive.
-    let mutually_exclusive: Vec<(&'static str, Modifier<SchemaGeoShapeField>)> = vec![
-        ("index_missing", |field| field.index_missing(true)),
-        ("no_index", |field| field.no_index(true)),
+    let mutually_exclusive: Vec<Entry<SchemaGeoShapeField>> = vec![
+        (
+            "index_missing",
+            |field| field.index_missing(true),
+            Some(|info| has_flag(info, GEOSHAPE_FIELD_NAME, "INDEXMISSING")),
+        ),
+        (
+            "no_index",
+            |field| field.no_index(true),
+            Some(|info| has_flag(info, GEOSHAPE_FIELD_NAME, "NOINDEX")),
+        ),
     ];
 
     // Every index needs a coordinate system, so run the whole matrix once per system.
@@ -911,6 +1187,7 @@ where
             con,
             &index_prefix,
             || SchemaGeoShapeField::new().coord_system(coord_system.clone()),
+            None,
             &field_modifiers,
             &[],
             &mutually_exclusive,
