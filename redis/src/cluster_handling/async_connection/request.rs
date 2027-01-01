@@ -234,6 +234,12 @@ pub(crate) fn choose_response<C>(
             request.sender.send(Err(err));
             (None, PollFlushAction::None)
         }
+        // The node of a resubscription isn't connected. `reconnect_loop` resubscribes it once it is.
+        (_, RetryMethod::ReconnectFromInitialConnections)
+            if matches!(request.sender, ResultExpectation::Internal) =>
+        {
+            (None, PollFlushAction::None)
+        }
         (_, RetryMethod::ReconnectFromInitialConnections) => {
             let retry = retry_or_send!(|mut request: PendingRequest<C>| {
                 request.cmd.reset_routing();
@@ -710,5 +716,17 @@ mod tests {
             Some(Retry::MoveToPending { request, .. }) if get_redirect(&request).is_none()
         );
         assert_eq!(next, PollFlushAction::ReconnectFromInitialConnections);
+    }
+
+    #[test]
+    fn never_retry_to_resubscribe_a_node_that_is_not_connected() {
+        let (mut request, _receiver) = request_and_receiver(0);
+        request.sender = ResultExpectation::Internal;
+        let err = RedisError::from((crate::ErrorKind::ClusterConnectionNotFound, ""));
+        let result = (OperationTarget::NotFound, 0, Err(err));
+        let (retry, next) = choose_response(result, request, &RetryParams::default());
+
+        assert_matches!(retry, None);
+        assert_eq!(next, PollFlushAction::None);
     }
 }

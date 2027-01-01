@@ -9,7 +9,7 @@ mod cluster_async {
     #[cfg(feature = "tls-rustls")]
     use redis_test::utils::load_certs_from_file;
     use std::{
-        collections::HashMap,
+        collections::{BTreeSet, HashMap},
         num::NonZeroUsize,
         sync::{
             Arc, LazyLock,
@@ -5228,6 +5228,250 @@ mod cluster_async {
             !stale_route_used.load(Ordering::SeqCst),
             "a nested redirect survived reset_routing and bypassed the refreshed slot map"
         );
+    }
+
+    // 6380, the second primary, goes away, and connecting to it never finishes. The replicas, 6381 to
+    // 6400, stop answering, and 6379 doesn't answer its check. A slot refresh must not wait for any of
+    // that, but it must have every node checked in the background. There are 20 replicas so that a
+    // refresh that didn't ask a primary first would almost surely hang.
+    #[rstest]
+    #[case::that_nobody_noticed("slot_refresh_with_a_dead_primary", false)]
+    #[case::that_is_being_reconnected("slot_refresh_with_a_primary_being_reconnected", true)]
+    fn test_async_cluster_slot_refresh_does_not_wait_for_a_dead_primary_or_the_replicas(
+        #[case] name: &'static str,
+        #[case] use_6380_first: bool,
+    ) {
+        let changed = Arc::new(AtomicBool::new(false));
+        let changed_clone = changed.clone();
+        let refreshed = AtomicBool::new(false);
+        // The connection checks after the change: the node, and whether it's for a new connection.
+        // With read routing, new connections send READONLY, and checks of existing ones send PING.
+        let checks = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let checks_clone = checks.clone();
+        let (_release, never) = watch::channel(false);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(1)
+                .read_routing_strategy(RandomReplicaStrategy::new()),
+            name,
+            move |cmd: &[u8], port| {
+                if changed_clone.load(Ordering::SeqCst) {
+                    if is_connection_check(cmd) {
+                        let is_new = contains_slice(cmd, b"READONLY");
+                        checks_clone.lock().unwrap().insert((port, is_new));
+                    }
+                    if port == 6380 {
+                        return Err(Err(broken_pipe_error()));
+                    }
+                }
+                respond_startup_with_replica_using_config(
+                    name,
+                    cmd,
+                    Some(vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: (6381..=6400).collect(),
+                            slot_range: (0..8191),
+                        },
+                        MockSlotRange {
+                            primary_port: 6380,
+                            replica_ports: vec![],
+                            slot_range: (8192..16383),
+                        },
+                    ]),
+                )?;
+                if contains_slice(cmd, b"SET") && !refreshed.swap(true, Ordering::SeqCst) {
+                    return Err(parse_redis_value(
+                        b"-READONLY You can't write against a read only replica.\r\n",
+                    ));
+                }
+                Err(Ok(Value::Okay))
+            },
+        );
+        changed.store(true, Ordering::SeqCst);
+
+        let set = runtime.block_on(async {
+            if use_6380_first {
+                // 6380 serves {foo}. Its connection breaks, and another node answers the retry.
+                cmd("GET")
+                    .arg("{foo}")
+                    .query_async::<Value>(&mut connection)
+                    .await
+                    .unwrap();
+            }
+            add_mock_hold(name, move |cmd, port| {
+                let fails = port == 6380 && contains_slice(cmd, b"PING");
+                (port > 6380 || is_connection_check(cmd) && !fails).then(|| never.clone())
+            });
+            // 6379 serves {bar}. Its first reply, READONLY, starts a refresh, which the SET waits for.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                cmd("SET")
+                    .arg("{bar}")
+                    .arg("v")
+                    .query_async::<Value>(&mut connection),
+            )
+            .await
+        });
+        assert_eq!(set, Ok(Ok(Value::Okay)));
+        let existing = (6379..=6400).map(|port| (port, false));
+        let expected = existing.chain([(6380, true)]).collect();
+        assert_eq!(*checks.lock().unwrap(), expected);
+    }
+
+    // The connection to 6379, the only node, breaks, and 6380 joins. A slot refresh must reconnect to 6379
+    // and keep that connection, and must wait for an attempt to connect to 6380.
+    #[rstest]
+    #[case::primary("slot_refresh_with_a_new_primary", false)]
+    #[case::replica("slot_refresh_with_a_new_replica", true)]
+    fn test_async_cluster_slot_refresh_connects_to_a_new_node(
+        #[case] name: &'static str,
+        #[case] is_replica: bool,
+    ) {
+        let broken_connection = atomic::AtomicUsize::new(usize::MAX);
+        let new_connections = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let new_connections_clone = new_connections.clone();
+        let (release_6380, held_6380) = watch::channel(false);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |cmd: &[u8], port| {
+            let id = current_mock_connection_id();
+            let broken = broken_connection.load(Ordering::SeqCst);
+            if broken == usize::MAX {
+                respond_startup(name, cmd)?;
+                broken_connection.store(id, Ordering::SeqCst);
+                // Starts the refresh.
+                return Err(parse_redis_value(
+                    b"-READONLY You can't write against a read only replica.\r\n",
+                ));
+            }
+            if id == broken {
+                return Err(Err(broken_pipe_error()));
+            }
+            new_connections_clone.lock().unwrap().insert((port, id));
+            if is_replica {
+                respond_startup_with_replica_using_config(
+                    name,
+                    cmd,
+                    Some(vec![MockSlotRange {
+                        primary_port: 6379,
+                        replica_ports: vec![6380],
+                        slot_range: (0..16383),
+                    }]),
+                )?;
+            }
+            respond_startup_two_nodes(name, cmd)?;
+            Err(Ok(Value::Okay))
+        });
+        add_mock_hold(name, move |_, port| {
+            (port == 6380).then(|| held_6380.clone())
+        });
+
+        let mut set = cmd("SET");
+        set.arg("{bar}").arg("v");
+        runtime.block_on(async {
+            tokio::time::pause();
+            let mut set = std::pin::pin!(set.query_async::<Value>(&mut connection));
+            tokio::time::timeout(Duration::from_secs(1), &mut set)
+                .await
+                .unwrap_err();
+            release_6380.send_replace(true);
+            assert_eq!(set.await, Ok(Value::Okay));
+        });
+        let ports: Vec<_> = new_connections
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.0)
+            .collect();
+        assert_eq!(ports, [6379, 6380]);
+    }
+
+    // `reconnect_loop` connects 6380 again while a slot refresh is running. The refresh must keep that
+    // connection.
+    #[test]
+    fn test_async_cluster_slot_refresh_keeps_a_connection_made_meanwhile() {
+        let name = "test_async_cluster_slot_refresh_keeps_a_connection_made_meanwhile";
+        let started = Arc::new(AtomicBool::new(false));
+        let started_clone = started.clone();
+        let refreshed = AtomicBool::new(false);
+        let connections_to_6380 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let connections_to_6380_clone = connections_to_6380.clone();
+        // The loop's check of the old connection is answered once the refresh asks 6379 for the slots,
+        // and 6379 answers once the loop has a new connection.
+        let (release_6380, held_6380) = watch::channel(false);
+        let (release_6379, held_6379) = watch::channel(false);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            move |cmd: &[u8], port| {
+                if started_clone.load(Ordering::SeqCst) {
+                    if port == 6380 {
+                        let mut connections = connections_to_6380_clone.lock().unwrap();
+                        let id = current_mock_connection_id();
+                        if !connections.contains(&id) {
+                            connections.push(id);
+                        }
+                        // The old connection broke.
+                        if id == connections[0] {
+                            return Err(Err(broken_pipe_error()));
+                        }
+                        // The loop gets this reply, and installs the connection, in the poll it's in
+                        // now. The refresh is polled after that.
+                        release_6379.send_replace(true);
+                    } else if contains_slice(cmd, b"SLOTS") {
+                        release_6380.send_replace(true);
+                    }
+                }
+                respond_startup_two_nodes(name, cmd)?;
+                if contains_slice(cmd, b"SET") && !refreshed.swap(true, Ordering::SeqCst) {
+                    return Err(parse_redis_value(
+                        b"-READONLY You can't write against a read only replica.\r\n",
+                    ));
+                }
+                Err(Ok(Value::BulkString(port.to_string().into_bytes())))
+            },
+        );
+        started.store(true, Ordering::SeqCst);
+        add_mock_hold(name, move |cmd, port| match port {
+            6380 => is_connection_check(cmd).then(|| held_6380.clone()),
+            _ => contains_slice(cmd, b"SLOTS").then(|| held_6379.clone()),
+        });
+
+        let mut served_by = async |command: &mut redis::Cmd| {
+            let reply = command.query_async::<String>(&mut connection);
+            tokio::time::timeout(Duration::from_secs(5), reply).await
+        };
+        let replies = runtime.block_on(async {
+            [
+                // The connection to 6380 breaks, and the retry goes to 6379.
+                served_by(cmd("GET").arg("{foo}")).await,
+                // The reply starts the refresh.
+                served_by(cmd("SET").arg("{bar}").arg("v")).await,
+                served_by(cmd("GET").arg("{foo}")).await,
+            ]
+        });
+        assert_eq!(
+            replies,
+            ["6379", "6379", "6380"].map(|port| Ok(Ok(port.to_string())))
+        );
+        assert_eq!(connections_to_6380.lock().unwrap().len(), 2);
     }
 
     #[test]
