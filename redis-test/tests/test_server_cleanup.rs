@@ -17,6 +17,5 @@ fn default_server_stops_during_unwinding() {
         // Clean up the child even when testing an implementation that leaks it.
         let _ = cmd("SHUTDOWN").arg("NOSAVE").exec(&mut connection);
     }
-    println!("server running after panic: {still_running}");
-    assert!(!still_running);
+    assert!(!still_running, "server survived the panic");
 }
