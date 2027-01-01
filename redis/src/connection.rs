@@ -163,6 +163,18 @@ pub(crate) fn create_native_tls_connector_builder(
     builder
 }
 
+/// Reports a failed handshake as a dropped connection, like the sync client does, because
+/// `native_tls::Error` doesn't say why it failed.
+#[cfg(any(
+    all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")),
+    all(feature = "smol-native-tls-comp", not(feature = "smol-rustls-comp"))
+))]
+pub(crate) fn native_tls_handshake_error(err: native_tls::Error) -> io::Error {
+    // `io::Error::source` skips the error it wraps, so `err` is wrapped once more.
+    let err = native_tls::HandshakeError::<()>::Failure(err);
+    io::Error::new(io::ErrorKind::ConnectionAborted, err)
+}
+
 static DEFAULT_PORT: u16 = 6379;
 
 /// Default library name to connect with
@@ -445,6 +457,16 @@ impl RedisConnectionInfo {
         self.db
     }
 
+    /// The password to authenticate with. A username without a password is sent with an empty one,
+    /// because `AUTH` has no username-only form.
+    pub(crate) fn auth_password(&self) -> Option<&str> {
+        self.password().or_else(|| {
+            self.username()
+                .filter(|username| !username.is_empty())
+                .map(|_| "")
+        })
+    }
+
     /// Sets the username for the connection's ACL.
     pub fn set_username(mut self, username: impl AsRef<str>) -> Self {
         self.username = Some(username.as_ref().into());
@@ -548,6 +570,8 @@ impl IntoConnectionInfo for ConnectionAddr {
 
 /// URL format: `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/<db>]`
 ///
+/// A username without a password causes the client to send an empty password.
+///
 /// - Basic: `redis://127.0.0.1:6379`
 /// - Username & Password: `redis://user:password@127.0.0.1:6379`
 /// - Password only: `redis://:password@127.0.0.1:6379`
@@ -578,6 +602,8 @@ where
 }
 
 /// URL format: `{redis|rediss|valkey|valkeys}://[<username>][:<password>@]<hostname>[:port][/<db>]`
+///
+/// A username without a password causes the client to send an empty password.
 ///
 /// - Basic: `redis://127.0.0.1:6379`
 /// - Username & Password: `redis://user:password@127.0.0.1:6379`
@@ -617,6 +643,10 @@ fn parse_protocol(query: &HashMap<Cow<str>, Cow<str>>) -> RedisResult<ProtocolVe
 #[inline]
 pub(crate) fn is_wildcard_address(address: &str) -> bool {
     address == "0.0.0.0" || address == "::"
+}
+
+fn default_url_password(username: &str) -> Option<ArcStr> {
+    (!username.is_empty()).then(|| "".into())
 }
 
 fn url_to_tcp_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
@@ -710,7 +740,8 @@ fn url_to_tcp_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
                         "Password is not valid UTF-8 string"
                     )),
                 },
-                None => None,
+                // url::Url represents both an omitted password and an explicit empty password as None.
+                None => default_url_password(url.username()),
             },
             protocol: parse_protocol(&query)?,
             skip_set_lib_name: false,
@@ -724,6 +755,7 @@ fn url_to_tcp_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
 #[cfg(unix)]
 fn url_to_unix_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
     let query: HashMap<_, _> = url.query_pairs().collect();
+    let username = query.get("user").map(|user| user.as_ref());
     Ok(ConnectionInfo {
         addr: ConnectionAddr::Unix(url.to_file_path().map_err(|_| -> RedisError {
             (ErrorKind::InvalidClientConfig, "Missing path").into()
@@ -736,8 +768,11 @@ fn url_to_unix_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
 
                 None => 0,
             },
-            username: query.get("user").map(|username| username.as_ref().into()),
-            password: query.get("pass").map(|password| password.as_ref().into()),
+            username: username.map(Into::into),
+            password: query
+                .get("pass")
+                .map(|password| password.as_ref().into())
+                .or_else(|| default_url_password(username.unwrap_or_default())),
             protocol: parse_protocol(&query)?,
             skip_set_lib_name: false,
             lib_name: None,
@@ -1449,7 +1484,13 @@ pub(crate) fn connection_setup_pipeline(
         if connection_info.protocol.supports_resp3() {
             pipeline.add_command(resp3_hello(connection_info));
             (Some(0), None)
-        } else if let Some(password) = connection_info.password.as_ref() {
+        } else if let Some(password) = connection_info
+            .auth_password()
+            // A server without ACLs has no passwordless users, so there's nothing to authenticate.
+            .filter(|password| {
+                check_username || connection_info.username.is_none() || !password.is_empty()
+            })
+        {
             pipeline.add_command(authenticate_cmd(
                 check_username.then(|| connection_info.username()).flatten(),
                 password,
@@ -2556,17 +2597,11 @@ pub fn transaction<
     loop {
         cmd("WATCH").arg(keys).exec(con)?;
         let mut p = pipe();
-        let response: Option<T> = func(con, p.atomic())?;
-        match response {
-            None => {
-                continue;
-            }
-            Some(response) => {
-                // make sure no watch is left in the connection, even if
-                // someone forgot to use the pipeline.
-                cmd("UNWATCH").exec(con)?;
-                return Ok(response);
-            }
+        let response = func(con, p.atomic());
+        // Clear watches even when the callback did not execute the pipeline.
+        let _ = cmd("UNWATCH").exec(con);
+        if let Some(response) = response? {
+            return Ok(response);
         }
     }
 }
@@ -2677,6 +2712,182 @@ mod tests {
 
     use super::*;
     use util::assert_lib_name_in_connection_setup_pipeline;
+
+    #[test]
+    fn test_connection_url_defaults_to_empty_password_for_username() {
+        let conversions = |url: &str| {
+            [
+                url.into_connection_info(),
+                url.to_owned().into_connection_info(),
+                parse_redis_url(url).unwrap().into_connection_info(),
+            ]
+        };
+
+        for (url, username, password) in [
+            ("redis://user@127.0.0.1", Some("user"), Some("")),
+            ("redis://user:@127.0.0.1", Some("user"), Some("")),
+            ("valkey://user@127.0.0.1", Some("user"), Some("")),
+            ("valkey://user:@127.0.0.1", Some("user"), Some("")),
+            ("redis://:pass@127.0.0.1", None, Some("pass")),
+            ("redis://user:pass@127.0.0.1", Some("user"), Some("pass")),
+            ("redis://127.0.0.1", None, None),
+            #[cfg(unix)]
+            ("redis+unix:///example.sock?user=x", Some("x"), Some("")),
+            #[cfg(unix)]
+            (
+                "redis+unix:///example.sock?user=x&pass=",
+                Some("x"),
+                Some(""),
+            ),
+            #[cfg(unix)]
+            ("redis+unix:///example.sock?user=", Some(""), None),
+            #[cfg(unix)]
+            ("redis+unix:///example.sock?pass=pass", None, Some("pass")),
+            #[cfg(unix)]
+            ("redis+unix:///example.sock", None, None),
+        ] {
+            for result in conversions(url) {
+                let info = result.unwrap();
+                assert_eq!(info.redis_settings().username(), username, "{url}");
+                assert_eq!(info.redis_settings().password(), password, "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_connection_setup_authenticates_username_only_urls() {
+        for (url, expected) in [
+            (
+                "redis://user@127.0.0.1",
+                cmd("AUTH").arg("user").arg("").get_packed_command(),
+            ),
+            (
+                "redis://user@127.0.0.1/?protocol=resp3",
+                cmd("HELLO")
+                    .arg(3)
+                    .arg("AUTH")
+                    .arg("user")
+                    .arg("")
+                    .get_packed_command(),
+            ),
+        ] {
+            let client = crate::Client::open(url).unwrap();
+            let (pipeline, _) = connection_setup_pipeline(
+                client.get_connection_info().redis_settings(),
+                true,
+                #[cfg(feature = "cache-aio")]
+                None,
+            );
+            let first_command = pipeline.cmd_iter().next().unwrap();
+            assert_eq!(first_command.get_packed_command(), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_connection_setup_authenticates_username_set_without_password() {
+        for (protocol, expected) in [
+            (
+                ProtocolVersion::RESP2,
+                cmd("AUTH").arg("user").arg("").get_packed_command(),
+            ),
+            (
+                ProtocolVersion::RESP3,
+                cmd("HELLO")
+                    .arg(3)
+                    .arg("AUTH")
+                    .arg("user")
+                    .arg("")
+                    .get_packed_command(),
+            ),
+        ] {
+            let info = RedisConnectionInfo::default()
+                .set_username("user")
+                .set_protocol(protocol);
+            let (pipeline, _) = connection_setup_pipeline(
+                &info,
+                true,
+                #[cfg(feature = "cache-aio")]
+                None,
+            );
+            let first_command = pipeline.cmd_iter().next().unwrap();
+            assert_eq!(first_command.get_packed_command(), expected, "{protocol:?}");
+        }
+    }
+
+    /// A server without ACLs refuses a username, and refuses `AUTH` altogether when it has no
+    /// password, so the retry without the username must not send an empty password.
+    #[test]
+    fn test_connection_setup_retry_without_username_skips_empty_password() {
+        let auth_commands = |info: &RedisConnectionInfo| {
+            let (pipeline, components) = connection_setup_pipeline(
+                info,
+                false,
+                #[cfg(feature = "cache-aio")]
+                None,
+            );
+            let commands: Vec<_> = pipeline
+                .cmd_iter()
+                .map(|cmd| cmd.get_packed_command())
+                .filter(|cmd| cmd.windows(4).any(|window| window == b"AUTH"))
+                .collect();
+            assert_eq!(
+                components.resp2_auth_cmd_idx.is_some(),
+                !commands.is_empty()
+            );
+            commands
+        };
+
+        let info = RedisConnectionInfo::default().set_username("user");
+        assert!(auth_commands(&info).is_empty());
+        assert!(auth_commands(&info.clone().set_password("")).is_empty());
+        assert_eq!(
+            auth_commands(&info.set_password("pass")),
+            [cmd("AUTH").arg("pass").get_packed_command()]
+        );
+    }
+
+    #[test]
+    fn test_username_only_url_connects_to_server_without_acl() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let mut commands = Vec::new();
+            while let Some(Ok(header)) = lines.next() {
+                let count: usize = header.strip_prefix('*').unwrap().parse().unwrap();
+                // Each argument is a length line, followed by a line with the argument.
+                let args: Vec<String> = std::iter::repeat_with(|| {
+                    lines.next().unwrap().unwrap();
+                    lines.next().unwrap().unwrap()
+                })
+                .take(count)
+                .collect();
+                let reply: &[u8] = match (args[0].as_str(), count) {
+                    ("AUTH", 2) => b"-ERR Client sent AUTH, but no password is set\r\n",
+                    ("AUTH", _) => b"-ERR wrong number of arguments for 'auth' command\r\n",
+                    ("PING", _) => b"+PONG\r\n",
+                    _ => b"-ERR unknown command\r\n",
+                };
+                stream.write_all(reply).unwrap();
+                commands.push(args.join(" "));
+            }
+            commands
+        });
+
+        let mut info = format!("redis://user@127.0.0.1:{port}")
+            .into_connection_info()
+            .unwrap();
+        // Leaves the retry with no commands to send.
+        info.redis.skip_set_lib_name = true;
+        let mut con = connect(&info, Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(cmd("PING").query::<String>(&mut con).unwrap(), "PONG");
+        drop(con);
+
+        assert_eq!(server.join().unwrap(), ["AUTH user ", "PING"]);
+    }
 
     #[test]
     fn test_resp2_auth_failure_keeps_the_server_reply() {

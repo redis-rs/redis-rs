@@ -1258,6 +1258,25 @@ mod tests {
     }
 
     #[test]
+    fn builder_password_overrides_username_only_initial_node_url() {
+        let nodes = [
+            "redis://user@127.0.0.1:6379",
+            "redis://user:other@127.0.0.1:6378",
+        ];
+        assert_invalid_client_config_error(
+            ClusterClient::new(nodes).unwrap_err(),
+            "Cannot use different password among initial nodes.",
+        );
+
+        let client = ClusterClient::builder(nodes)
+            .password("password")
+            .build()
+            .unwrap();
+        assert_eq!(client.cluster_params.password.as_deref(), Some("password"));
+        assert_eq!(client.cluster_params.username.as_deref(), Some("user"));
+    }
+
+    #[test]
     fn give_empty_initial_nodes() {
         let client = ClusterClient::new(Vec::<String>::new());
         assert_invalid_client_config_error(client.unwrap_err(), "Initial nodes can't be empty.");

@@ -5,5 +5,7 @@
 //! Documentation: <https://redis.io/docs/latest/develop/ai/search-and-query/>
 
 pub mod create;
+pub mod info;
 
 pub use create::*;
+pub use info::*;

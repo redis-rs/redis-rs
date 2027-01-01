@@ -3,11 +3,12 @@
 use crate::errors::{ParsingError, invalid_type_error};
 use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, ToSingleRedisArg, Value};
 
-/// Units used by [`geo_dist`][1] and [`geo_radius`][2].
+/// Units used by [`geo_dist`][1], [`geo_radius`][2], and [`geo_search`][3].
 ///
 /// [1]: ../trait.Commands.html#method.geo_dist
 /// [2]: ../trait.Commands.html#method.geo_radius
-#[derive(Debug)]
+/// [3]: ../trait.Commands.html#method.geo_search
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Unit {
     /// Represents meters.
@@ -49,7 +50,7 @@ impl ToSingleRedisArg for Unit {}
 /// * To keep the raw value from Redis, use `String`.
 #[allow(clippy::derive_partial_eq_without_eq)] // allow f32/f64 here, which don't implement Eq
 #[non_exhaustive]
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Coord<T> {
     /// Longitude
     pub longitude: T,
@@ -100,11 +101,12 @@ impl<T: ToRedisArgs> ToRedisArgs for Coord<T> {
     }
 }
 
-/// Options to sort results from [GEORADIUS][1] and [GEORADIUSBYMEMBER][2] commands
+/// Sort order for [GEORADIUS][1], [GEORADIUSBYMEMBER][2], and [`geo_search`][3] results.
 ///
 /// [1]: https://redis.io/commands/georadius
 /// [2]: https://redis.io/commands/georadiusbymember
-#[derive(Default, Debug)]
+/// [3]: ../trait.Commands.html#method.geo_search
+#[derive(Clone, Default, Debug)]
 #[non_exhaustive]
 pub enum RadiusOrder {
     /// Don't sort the results
@@ -269,10 +271,207 @@ impl ToRedisArgs for RadiusOptions {
     }
 }
 
-/// Contain an item returned by [`geo_radius`][1] and [`geo_radius_by_member`][2].
+/// The center of a [`geo_search`](../trait.Commands.html#method.geo_search).
+#[derive(Clone, Debug)]
+pub struct GeoSearchFrom(GeoSearchCenter);
+
+#[derive(Clone, Debug)]
+enum GeoSearchCenter {
+    Member(Vec<Vec<u8>>),
+    Coordinates(Coord<f64>),
+}
+
+impl GeoSearchFrom {
+    /// Center the search on an existing member of the geospatial index.
+    pub fn member(member: impl ToSingleRedisArg) -> Self {
+        Self(GeoSearchCenter::Member(member.to_redis_args()))
+    }
+
+    /// Center the search on the specified longitude and latitude.
+    pub fn lon_lat(longitude: f64, latitude: f64) -> Self {
+        Self(GeoSearchCenter::Coordinates(Coord::lon_lat(
+            longitude, latitude,
+        )))
+    }
+}
+
+impl ToRedisArgs for GeoSearchFrom {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
+        match &self.0 {
+            GeoSearchCenter::Member(member) => {
+                out.write_arg(b"FROMMEMBER");
+                for arg in member {
+                    out.write_arg(arg);
+                }
+            }
+            GeoSearchCenter::Coordinates(coord) => {
+                out.write_arg(b"FROMLONLAT");
+                coord.write_redis_args(out);
+            }
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match &self.0 {
+            GeoSearchCenter::Member(member) => 1 + member.len(),
+            GeoSearchCenter::Coordinates(_) => 3,
+        }
+    }
+}
+
+/// The area of a [`geo_search`](../trait.Commands.html#method.geo_search).
+#[derive(Clone, Debug)]
+pub struct GeoSearchBy(GeoSearchShape);
+
+#[derive(Clone, Debug)]
+enum GeoSearchShape {
+    Radius(f64, Unit),
+    Rectangle(f64, f64, Unit),
+}
+
+impl GeoSearchBy {
+    /// Search within the specified radius of the center.
+    pub fn radius(radius: f64, unit: Unit) -> Self {
+        Self(GeoSearchShape::Radius(radius, unit))
+    }
+
+    /// Search within a rectangle of the specified width and height around the center.
+    pub fn rectangle(width: f64, height: f64, unit: Unit) -> Self {
+        Self(GeoSearchShape::Rectangle(width, height, unit))
+    }
+}
+
+impl ToRedisArgs for GeoSearchBy {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
+        match &self.0 {
+            GeoSearchShape::Radius(radius, unit) => {
+                out.write_arg(b"BYRADIUS");
+                radius.write_redis_args(out);
+                unit.write_redis_args(out);
+            }
+            GeoSearchShape::Rectangle(width, height, unit) => {
+                out.write_arg(b"BYBOX");
+                width.write_redis_args(out);
+                height.write_redis_args(out);
+                unit.write_redis_args(out);
+            }
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        match &self.0 {
+            GeoSearchShape::Radius(..) => 3,
+            GeoSearchShape::Rectangle(..) => 4,
+        }
+    }
+}
+
+/// Options for [`geo_search`](../trait.Commands.html#method.geo_search).
+#[derive(Clone, Default, Debug)]
+pub struct GeoSearchOptions {
+    count: Option<(usize, bool)>,
+    order: RadiusOrder,
+    with_coord: bool,
+    with_dist: bool,
+    with_hash: bool,
+}
+
+impl GeoSearchOptions {
+    /// Limit the results to the first `n` matching items in the requested order.
+    /// With no explicit ascending or descending order, Redis returns the `n` closest
+    /// matches, nearest first.
+    /// The server rejects a limit of 0.
+    /// This replaces any previous limit, including one set by [`Self::limit_any`].
+    pub fn limit(mut self, n: usize) -> Self {
+        self.count = Some((n, false));
+        self
+    }
+
+    /// Stop searching once `n` matching items have been found.
+    /// The returned items may omit closer matches, even when sorted.
+    /// With no explicit ascending or descending order, the results are unsorted.
+    /// The server rejects a limit of 0.
+    /// This replaces any previous limit.
+    pub fn limit_any(mut self, n: usize) -> Self {
+        self.count = Some((n, true));
+        self
+    }
+
+    /// Sort the returned items by distance from the center.
+    pub fn order(mut self, order: RadiusOrder) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Return the longitude and latitude of each matching item.
+    pub fn with_coord(mut self) -> Self {
+        self.with_coord = true;
+        self
+    }
+
+    /// Return each matching item's distance from the center in the search unit.
+    pub fn with_dist(mut self) -> Self {
+        self.with_dist = true;
+        self
+    }
+
+    /// Return the server's raw geohash score of each matching item.
+    pub fn with_hash(mut self) -> Self {
+        self.with_hash = true;
+        self
+    }
+}
+
+impl ToRedisArgs for GeoSearchOptions {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
+        match self.order {
+            RadiusOrder::Asc => out.write_arg(b"ASC"),
+            RadiusOrder::Desc => out.write_arg(b"DESC"),
+            RadiusOrder::Unsorted => (),
+        }
+
+        if let Some((n, any)) = self.count {
+            out.write_arg(b"COUNT");
+            out.write_arg_fmt(n);
+            if any {
+                out.write_arg(b"ANY");
+            }
+        }
+
+        if self.with_coord {
+            out.write_arg(b"WITHCOORD");
+        }
+        if self.with_dist {
+            out.write_arg(b"WITHDIST");
+        }
+        if self.with_hash {
+            out.write_arg(b"WITHHASH");
+        }
+    }
+
+    fn num_of_args(&self) -> usize {
+        self.count.map_or(0, |(_, any)| 2 + usize::from(any))
+            + usize::from(!matches!(self.order, RadiusOrder::Unsorted))
+            + usize::from(self.with_coord)
+            + usize::from(self.with_dist)
+            + usize::from(self.with_hash)
+    }
+}
+
+/// An item returned by [`geo_radius`][1], [`geo_radius_by_member`][2], or [`geo_search`][3].
 ///
 /// [1]: ../trait.Commands.html#method.geo_radius
 /// [2]: ../trait.Commands.html#method.geo_radius_by_member
+/// [3]: ../trait.Commands.html#method.geo_search
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct RadiusSearchResult {
@@ -364,17 +563,22 @@ impl RadiusSearchResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{Coord, RadiusOptions, RadiusOrder};
+    use super::{
+        Coord, GeoSearchBy, GeoSearchFrom, GeoSearchOptions, RadiusOptions, RadiusOrder, Unit,
+    };
     use crate::types::ToRedisArgs;
     use std::str;
 
     macro_rules! assert_args {
-        ($value:expr, $($args:expr),+) => {
-            let args = $value.to_redis_args();
+        ($value:expr $(, $args:expr)*) => {
+            let value = $value;
+            let args = value.to_redis_args();
+            assert_eq!(value.num_of_args(), args.len());
             let strings: Vec<_> = args.iter()
                                       .map(|a| str::from_utf8(a.as_ref()).unwrap())
                                       .collect();
-            assert_eq!(strings, vec![$($args),+]);
+            let expected: &[&str] = &[$($args),*];
+            assert_eq!(strings, expected);
         }
     }
 
@@ -419,6 +623,103 @@ mod tests {
             "10",
             "ASC"
         );
+    }
+
+    #[test]
+    fn test_geo_search_from() {
+        assert_args!(GeoSearchFrom::member("Catania"), "FROMMEMBER", "Catania");
+        assert_args!(
+            GeoSearchFrom::lon_lat(15.25, 37.5),
+            "FROMLONLAT",
+            "15.25",
+            "37.5"
+        );
+
+        let binary = GeoSearchFrom::member(b"\xff\0");
+        let args = binary.to_redis_args();
+        assert_eq!(args, [b"FROMMEMBER".as_slice(), b"\xff\0"]);
+        assert_eq!(binary.num_of_args(), args.len());
+    }
+
+    #[test]
+    fn test_geo_search_by() {
+        assert_args!(
+            GeoSearchBy::radius(10.5, Unit::Miles),
+            "BYRADIUS",
+            "10.5",
+            "mi"
+        );
+        assert_args!(
+            GeoSearchBy::rectangle(10.5, 20.25, Unit::Kilometers),
+            "BYBOX",
+            "10.5",
+            "20.25",
+            "km"
+        );
+    }
+
+    #[test]
+    fn test_geo_search_options() {
+        let opts = GeoSearchOptions::default;
+        assert_args!(opts());
+        assert_args!(opts().with_coord(), "WITHCOORD");
+        assert_args!(opts().with_dist(), "WITHDIST");
+        assert_args!(opts().with_hash(), "WITHHASH");
+        assert_args!(opts().order(RadiusOrder::Asc), "ASC");
+        assert_args!(opts().order(RadiusOrder::Desc), "DESC");
+        assert_args!(opts().order(RadiusOrder::Asc).order(RadiusOrder::Unsorted));
+        assert_args!(opts().limit(10), "COUNT", "10");
+        assert_args!(opts().limit_any(10), "COUNT", "10", "ANY");
+        assert_args!(opts().limit(10).limit_any(20), "COUNT", "20", "ANY");
+        assert_args!(opts().limit_any(10).limit(20), "COUNT", "20");
+    }
+
+    #[test]
+    fn test_geo_search_clone() {
+        let args = (
+            GeoSearchFrom::member(b"\xff\0"),
+            GeoSearchBy::rectangle(10.5, 20.25, Unit::Kilometers),
+            GeoSearchOptions::default()
+                .order(RadiusOrder::Desc)
+                .limit_any(2)
+                .with_dist(),
+        );
+        assert_eq!(args.clone().to_redis_args(), args.to_redis_args());
+    }
+
+    #[test]
+    fn test_geo_search_packed_command() {
+        let mut pipeline = crate::pipe();
+        pipeline.geo_search(
+            "my_gis",
+            GeoSearchFrom::member("Catania"),
+            GeoSearchBy::rectangle(10.5, 20.25, Unit::Kilometers),
+            GeoSearchOptions::default()
+                .with_hash()
+                .with_dist()
+                .with_coord()
+                .limit_any(2)
+                .order(RadiusOrder::Desc),
+        );
+        let expected = crate::cmd("GEOSEARCH")
+            .arg(&[
+                "my_gis",
+                "FROMMEMBER",
+                "Catania",
+                "BYBOX",
+                "10.5",
+                "20.25",
+                "km",
+                "DESC",
+                "COUNT",
+                "2",
+                "ANY",
+                "WITHCOORD",
+                "WITHDIST",
+                "WITHHASH",
+            ])
+            .get_packed_command();
+        assert_eq!(pipeline.get_packed_pipeline(), expected);
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::fmt;
 
 use super::ClusterConnection;
 use crate::RedisError;
+use crate::cluster_handling::routing::Routable;
 use crate::cmd::{Arg, Cmd, CmdRef, debug_commands};
 use crate::errors::ErrorKind;
 use crate::pipeline::CommandRecord;
@@ -11,38 +12,6 @@ pub(crate) const UNROUTABLE_ERROR: (ErrorKind, &str) = (
     ErrorKind::Client,
     "This command cannot be safely routed in cluster mode",
 );
-
-fn is_illegal_cmd(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "BGREWRITEAOF" | "BGSAVE" | "BITOP" | "BRPOPLPUSH" |
-        // All commands that start with "CLIENT"
-        "CLIENT" | "CLIENT GETNAME" | "CLIENT KILL" | "CLIENT LIST" | "CLIENT SETNAME" |
-        // All commands that start with "CONFIG"
-        "CONFIG" | "CONFIG GET" | "CONFIG RESETSTAT" | "CONFIG REWRITE" | "CONFIG SET" |
-        "DBSIZE" |
-        "ECHO" |
-        "FLUSHALL" | "FLUSHDB" |
-        "INFO" |
-        "KEYS" |
-        "LASTSAVE" |
-        "MGET" | "MOVE" | "MSET" | "MSETNX" | "MSETEX" |
-        "PING" | "PUBLISH" |
-        "RANDOMKEY" | "RENAME" | "RENAMENX" | "RPOPLPUSH" |
-        "SAVE" | "SCAN" |
-        // All commands that start with "SCRIPT"
-        "SCRIPT" | "SCRIPT EXISTS" | "SCRIPT FLUSH" | "SCRIPT KILL" | "SCRIPT LOAD" |
-        "SDIFF" | "SDIFFSTORE" |
-        // All commands that start with "SENTINEL"
-        "SENTINEL" | "SENTINEL GET MASTER ADDR BY NAME" | "SENTINEL MASTER" | "SENTINEL MASTERS" |
-        "SENTINEL MONITOR" | "SENTINEL REMOVE" | "SENTINEL SENTINELS" | "SENTINEL SET" |
-        "SENTINEL SLAVES" | "SHUTDOWN" | "SINTER" | "SINTERSTORE" | "SLAVEOF" |
-        // All commands that start with "SLOWLOG"
-        "SLOWLOG" | "SLOWLOG GET" | "SLOWLOG LEN" | "SLOWLOG RESET" |
-        "SMOVE" | "SORT" | "SUNION" | "SUNIONSTORE" |
-        "TIME"
-    )
-}
 
 /// Represents a Redis Cluster command pipeline.
 #[derive(Clone)]
@@ -116,12 +85,13 @@ impl ClusterPipeline {
     #[inline]
     pub fn query<T: FromRedisValue>(&self, con: &mut ClusterConnection) -> RedisResult<T> {
         for cmd in self.cmd_iter() {
-            let cmd_name = std::str::from_utf8(cmd.arg_idx(0).unwrap_or(b""))
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-
-            if is_illegal_cmd(&cmd_name) {
+            if let Some(command) = cmd.command()
+                && command.is_illegal_in_pipeline()
+            {
+                let cmd_name = match command.name_parts() {
+                    (name, Some(sub_command)) => format!("{name} {sub_command}"),
+                    (name, None) => name.to_string(),
+                };
                 fail!((
                     UNROUTABLE_ERROR.0,
                     UNROUTABLE_ERROR.1,
@@ -165,5 +135,29 @@ mod tests {
         let debug = format!("{pipeline:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("s3cr3t") && !debug.contains("alice"));
+        use crate::{Cmd, cluster_handling::routing::Routable, cmd};
+
+        fn is_illegal(cmd: &Cmd) -> bool {
+            cmd.command()
+                .is_some_and(|command| command.is_illegal_in_pipeline())
+        }
+
+        #[test]
+        fn illegal_commands_are_detected() {
+            assert!(is_illegal(&Cmd::mget(&["a", "b"])));
+            assert!(is_illegal(cmd("mget").arg("a")));
+            assert!(is_illegal(&Cmd::client_getname()));
+            assert!(is_illegal(cmd("CLIENT").arg("GETNAME")));
+            assert!(is_illegal(cmd("script").arg("kill")));
+        }
+
+        #[test]
+        fn legal_commands_are_allowed() {
+            assert!(!is_illegal(&Cmd::get("a")));
+            assert!(!is_illegal(cmd("get").arg("a")));
+            assert!(!is_illegal(cmd("NOT-A-COMMAND").arg("a")));
+            assert!(!is_illegal(cmd("CLIENT").arg("NOT-A-COMMAND")));
+            assert!(!is_illegal(&Cmd::new()));
+        }
     }
 }
