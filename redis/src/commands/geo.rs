@@ -1,7 +1,9 @@
 //! Defines types to use with the geospatial commands.
 
 use crate::errors::{ParsingError, invalid_type_error};
-use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, ToSingleRedisArg, Value};
+use crate::types::{
+    FromRedisValue, RedisWrite, ToRedisArgs, ToSingleRedisArg, Value, get_owned_inner_value,
+};
 
 /// Units used by [`geo_dist`][1], [`geo_radius`][2], and [`geo_search`][3].
 ///
@@ -487,6 +489,7 @@ pub struct RadiusSearchResult {
 
 impl FromRedisValue for RadiusSearchResult {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
+        let v = get_owned_inner_value(v);
         match v {
             Value::BulkString(b) => {
                 let s = String::from_utf8(b)?;
@@ -505,7 +508,7 @@ impl FromRedisValue for RadiusSearchResult {
 
 impl RadiusSearchResult {
     fn parse_multi_values(items: Vec<Value>) -> Result<Self, ParsingError> {
-        let mut iter = items.into_iter();
+        let mut iter = items.into_iter().map(get_owned_inner_value);
 
         // First item is always the member name
         let name: String = match iter.next().map(FromRedisValue::from_redis_value) {

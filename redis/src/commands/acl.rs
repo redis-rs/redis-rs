@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::errors::ParsingError;
-use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, Value};
+use crate::types::{FromRedisValue, RedisWrite, ToRedisArgs, Value, get_inner_value};
 
 macro_rules! not_convertible_error {
     ($v:expr, $det:expr) => {
@@ -260,6 +260,8 @@ pub struct AclInfo {
 }
 impl AclInfo {
     fn handle_pair(&mut self, name: &Value, value: &Value) -> Result<(), ParsingError> {
+        let name = get_inner_value(name);
+        let value = get_inner_value(value);
         // Expect name to be a bulk string
         let key = match name {
             Value::BulkString(bs) => {
@@ -285,7 +287,7 @@ impl AclInfo {
                         not_convertible_error!(value, "Expect an array response of ACL flags")
                     })?
                     .iter()
-                    .map(|flag| match flag {
+                    .map(|flag| match get_inner_value(flag) {
                         Value::BulkString(flag) => match flag.as_slice() {
                             b"on" => Ok(Rule::On),
                             b"off" => Ok(Rule::Off),
@@ -460,6 +462,7 @@ impl AclInfo {
 }
 impl FromRedisValue for AclInfo {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
+        let v = get_inner_value(&v);
         let mut acl = Self::default();
         // handle a single key/value pair (borrowed)
         // First, try RESP3 map/attribute forms using as_map_iter (borrowed iterator)

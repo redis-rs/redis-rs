@@ -4,7 +4,7 @@
 use crate::{
     FromRedisValue, RedisWrite, ToRedisArgs, Value,
     errors::{ParsingError, invalid_type_error},
-    types::HashMap,
+    types::{HashMap, get_inner_value, get_owned_inner_value},
 };
 use crate::{from_redis_value, from_redis_value_ref, types::ToSingleRedisArg};
 
@@ -1131,7 +1131,7 @@ impl StreamId {
     /// Converts a `Value::Array` into a `StreamId`.
     fn from_array_value(v: Value) -> Result<Self, ParsingError> {
         let mut stream_id = Self::default();
-        if let Value::Array(mut values) = v {
+        if let Value::Array(mut values) = get_owned_inner_value(v) {
             if let Some(v) = values.first_mut() {
                 stream_id.id = from_redis_value(std::mem::take(v))?;
             }
@@ -1172,6 +1172,7 @@ type SACRows = Vec<HashMap<String, HashMap<String, Value>>>;
 
 impl FromRedisValue for StreamAutoClaimReply {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
+        let v = get_owned_inner_value(v);
         let Value::Array(mut items) = v else {
             invalid_type_error!("Not a array response", v);
         };
@@ -1186,13 +1187,17 @@ impl FromRedisValue for StreamAutoClaimReply {
             Vec::new()
         };
         // safe, because we've checked for length beforehand
-        let claimed = items.pop().unwrap();
+        let claimed = get_owned_inner_value(items.pop().unwrap());
         let next_stream_id = from_redis_value(items.pop().unwrap())?;
 
         let Value::Array(arr) = &claimed else {
             invalid_type_error!("Incorrect type", claimed)
         };
-        let Some(entry) = arr.iter().find(|val| !matches!(val, Value::Nil)) else {
+        let Some(entry) = arr
+            .iter()
+            .map(get_inner_value)
+            .find(|val| !matches!(val, Value::Nil))
+        else {
             return Ok(Self {
                 next_stream_id,
                 claimed: Vec::new(),
@@ -1258,6 +1263,7 @@ type SRClaimRows =
 /// Converts `v` without taking it. For a RESP3 map, `from_redis_value_ref`
 /// clones each entry and then copies it again, so clone the map once instead.
 fn parse_borrowed<T: FromRedisValue>(v: &Value) -> Result<T, ParsingError> {
+    let v = get_inner_value(v);
     match v {
         Value::Map(_) => from_redis_value(v.clone()),
         _ => from_redis_value_ref(v),
@@ -1416,32 +1422,34 @@ impl FromRedisValue for StreamPendingReply {
 impl FromRedisValue for StreamPendingCountReply {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         let mut reply = Self::default();
-        match v {
+        match get_inner_value(&v) {
             Value::Array(outer_tuple) => {
                 for outer in outer_tuple {
-                    match outer {
-                        Value::Array(inner_tuple) => match &inner_tuple[..] {
-                            [
-                                Value::BulkString(id_bytes),
-                                Value::BulkString(consumer_bytes),
-                                Value::Int(last_delivered_ms_u64),
-                                Value::Int(times_delivered_u64),
-                            ] => {
-                                let id = String::from_utf8(id_bytes.to_vec())?;
-                                let consumer = String::from_utf8(consumer_bytes.to_vec())?;
-                                let last_delivered_ms = *last_delivered_ms_u64 as usize;
-                                let times_delivered = *times_delivered_u64 as usize;
-                                reply.ids.push(StreamPendingId {
-                                    id,
-                                    consumer,
-                                    last_delivered_ms,
-                                    times_delivered,
-                                });
+                    match get_inner_value(outer) {
+                        Value::Array(inner_tuple) => {
+                            match inner_tuple.iter().map(get_inner_value).collect::<Vec<_>>()[..] {
+                                [
+                                    Value::BulkString(id_bytes),
+                                    Value::BulkString(consumer_bytes),
+                                    Value::Int(last_delivered_ms_u64),
+                                    Value::Int(times_delivered_u64),
+                                ] => {
+                                    let id = String::from_utf8(id_bytes.to_vec())?;
+                                    let consumer = String::from_utf8(consumer_bytes.to_vec())?;
+                                    let last_delivered_ms = *last_delivered_ms_u64 as usize;
+                                    let times_delivered = *times_delivered_u64 as usize;
+                                    reply.ids.push(StreamPendingId {
+                                        id,
+                                        consumer,
+                                        last_delivered_ms,
+                                        times_delivered,
+                                    });
+                                }
+                                _ => fail!(ParsingError::from(arcstr::literal!(
+                                    "Cannot parse redis data (3)"
+                                ))),
                             }
-                            _ => fail!(ParsingError::from(arcstr::literal!(
-                                "Cannot parse redis data (3)"
-                            ))),
-                        },
+                        }
                         _ => fail!(ParsingError::from(arcstr::literal!(
                             "Cannot parse redis data (2)"
                         ))),
@@ -1607,7 +1615,7 @@ pub enum XDelExStatusCode {
 #[cfg(feature = "streams")]
 impl FromRedisValue for XDelExStatusCode {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
-        match v {
+        match get_owned_inner_value(v) {
             Value::Int(code) => match code {
                 -1 => Ok(Self::IdNotFound),
                 1 => Ok(Self::Deleted),
@@ -1717,7 +1725,7 @@ pub enum XAckDelStatusCode {
 #[cfg(feature = "streams")]
 impl FromRedisValue for XAckDelStatusCode {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
-        match v {
+        match get_owned_inner_value(v) {
             Value::Int(code) => match code {
                 -1 => Ok(Self::IdNotFound),
                 1 => Ok(Self::AcknowledgedAndDeleted),

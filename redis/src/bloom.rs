@@ -2,6 +2,7 @@
 
 use crate::cmd::count_digits;
 use crate::errors::invalid_type_error;
+use crate::types::get_owned_inner_value;
 use crate::{
     Commands, Connection, FromRedisValue, ParsingError, RedisResult, RedisWrite, ToRedisArgs,
     ToSingleRedisArg, Value,
@@ -90,6 +91,7 @@ impl PartialEq<f64> for BloomFilterInfoTypeResponse {
 }
 impl FromRedisValue for BloomFilterInfoTypeResponse {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
+        let v = get_owned_inner_value(v);
         match v {
             // type-less `redisbloom` RESP2 query gives an array of exactly one `Int`
             Value::Array(items) => {
@@ -271,11 +273,12 @@ impl FromRedisValue for BloomFilterDumpChunk {
     fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         // `v` should be an array holding an Int (iterator) followed by BulkString (data).
 
+        let v = get_owned_inner_value(v);
         let Value::Array(items) = v else {
             invalid_type_error!(v, "expected array response");
         };
 
-        let mut items_iter = items.into_iter();
+        let mut items_iter = items.into_iter().map(get_owned_inner_value);
 
         // Extract the iterator
         let item = items_iter.next();

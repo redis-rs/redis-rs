@@ -1,7 +1,7 @@
 //! Commands and types for working with the RedisJSON module.
 
 use crate::errors::invalid_type_error;
-use crate::types::{ExistenceCheck, RedisWrite, ToRedisArgs};
+use crate::types::{ExistenceCheck, RedisWrite, ToRedisArgs, get_inner_value};
 use crate::{FromRedisValue, ParsingError, Value};
 
 /// Storage-precision tag for the `FPHA` form of `JSON.SET`.
@@ -127,6 +127,7 @@ impl TryFrom<&[u8]> for RedisJsonType {
 
 impl FromRedisValue for RedisJsonType {
     fn from_redis_value_ref(v: &Value) -> Result<Self, ParsingError> {
+        let v = get_inner_value(v);
         match v {
             Value::SimpleString(str) => Self::try_from(str.as_ref()),
             Value::BulkString(str) => Self::try_from(str.as_ref()),
@@ -146,6 +147,18 @@ mod tests {
     use crate::types::FromRedisValue;
     use rstest::rstest;
     use serde::ser::Serialize;
+
+    #[test]
+    fn json_type_ignores_attributes() {
+        let wrapped = Value::Attribute {
+            data: Box::new(Value::BulkString(b"string".to_vec())),
+            attributes: vec![],
+        };
+        assert!(matches!(
+            RedisJsonType::from_redis_value(wrapped).unwrap(),
+            RedisJsonType::String
+        ));
+    }
 
     fn simple_args(c: &Cmd) -> Vec<Vec<u8>> {
         c.args_iter()
