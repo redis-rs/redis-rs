@@ -1,6 +1,8 @@
+use std::fmt;
+
 use super::ClusterConnection;
 use crate::RedisError;
-use crate::cmd::{Arg, Cmd, CmdRef};
+use crate::cmd::{Arg, Cmd, CmdRef, debug_commands};
 use crate::errors::ErrorKind;
 use crate::pipeline::CommandRecord;
 use crate::types::{FromRedisValue, RedisResult, ToRedisArgs, Value, from_redis_value};
@@ -43,7 +45,7 @@ fn is_illegal_cmd(cmd: &str) -> bool {
 }
 
 /// Represents a Redis Cluster command pipeline.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClusterPipeline {
     data: Vec<u8>,
     args: Vec<Arg<usize>>,
@@ -73,6 +75,15 @@ pub struct ClusterPipeline {
 /// SINTERSTORE, SLAVEOF, SLOWLOG GET, SLOWLOG LEN, SLOWLOG RESET, SMOVE, SORT, SUNION, SUNIONSTORE
 /// TIME
 /// ```
+impl fmt::Debug for ClusterPipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterPipeline")
+            .field("commands", &debug_commands(self.cmd_iter()))
+            .field("ignore_errors", &self.ignore_errors)
+            .finish()
+    }
+}
+
 impl ClusterPipeline {
     /// Create an empty pipeline.
     ///
@@ -142,3 +153,17 @@ pub fn cluster_pipe() -> ClusterPipeline {
 }
 
 implement_pipeline_commands!(ClusterPipeline);
+
+#[cfg(test)]
+mod tests {
+    use super::ClusterPipeline;
+    #[test]
+    fn test_debug_redacts_credentials() {
+        let mut pipeline = ClusterPipeline::new();
+        pipeline.cmd("AUTH").arg("alice").arg("s3cr3t");
+        pipeline.cmd("PING");
+        let debug = format!("{pipeline:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("s3cr3t") && !debug.contains("alice"));
+    }
+}

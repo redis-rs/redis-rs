@@ -2,7 +2,7 @@
 
 #[cfg(feature = "cache-aio")]
 use crate::cmd::CommandCacheConfig;
-use crate::cmd::{Arg, Cmd, CmdRef, ReplyHint, args_len, debug_command_args, write_command};
+use crate::cmd::{Arg, Cmd, CmdRef, ReplyHint, args_len, debug_commands, write_command};
 use crate::connection::ConnectionLike;
 use crate::errors::ErrorKind;
 use crate::types::{FromRedisValue, RedisResult, ToRedisArgs, Value, from_redis_value};
@@ -42,13 +42,9 @@ pub struct Pipeline {
 
 impl std::fmt::Debug for Pipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let commands: Vec<Vec<String>> = self
-            .cmd_iter()
-            .map(|cmd| debug_command_args(cmd.args_iter()))
-            .collect();
         let mut debug_struct = f.debug_struct("Pipeline");
         debug_struct
-            .field("commands", &commands)
+            .field("commands", &debug_commands(self.cmd_iter()))
             .field("transaction_mode", &self.transaction_mode)
             .field("ignore_errors", &self.ignore_errors);
         #[cfg(feature = "aio")]
@@ -440,7 +436,7 @@ macro_rules! implement_pipeline_commands {
             }
 
             /// Returns an iterator over all the commands currently in this pipeline
-            pub fn cmd_iter(&self) -> impl Iterator<Item = CmdRef<'_>> {
+            pub fn cmd_iter(&self) -> impl Iterator<Item = CmdRef<'_>> + Clone {
                 (0..self.commands.len()).map(move |idx| self.command_ref(idx))
             }
 

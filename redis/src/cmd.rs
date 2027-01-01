@@ -57,61 +57,59 @@ pub struct CmdRef<'a> {
 /// count or length leak. This matches the redaction already applied to
 /// connection configuration and ACL rules elsewhere in the crate. Commands
 /// without credentials print in full, so the output stays useful.
-pub(crate) fn debug_command_args<'a>(args: impl Iterator<Item = Arg<&'a [u8]>>) -> Vec<String> {
-    let args: Vec<Option<&[u8]>> = args
-        .map(|arg| match arg {
-            Arg::Simple(bytes) => Some(bytes),
-            Arg::Cursor => None,
-        })
-        .collect();
-    let upper = |idx: usize| {
-        args.get(idx)
-            .copied()
-            .flatten()
-            .unwrap_or_default()
-            .to_ascii_uppercase()
-    };
-    let name = upper(0);
-
-    // How many leading arguments can be printed.
-    let printed = match name.as_slice() {
-        // AUTH password, or AUTH username password. Neither is printed.
-        b"AUTH" => 1,
-        // ACL SETUSER username rule... The username is printed, the rules
-        // are not, since they may hold passwords and password hashes.
-        b"ACL" if upper(1) == b"SETUSER" => 3,
-        // The credentials follow an option or a parameter such as `AUTH`,
-        // `AUTH2`, `requirepass`, `masterauth`, `auth-pass` or a `user`
-        // definition. A key or a name may match too, which only hides more.
-        b"HELLO" | b"MIGRATE" | b"CONFIG" | b"SENTINEL" => args
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, arg)| {
-                arg.is_some_and(|arg| {
-                    let arg = arg.to_ascii_uppercase();
-                    arg.windows(4)
-                        .any(|window| window == b"AUTH" || window == b"PASS")
-                        || (name == b"CONFIG" && arg == b"USER")
-                })
-            })
-            // The matching argument itself is printed, nothing after it.
-            .map_or(args.len(), |(idx, _)| idx + 1),
-        _ => args.len(),
+pub(crate) struct DebugCommandArgs<I>(I);
+pub(crate) fn debug_command_args<I>(args: I) -> DebugCommandArgs<I> {
+    DebugCommandArgs(args)
+}
+impl<'a, I> fmt::Debug for DebugCommandArgs<I>
+where
+    I: Iterator<Item = Arg<&'a [u8]>> + Clone,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.0.clone().count();
+        let name = match self.0.clone().next() {
+            Some(Arg::Simple(arg)) => arg,
+            _ => &[][..],
+        };
+        let second = match self.0.clone().nth(1) {
+            Some(Arg::Simple(arg)) => arg,
+            _ => &[][..],
+        };
+        let printed = if name.eq_ignore_ascii_case(b"AUTH") { 1 }
+else if name.eq_ignore_ascii_case(b"ACL") && second.eq_ignore_ascii_case(b"SETUSER") { 3 }
+else if [b"HELLO".as_slice(), b"MIGRATE", b"CONFIG", b"SENTINEL"].iter().any(|c| name.eq_ignore_ascii_case(c)) {
+self.0.clone().enumerate().skip(1).find(|(_, arg)| matches!(arg, Arg::Simple(arg) if arg.windows(4).any(|w| w.eq_ignore_ascii_case(b"AUTH") || w.eq_ignore_ascii_case(b"PASS")) || (name.eq_ignore_ascii_case(b"CONFIG") && arg.eq_ignore_ascii_case(b"USER")))).map(|(i, _)| i + 1).unwrap_or(len)
+} else { len }.min(len);
+        let mut list = f.debug_list();
+        for arg in self.0.clone().take(printed) {
+            match arg {
+                Arg::Simple(arg) => list.entry(&String::from_utf8_lossy(arg)),
+                Arg::Cursor => list.entry(&"<cursor>"),
+            };
+        }
+        if printed < len {
+            list.entry(&"<redacted>");
+        }
+        list.finish()
     }
-    .min(args.len());
-
-    let mut rendered: Vec<String> = args[..printed]
-        .iter()
-        .map(|arg| match arg {
-            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            None => "<cursor>".to_string(),
-        })
-        .collect();
-    if printed < args.len() {
-        rendered.push("<redacted>".to_string());
+}
+pub(crate) struct DebugCommands<I>(I);
+pub(crate) fn debug_commands<I>(commands: I) -> DebugCommands<I> {
+    DebugCommands(commands)
+}
+impl<'a, I> fmt::Debug for DebugCommands<I>
+where
+    I: Iterator<Item = CmdRef<'a>> + Clone,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.0
+                    .clone()
+                    .map(|command| debug_command_args(command.args_iter())),
+            )
+            .finish()
     }
-    rendered
 }
 
 impl fmt::Debug for CmdRef<'_> {
