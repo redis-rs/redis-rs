@@ -148,6 +148,8 @@ pub struct AttributeInfo {
     pub weight: Option<f64>,
     /// The separator of a tag attribute.
     pub separator: Option<String>,
+    /// The coordinate system of a geoshape attribute, `FLAT` or `SPHERICAL`.
+    pub coord_system: Option<String>,
     /// The flags of the attribute, such as `SORTABLE` or `NOSTEM`.
     pub flags: Vec<String>,
     /// The number of keys that hold the attribute.
@@ -188,6 +190,9 @@ pub struct VectorInfo {
     pub construction_window_size: Option<i64>,
     /// The vector compression of an `SVS-VAMANA` index, such as `NO_COMPRESSION`.
     pub compression: Option<String>,
+    /// The number of vectors that a compressed `SVS-VAMANA` index collects before it trains
+    /// the compression.
+    pub training_threshold: Option<i64>,
 }
 
 /// Statistics of the garbage collector, from [`InfoReply::gc_stats`].
@@ -402,6 +407,7 @@ impl FromRedisValue for AttributeInfo {
             field_type,
             weight: entries.optional("WEIGHT")?,
             separator: entries.optional("SEPARATOR")?,
+            coord_system: entries.optional("coord_system")?,
             flags,
             size: entries.optional("size")?,
             user_indexed_memory: entries.optional("user_indexed_memory")?,
@@ -429,6 +435,7 @@ impl VectorInfo {
                 graph_max_degree: attribute.optional("graph_max_degree")?,
                 construction_window_size: attribute.optional("construction_window_size")?,
                 compression: attribute.optional("compression")?,
+                training_threshold: attribute.optional("training_threshold")?,
             });
         };
         let mut algorithm = index
@@ -451,6 +458,7 @@ impl VectorInfo {
             graph_max_degree: None,
             construction_window_size: None,
             compression: None,
+            training_threshold: None,
         })
     }
 }
@@ -1076,6 +1084,59 @@ mod tests {
         assert_eq!(vector.ef_construction, Some(100));
         assert_eq!(vector.ef_runtime, Some(10));
         assert!(attribute.flags.is_empty());
+    }
+
+    #[test]
+    fn test_redis_svs_vamana_vector_attribute() {
+        let attribute = attribute_from_words(&[
+            "identifier",
+            "embedding",
+            "attribute",
+            "embedding",
+            "type",
+            "VECTOR",
+            "algorithm",
+            "SVS-VAMANA",
+            "data_type",
+            "FLOAT16",
+            "dim",
+            "4",
+            "distance_metric",
+            "L2",
+            "graph_max_degree",
+            "128",
+            "construction_window_size",
+            "300",
+            "compression",
+            "GlobalSQ8",
+            "training_threshold",
+            "2048",
+        ])
+        .unwrap();
+        let vector = attribute.vector.unwrap();
+        assert_eq!(vector.algorithm.as_deref(), Some("SVS-VAMANA"));
+        assert_eq!(vector.graph_max_degree, Some(128));
+        assert_eq!(vector.construction_window_size, Some(300));
+        assert_eq!(vector.compression.as_deref(), Some("GlobalSQ8"));
+        assert_eq!(vector.training_threshold, Some(2048));
+    }
+
+    #[test]
+    fn test_redis_geoshape_attribute() {
+        let attribute = attribute_from_words(&[
+            "identifier",
+            "area",
+            "attribute",
+            "area",
+            "type",
+            "GEOSHAPE",
+            "coord_system",
+            "FLAT",
+            "INDEXMISSING",
+        ])
+        .unwrap();
+        assert_eq!(attribute.coord_system.as_deref(), Some("FLAT"));
+        assert_eq!(attribute.flags, vec!["INDEXMISSING"]);
     }
 
     #[test]
