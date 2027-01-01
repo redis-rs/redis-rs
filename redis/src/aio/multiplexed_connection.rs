@@ -80,7 +80,7 @@ enum RequestKind {
     /// A subscription command: the server rejects it with a single error instead of with its
     /// confirmations, so waiting for confirmations that will never arrive would block the
     /// request until it times out.
-    SubscribeLike,
+    SubscribeLike(SubscribeLikeCommand),
 }
 
 impl PipelineResponseExpectation {
@@ -103,13 +103,17 @@ impl PipelineResponseExpectation {
         }
     }
 
-    /// An expectation for a pipeline that holds a single subscription command, which the server
-    /// confirms `expected` times (see [`ExpectedConfirmations`]).
-    fn subscribe_like(skipped_response_count: usize, expected: ExpectedConfirmations) -> Self {
+    /// An expectation for a pipeline that holds a single subscription command, `command`, which
+    /// the server confirms `expected` times (see [`ExpectedConfirmations`]).
+    fn subscribe_like(
+        skipped_response_count: usize,
+        command: SubscribeLikeCommand,
+        expected: ExpectedConfirmations,
+    ) -> Self {
         Self {
             skipped_response_count,
             expected,
-            kind: RequestKind::SubscribeLike,
+            kind: RequestKind::SubscribeLike(command),
             seen_responses: 0,
         }
     }
@@ -134,12 +138,21 @@ struct InFlight {
 }
 
 impl InFlight {
-    fn is_subscribe_like(&self) -> bool {
-        matches!(
-            &self.response_aggregate,
-            ResponseAggregate::Pipeline { expectation, .. }
-                if matches!(expectation.kind, RequestKind::SubscribeLike)
-        )
+    /// Whether a subscription push of `kind` is the reply of this request. A subscription command
+    /// only takes the confirmations of its own kind. Other requests take any subscription push
+    /// but `sunsubscribe`, which a cluster node also sends on its own (see `send_result`).
+    fn takes_subscription_push(&self, kind: &PushKind) -> bool {
+        match &self.response_aggregate {
+            ResponseAggregate::Pipeline {
+                expectation:
+                    PipelineResponseExpectation {
+                        kind: RequestKind::SubscribeLike(command),
+                        ..
+                    },
+                ..
+            } => command.is_confirmed_by(kind),
+            _ => *kind != PushKind::SUnsubscribe,
+        }
     }
 }
 
@@ -183,6 +196,9 @@ pin_project! {
         // reference, with the layer that owns the connection so that it can resubscribe with
         // the same state without allocating a second copy.
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        // The tracker of a cluster connection, which all of its node connections update. It holds
+        // the other nodes' subscriptions too, so the counts are resolved from `subscriptions`.
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
     }
 }
 
@@ -199,6 +215,9 @@ pin_project! {
         // reference, with the layer that owns the connection so that it can resubscribe with
         // the same state without allocating a second copy.
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        // The tracker of a cluster connection, which all of its node connections update. It holds
+        // the other nodes' subscriptions too, so the counts are resolved from `subscriptions`.
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
     }
 }
 
@@ -222,6 +241,7 @@ where
         sink_stream: T,
         push_sender: Option<Arc<dyn AsyncPushSender>>,
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
         #[cfg(feature = "cache-aio")] cache_manager: Option<CacheManager>,
     ) -> Self
     where
@@ -235,6 +255,7 @@ where
             #[cfg(feature = "cache-aio")]
             cache_manager,
             subscriptions,
+            cluster_subscriptions,
         }
     }
 
@@ -294,6 +315,9 @@ where
             _ => None,
         };
         if let Some(change) = change {
+            if let Some(cluster_subscriptions) = self_.cluster_subscriptions {
+                cluster_subscriptions.lock().unwrap().apply(change.clone());
+            }
             let mut subscriptions = self_.subscriptions.lock().unwrap();
             // Requests are completed in the order they were sent, so if the oldest request
             // awaits the confirmations of an unsubscribe-all, then this confirmation is its
@@ -313,7 +337,6 @@ where
                     ExpectedConfirmations::UnsubscribeAllPatterns => {
                         Some(SubscriptionKind::Pattern)
                     }
-                    #[cfg(feature = "cluster-async")]
                     ExpectedConfirmations::UnsubscribeAllShardChannels => {
                         Some(SubscriptionKind::ShardChannel)
                     }
@@ -328,21 +351,15 @@ where
         }
 
         // A cluster node sends `sunsubscribe` on its own when a shard channel's slot moves away
-        // from it, which is the only subscription push the server isn't asked for. Unless the
-        // oldest request is a subscription request, the push isn't its reply, and consuming it
-        // would hand every following reply to the wrong request. Raw `SUNSUBSCRIBE` commands
-        // aren't recognised as subscription requests yet, see
-        // <https://github.com/redis-rs/redis-rs/issues/2533>.
-        if matches!(
-            result,
-            Ok(Value::Push {
-                kind: PushKind::SUnsubscribe,
-                ..
-            })
-        ) && !self_
-            .in_flight
-            .front()
-            .is_some_and(InFlight::is_subscribe_like)
+        // from it, which is the only subscription push the server isn't asked for, so it can
+        // arrive while any request awaits its reply, including a subscription command that is
+        // confirmed by pushes of another kind. Consuming a push that isn't the oldest request's
+        // reply would hand every following reply to the wrong request.
+        if let Ok(Value::Push { kind, .. }) = &result
+            && !self_
+                .in_flight
+                .front()
+                .is_some_and(|request| request.takes_subscription_push(kind))
         {
             return;
         }
@@ -384,7 +401,7 @@ where
                     return;
                 }
 
-                if matches!(expectation.kind, RequestKind::SubscribeLike)
+                if matches!(expectation.kind, RequestKind::SubscribeLike(_))
                     && matches!(result, Err(_) | Ok(Value::ServerError(_)))
                 {
                     // The server rejected the subscription command with a single error instead
@@ -411,9 +428,8 @@ where
                     // Resolved to `Count` when the first confirmation arrived, so this is only
                     // reached when the response isn't a confirmation.
                     ExpectedConfirmations::UnsubscribeAllChannels
-                    | ExpectedConfirmations::UnsubscribeAllPatterns => 1,
-                    #[cfg(feature = "cluster-async")]
-                    ExpectedConfirmations::UnsubscribeAllShardChannels => 1,
+                    | ExpectedConfirmations::UnsubscribeAllPatterns
+                    | ExpectedConfirmations::UnsubscribeAllShardChannels => 1,
                 };
                 if buffer.len() < expected {
                     // Need to gather more response values
@@ -575,6 +591,7 @@ impl Pipeline {
         sink_stream: T,
         push_sender: Option<Arc<dyn AsyncPushSender>>,
         subscriptions: Arc<Mutex<SubscriptionTracker>>,
+        cluster_subscriptions: Option<Arc<Mutex<SubscriptionTracker>>>,
         #[cfg(feature = "cache-aio")] cache_manager: Option<CacheManager>,
         buffer_size: usize,
     ) -> (Self, impl Future<Output = ()>)
@@ -589,6 +606,7 @@ impl Pipeline {
             sink_stream,
             push_sender,
             subscriptions,
+            cluster_subscriptions,
             #[cfg(feature = "cache-aio")]
             cache_manager,
         );
@@ -845,6 +863,7 @@ impl MultiplexedConnection {
             codec,
             config.push_sender,
             subscriptions,
+            config.cluster_subscription_tracker.clone(),
             #[cfg(feature = "cache-aio")]
             cache_manager_opt.clone(),
             Pipeline::resolve_buffer_size(config.pipeline_buffer_size),
@@ -961,6 +980,36 @@ impl MultiplexedConnection {
                 PrepCacheItem::NotCacheable => (),
             }
         }
+        // A subscription command is confirmed once per argument, so like the built-in
+        // subscription methods it waits for all of its confirmations, instead of leaving the
+        // surplus ones to be taken as the replies of the following requests. The built-in methods
+        // require RESP3, so commands on a RESP2 connection are sent as they were.
+        if self.protocol.supports_resp3()
+            && let Some((command, args_count)) = SubscribeLikeCommand::from_cmd(cmd)
+        {
+            let expectation = PipelineResponseExpectation::subscribe_like(
+                0,
+                command,
+                command.expected_confirmations(args_count),
+            );
+            let value = self
+                .pipeline
+                .send_recv(
+                    cmd.get_packed_command(),
+                    Some(expectation),
+                    self.response_timeout,
+                    cmd.is_no_response(),
+                )
+                .await?;
+            // The command is answered with its first confirmation, as it was before it waited
+            // for the others.
+            return Ok(match value {
+                Value::Array(confirmations) => {
+                    confirmations.into_iter().next().unwrap_or(Value::Nil)
+                }
+                value => value,
+            });
+        }
         self.pipeline
             .send_recv(
                 cmd.get_packed_command(),
@@ -1034,7 +1083,9 @@ impl MultiplexedConnection {
             return cacheable_pipeline.resolve(cache_manager, result);
         }
         let expectation = match subscription_confirmations {
-            Some(expected) => PipelineResponseExpectation::subscribe_like(offset, expected),
+            Some((command, expected)) => {
+                PipelineResponseExpectation::subscribe_like(offset, command, expected)
+            }
             None => PipelineResponseExpectation::pipeline(offset, count, cmd.is_transaction()),
         };
         let value = self
@@ -1889,5 +1940,235 @@ mod tests {
 
         let push = push_rx.recv().await.unwrap();
         assert_eq!(push.kind, crate::PushKind::SUnsubscribe);
+    }
+
+    /// Connects a RESP3 connection to a mock server that answers HELLO and then goes through
+    /// `exchanges`: it waits for the given number of commands, and then sends the given replies
+    /// together, so that they all arrive while those commands are in flight.
+    async fn create_resp3_connection_with_exchanges(
+        exchanges: Vec<(usize, &'static [u8])>,
+    ) -> MultiplexedConnection {
+        create_resp3_connection_with_config(AsyncConnectionConfig::new(), exchanges).await
+    }
+
+    /// Like `create_resp3_connection_with_exchanges`, with the given connection config.
+    async fn create_resp3_connection_with_config(
+        config: AsyncConnectionConfig,
+        exchanges: Vec<(usize, &'static [u8])>,
+    ) -> MultiplexedConnection {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::FramedRead;
+
+        let (client_half, server_half) = tokio::io::duplex(4096);
+        let (server_read, mut server_write) = tokio::io::split(server_half);
+
+        tokio::spawn(async move {
+            let mut reader = FramedRead::new(server_read, ValueCodec::default());
+            // HELLO
+            reader.next().await.unwrap().unwrap();
+            server_write.write_all(b"%0\r\n").await.unwrap();
+            for (commands, replies) in exchanges {
+                for _ in 0..commands {
+                    reader.next().await.unwrap().unwrap();
+                }
+                server_write.write_all(replies).await.unwrap();
+            }
+            while reader.next().await.is_some() {}
+        });
+
+        let conn_info = RedisConnectionInfo {
+            protocol: ProtocolVersion::RESP3,
+            ..mock_conn_info()
+        };
+        let config = config
+            .set_response_timeout(Some(Duration::from_secs(1)))
+            .set_connection_timeout(None);
+        let (conn, driver) =
+            MultiplexedConnection::new_with_config(&conn_info, client_half, config)
+                .await
+                .unwrap();
+        tokio::spawn(driver);
+
+        conn
+    }
+
+    /// Sends `command` and a GET right behind it, and returns both replies.
+    async fn send_with_get_in_flight(
+        conn: &MultiplexedConnection,
+        command: &Cmd,
+    ) -> (RedisResult<Value>, RedisResult<Value>) {
+        let mut get = cmd("GET");
+        get.arg("key");
+        let (mut command_conn, mut get_conn) = (conn.clone(), conn.clone());
+        futures_util::future::join(
+            command_conn.send_packed_command(command),
+            get_conn.send_packed_command(&get),
+        )
+        .await
+    }
+
+    fn confirmation(kind: PushKind, channel: &[u8], count: i64) -> Value {
+        Value::Push {
+            kind,
+            data: vec![Value::BulkString(channel.to_vec()), Value::Int(count)],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_raw_subscribe_waits_for_every_confirmation() {
+        let conn = create_resp3_connection_with_exchanges(vec![(
+            2,
+            b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n\
+              $5\r\nvalue\r\n",
+        )])
+        .await;
+
+        let mut subscribe = cmd("SUBSCRIBE");
+        subscribe.arg("a").arg("b");
+        let (subscribed, value) = send_with_get_in_flight(&conn, &subscribe).await;
+
+        // The command is answered with its first confirmation, and the second one isn't taken as
+        // the GET's reply.
+        assert_eq!(
+            subscribed.unwrap(),
+            confirmation(PushKind::Subscribe, b"a", 1)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn test_raw_sunsubscribe_waits_for_its_confirmations() {
+        let conn = create_resp3_connection_with_exchanges(vec![
+            (
+                1,
+                b">3\r\n$10\r\nssubscribe\r\n$1\r\na\r\n:1\r\n\
+                  >3\r\n$10\r\nssubscribe\r\n$1\r\nb\r\n:2\r\n",
+            ),
+            (
+                2,
+                b">3\r\n$12\r\nsunsubscribe\r\n$1\r\na\r\n:1\r\n\
+                  >3\r\n$12\r\nsunsubscribe\r\n$1\r\nb\r\n:0\r\n\
+                  $5\r\nvalue\r\n",
+            ),
+        ])
+        .await;
+
+        // Command names are recognized regardless of their case.
+        let mut ssubscribe = cmd("ssubscribe");
+        ssubscribe.arg("a").arg("b");
+        let subscribed = conn.clone().send_packed_command(&ssubscribe).await;
+        assert_eq!(
+            subscribed.unwrap(),
+            confirmation(PushKind::SSubscribe, b"a", 1)
+        );
+
+        // Without arguments, the command is confirmed once for each of the shard channels that
+        // the connection is subscribed to.
+        let (unsubscribed, value) = send_with_get_in_flight(&conn, &cmd("SUNSUBSCRIBE")).await;
+        assert_eq!(
+            unsubscribed.unwrap(),
+            confirmation(PushKind::SUnsubscribe, b"a", 1)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn test_raw_subscribe_is_not_confirmed_by_unsolicited_sunsubscribe() {
+        // A cluster node unsubscribes the client from a shard channel whose slot moved away
+        // while a SUBSCRIBE awaits its confirmations.
+        let conn = create_resp3_connection_with_exchanges(vec![(
+            2,
+            b">3\r\n$12\r\nsunsubscribe\r\n$7\r\nchannel\r\n:0\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n\
+              $5\r\nvalue\r\n",
+        )])
+        .await;
+
+        let mut subscribe = cmd("SUBSCRIBE");
+        subscribe.arg("a").arg("b");
+        let (subscribed, value) = send_with_get_in_flight(&conn, &subscribe).await;
+
+        assert_eq!(
+            subscribed.unwrap(),
+            confirmation(PushKind::Subscribe, b"a", 1)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_is_not_confirmed_by_unsolicited_sunsubscribe() {
+        let conn = create_resp3_connection_with_exchanges(vec![(
+            2,
+            b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+              >3\r\n$12\r\nsunsubscribe\r\n$7\r\nchannel\r\n:0\r\n\
+              >3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n\
+              $5\r\nvalue\r\n",
+        )])
+        .await;
+
+        let mut get = cmd("GET");
+        get.arg("key");
+        let (mut subscribe_conn, mut get_conn) = (conn.clone(), conn.clone());
+        let (subscribed, value) = futures_util::future::join(
+            subscribe_conn.subscribe(&["a", "b"]),
+            get_conn.send_packed_command(&get),
+        )
+        .await;
+
+        subscribed.unwrap();
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
+    }
+
+    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_raw_unsubscribe_all_counts_only_the_node_connection_subscriptions() {
+        // The node connections of a cluster connection share its tracker, which holds the
+        // subscriptions of every node.
+        let cluster_subscriptions = Arc::new(Mutex::new(SubscriptionTracker::default()));
+        let node_config = || {
+            AsyncConnectionConfig::new()
+                .set_cluster_subscription_tracker_internal(cluster_subscriptions.clone())
+        };
+        let other_node = create_resp3_connection_with_config(
+            node_config(),
+            vec![(1, b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n")],
+        )
+        .await;
+        let node = create_resp3_connection_with_config(
+            node_config(),
+            vec![
+                (1, b">3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:1\r\n"),
+                (
+                    2,
+                    b">3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:0\r\n\
+                      $5\r\nvalue\r\n",
+                ),
+            ],
+        )
+        .await;
+
+        for (conn, channel) in [(&other_node, "a"), (&node, "b")] {
+            let mut subscribe = cmd("SUBSCRIBE");
+            subscribe.arg(channel);
+            conn.clone().send_packed_command(&subscribe).await.unwrap();
+        }
+        assert_eq!(
+            cluster_subscriptions
+                .lock()
+                .unwrap()
+                .unsubscribe_all_target(SubscriptionKind::Channel),
+            2
+        );
+
+        // The command is confirmed only for the subscription of the connection it's sent to.
+        let (unsubscribed, value) = send_with_get_in_flight(&node, &cmd("UNSUBSCRIBE")).await;
+        assert_eq!(
+            unsubscribed.unwrap(),
+            confirmation(PushKind::Unsubscribe, b"b", 0)
+        );
+        assert_eq!(value.unwrap(), Value::BulkString(b"value".to_vec()));
     }
 }

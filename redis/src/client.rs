@@ -198,6 +198,10 @@ pub struct AsyncConnectionConfig {
     /// A tracker of the connection's confirmed subscriptions, shared with the connection.
     pub(crate) subscription_tracker:
         Option<std::sync::Arc<std::sync::Mutex<crate::subscription_tracker::SubscriptionTracker>>>,
+    /// A cluster connection's tracker of its confirmed subscriptions, which every node connection
+    /// updates in addition to its own tracker.
+    pub(crate) cluster_subscription_tracker:
+        Option<std::sync::Arc<std::sync::Mutex<crate::subscription_tracker::SubscriptionTracker>>>,
     /// Optional credentials provider for dynamic authentication (e.g., token-based authentication)
     #[cfg(feature = "token-based-authentication")]
     pub(crate) credentials_provider: Option<std::sync::Arc<dyn StreamingCredentialsProvider>>,
@@ -217,6 +221,7 @@ impl std::fmt::Debug for AsyncConnectionConfig {
             concurrency_limit,
             write_backpressure_boundary,
             subscription_tracker,
+            cluster_subscription_tracker,
             #[cfg(feature = "token-based-authentication")]
             credentials_provider,
         } = self;
@@ -229,6 +234,10 @@ impl std::fmt::Debug for AsyncConnectionConfig {
             .field("write_backpressure_boundary", write_backpressure_boundary)
             .field("push_sender", &set_or_unset(push_sender))
             .field("subscription_tracker", &set_or_unset(subscription_tracker))
+            .field(
+                "cluster_subscription_tracker",
+                &set_or_unset(cluster_subscription_tracker),
+            )
             .field("dns_resolver", &set_or_unset(dns_resolver));
 
         #[cfg(feature = "cache-aio")]
@@ -255,6 +264,7 @@ impl Default for AsyncConnectionConfig {
             concurrency_limit: None,
             write_backpressure_boundary: None,
             subscription_tracker: None,
+            cluster_subscription_tracker: None,
             #[cfg(feature = "token-based-authentication")]
             credentials_provider: None,
         }
@@ -321,7 +331,7 @@ impl AsyncConnectionConfig {
         self
     }
 
-    #[cfg(any(feature = "connection-manager", feature = "cluster-async"))]
+    #[cfg(feature = "connection-manager")]
     pub(crate) fn set_subscription_tracker_internal(
         mut self,
         subscription_tracker: std::sync::Arc<
@@ -329,6 +339,17 @@ impl AsyncConnectionConfig {
         >,
     ) -> Self {
         self.subscription_tracker = Some(subscription_tracker);
+        self
+    }
+
+    #[cfg(feature = "cluster-async")]
+    pub(crate) fn set_cluster_subscription_tracker_internal(
+        mut self,
+        cluster_subscription_tracker: std::sync::Arc<
+            std::sync::Mutex<crate::subscription_tracker::SubscriptionTracker>,
+        >,
+    ) -> Self {
+        self.cluster_subscription_tracker = Some(cluster_subscription_tracker);
         self
     }
 

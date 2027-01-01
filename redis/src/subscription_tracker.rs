@@ -42,7 +42,9 @@ pub(crate) struct SubscriptionChange {
 ///
 /// A shared instance (`Arc<Mutex<_>>`) is written by the connection(s) that read the
 /// confirmations; its other holders only read it. A cluster connection shares one instance between
-/// all of its node connections, so it tracks the cluster's subscriptions in one place.
+/// all of its node connections, so it tracks the cluster's subscriptions in one place. Each node
+/// connection also tracks its own subscriptions, since a zero-argument unsubscribe is confirmed
+/// only for the subscriptions of the connection it is sent to.
 #[derive(Default)]
 pub(crate) struct SubscriptionTracker {
     subscriptions: HashSet<Vec<u8>>,

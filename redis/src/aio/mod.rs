@@ -1,5 +1,5 @@
 //! Adds async IO support to redis.
-use crate::cmd::Cmd;
+use crate::cmd::{Arg, Cmd};
 use crate::connection::{
     AuthResult, ConnectionSetupComponents, RedisConnectionInfo, check_connection_setup,
     connection_setup_pipeline,
@@ -8,7 +8,7 @@ use crate::io::AsyncDNSResolver;
 use crate::known_commands::KnownCommand;
 use crate::pipeline::ExpectedConfirmations;
 use crate::types::{RedisFuture, RedisResult, Value};
-use crate::{PushInfo, RedisError, ToRedisArgs, errors::closed_connection_error};
+use crate::{PushInfo, PushKind, RedisError, ToRedisArgs, errors::closed_connection_error};
 use ::tokio::io::{AsyncRead, AsyncWrite};
 use futures_util::{
     future::{Future, FutureExt},
@@ -108,13 +108,39 @@ pub(crate) enum SubscribeLikeCommand {
     Unsubscribe,
     PSubscribe,
     PUnsubscribe,
-    #[cfg(feature = "cluster-async")]
     SSubscribe,
-    #[cfg(feature = "cluster-async")]
     SUnsubscribe,
 }
 
 impl SubscribeLikeCommand {
+    /// Recognizes a subscription command that was built with the raw command interface, e.g.
+    /// `cmd("SUBSCRIBE").arg("channel")`, and returns it with its number of arguments.
+    pub(crate) fn from_cmd(cmd: &Cmd) -> Option<(Self, usize)> {
+        let mut args = cmd.args_iter();
+        let Arg::Simple(name) = args.next()? else {
+            return None;
+        };
+        // The names are 9 to 12 bytes long, so other commands are almost always ruled out by
+        // their length before any of their bytes are compared.
+        if !(9..=12).contains(&name.len()) {
+            return None;
+        }
+        let command = [
+            Self::Subscribe,
+            Self::Unsubscribe,
+            Self::PSubscribe,
+            Self::PUnsubscribe,
+            Self::SSubscribe,
+            Self::SUnsubscribe,
+        ]
+        .into_iter()
+        .find(|command| {
+            let (command_name, _) = command.known_command().name_parts();
+            name.eq_ignore_ascii_case(command_name.as_bytes())
+        })?;
+        Some((command, args.len()))
+    }
+
     /// The command as sent to the server.
     pub(crate) const fn known_command(self) -> KnownCommand {
         match self {
@@ -122,9 +148,7 @@ impl SubscribeLikeCommand {
             Self::Unsubscribe => KnownCommand::Unsubscribe,
             Self::PSubscribe => KnownCommand::Psubscribe,
             Self::PUnsubscribe => KnownCommand::Punsubscribe,
-            #[cfg(feature = "cluster-async")]
             Self::SSubscribe => KnownCommand::Ssubscribe,
-            #[cfg(feature = "cluster-async")]
             Self::SUnsubscribe => KnownCommand::Sunsubscribe,
         }
     }
@@ -137,17 +161,30 @@ impl SubscribeLikeCommand {
                 // subscriptions of that kind, so the count depends on the connection's state.
                 Self::Unsubscribe => ExpectedConfirmations::UnsubscribeAllChannels,
                 Self::PUnsubscribe => ExpectedConfirmations::UnsubscribeAllPatterns,
-                #[cfg(feature = "cluster-async")]
                 Self::SUnsubscribe => ExpectedConfirmations::UnsubscribeAllShardChannels,
                 // A SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE without arguments is rejected with a single
                 // error.
-                Self::Subscribe | Self::PSubscribe => ExpectedConfirmations::Count(1),
-                #[cfg(feature = "cluster-async")]
-                Self::SSubscribe => ExpectedConfirmations::Count(1),
+                Self::Subscribe | Self::PSubscribe | Self::SSubscribe => {
+                    ExpectedConfirmations::Count(1)
+                }
             }
         } else {
             ExpectedConfirmations::Count(args_count)
         }
+    }
+
+    /// Whether a push of `kind` is one of the command's confirmations, which are all of the
+    /// command's own kind.
+    pub(crate) fn is_confirmed_by(self, kind: &PushKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Subscribe, PushKind::Subscribe)
+                | (Self::Unsubscribe, PushKind::Unsubscribe)
+                | (Self::PSubscribe, PushKind::PSubscribe)
+                | (Self::PUnsubscribe, PushKind::PUnsubscribe)
+                | (Self::SSubscribe, PushKind::SSubscribe)
+                | (Self::SUnsubscribe, PushKind::SUnsubscribe)
+        )
     }
 }
 
@@ -165,7 +202,8 @@ pub(crate) async fn send_subscribe_like_command(
     pipeline
         .add_command(Cmd::known(command.known_command()))
         .arg(args);
-    pipeline.subscription_confirmations = Some(command.expected_confirmations(arg_count));
+    pipeline.subscription_confirmations =
+        Some((command, command.expected_confirmations(arg_count)));
 
     // The pipeline is a single server command, so it holds a single concurrency limit permit
     // and expects a single response unit, regardless of the number of confirmations it will be
@@ -412,5 +450,36 @@ async fn get_socket_addrs(host: &str, port: u16) -> RedisResult<Vec<SocketAddr>>
         Runtime::Smol => ::smol::net::resolve((host, port))
             .await
             .map_err(RedisError::from),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubscribeLikeCommand;
+    use crate::cmd;
+
+    #[test]
+    fn test_from_cmd_recognizes_only_subscription_commands() {
+        for command in [
+            SubscribeLikeCommand::Subscribe,
+            SubscribeLikeCommand::Unsubscribe,
+            SubscribeLikeCommand::PSubscribe,
+            SubscribeLikeCommand::PUnsubscribe,
+            SubscribeLikeCommand::SSubscribe,
+            SubscribeLikeCommand::SUnsubscribe,
+        ] {
+            let (name, _) = command.known_command().name_parts();
+            assert_eq!(
+                SubscribeLikeCommand::from_cmd(cmd(name).arg("a").arg("b")),
+                Some((command, 2))
+            );
+            assert_eq!(
+                SubscribeLikeCommand::from_cmd(&cmd(&name.to_ascii_lowercase())),
+                Some((command, 0))
+            );
+        }
+        for name in ["GET", "PUBSUB", "SUBSCRIBED", "XSUBSCRIBE", "SUBSCRIBERS"] {
+            assert_eq!(SubscribeLikeCommand::from_cmd(cmd(name).arg("a")), None);
+        }
     }
 }
