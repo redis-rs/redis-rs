@@ -563,31 +563,122 @@ fn test_module_search_ft_create_schema_geo_field() {
     run_ft_create_schema_geo_field(&mut ctx.connection(), |_| {});
 }
 
+const VECTOR_DIM: u32 = 128;
+
 type VectorFieldModifier = fn(VectorField) -> VectorField;
 
-fn run_ft_create_schema_flat_vector_field<C, F>(con: &mut C, is_valkey: bool, mut on_created: F)
-where
-    C: redis::ConnectionLike,
-    F: FnMut(&str),
-{
-    const DIM: u32 = 128;
+/// A named vector builder modifier applied before `.build()`.
+type BuilderModifier<B> = (&'static str, Box<dyn Fn(B) -> B>);
 
-    type FlatVectorFieldBuilderModifier = fn(FlatVectorFieldBuilder) -> FlatVectorFieldBuilder;
-    // FLAT-specific builder modifiers (applied before .build())
-    let builder_modifiers: Vec<(&'static str, FlatVectorFieldBuilderModifier)> =
-        vec![("block_size", |builder| builder.block_size(1000))];
-
-    // INDEXMISSING is Redis-only. Alias works on both servers.
-    let mut field_modifiers: Vec<(&'static str, VectorFieldModifier)> =
+fn vector_field_modifiers(is_valkey: bool) -> Vec<(&'static str, VectorFieldModifier)> {
+    let mut modifiers: Vec<(&'static str, VectorFieldModifier)> =
         vec![("alias", |field| field.alias("vector_alias"))];
+    // INDEXMISSING is Redis-only.
     if !is_valkey {
-        field_modifiers.push(("index_missing", |field| field.index_missing(true)));
+        modifiers.push(("index_missing", |field| field.index_missing(true)));
+    }
+    modifiers
+}
+
+fn create_vector_index<C>(
+    con: &mut C,
+    index_name: &str,
+    field: VectorField,
+    on_created: &mut impl FnMut(&str),
+) where
+    C: redis::ConnectionLike,
+{
+    assert_eq!(
+        con.ft_create(
+            index_name,
+            &CreateOptions::new(),
+            &schema! { VECTOR_FIELD_NAME => field },
+        ),
+        Ok("OK".to_string())
+    );
+    on_created(index_name);
+}
+
+/// Drive the vector field matrix shared by every algorithm. It runs these blocks in order:
+///   1. each builder modifier on its own,
+///   2. each field modifier on its own,
+///   3. the builder modifiers combined cumulatively,
+///   4. all builder modifiers plus each field modifier,
+///   5. all builder modifiers plus the field modifiers combined cumulatively.
+///
+/// `new_builder` starts a fresh builder and `build` turns a builder into a field.
+fn run_vector_matrix<C, B>(
+    con: &mut C,
+    base_name: &str,
+    new_builder: impl Fn() -> B,
+    build: impl Fn(B) -> VectorField,
+    builder_modifiers: &[BuilderModifier<B>],
+    field_modifiers: &[(&'static str, VectorFieldModifier)],
+    on_created: &mut impl FnMut(&str),
+) where
+    C: redis::ConnectionLike,
+    B: Clone,
+{
+    // 1. Each builder modifier on its own.
+    for (suffix, modifier) in builder_modifiers {
+        create_vector_index(
+            con,
+            &format!("{base_name}_builder_{suffix}"),
+            build(modifier(new_builder())),
+            on_created,
+        );
     }
 
+    // 2. Each field modifier on its own.
+    for (suffix, modifier) in field_modifiers {
+        create_vector_index(
+            con,
+            &format!("{base_name}_field_{suffix}"),
+            modifier(build(new_builder())),
+            on_created,
+        );
+    }
+
+    // 3. Builder modifiers combined cumulatively.
+    let mut combined_builder = new_builder();
+    for (suffix, modifier) in builder_modifiers {
+        combined_builder = modifier(combined_builder);
+        create_vector_index(
+            con,
+            &format!("{base_name}_builders_until_{suffix}"),
+            build(combined_builder.clone()),
+            on_created,
+        );
+    }
+
+    // 4. All builder modifiers plus each field modifier.
+    for (suffix, modifier) in field_modifiers {
+        create_vector_index(
+            con,
+            &format!("{base_name}_all_builders_with_{suffix}"),
+            modifier(build(combined_builder.clone())),
+            on_created,
+        );
+    }
+
+    // 5. All builder modifiers plus the field modifiers combined cumulatively.
+    let mut combined_field = build(combined_builder);
+    for (suffix, modifier) in field_modifiers {
+        combined_field = modifier(combined_field);
+        create_vector_index(
+            con,
+            &format!("{base_name}_all_builders_fields_until_{suffix}"),
+            combined_field.clone(),
+            on_created,
+        );
+    }
+}
+
+fn vector_types(is_valkey: bool) -> Vec<(&'static str, VectorType)> {
     // Valkey Search supports FLOAT32 only.
-    let mut vector_types = vec![("float32", VectorType::Float32)];
+    let mut types = vec![("float32", VectorType::Float32)];
     if !is_valkey {
-        vector_types.extend([
+        types.extend([
             ("float64", VectorType::Float64),
             ("bfloat16", VectorType::BFloat16),
             ("float16", VectorType::Float16),
@@ -595,83 +686,35 @@ where
             ("uint8", VectorType::UInt8),
         ]);
     }
-    for (vector_type_name, vector_type) in vector_types {
-        // For each distance metric
-        for (distance_metric_name, distance_metric) in [
-            ("l2", DistanceMetric::L2),
-            ("ip", DistanceMetric::IP),
-            ("cosine", DistanceMetric::Cosine),
-        ] {
-            let base_name = format!("idx_flat_{vector_type_name}_{distance_metric_name}");
+    types
+}
 
-            // 1. Test each builder modifier individually
-            for (builder_suffix, builder_modifier) in &builder_modifiers {
-                let index_name = format!("{base_name}_builder_{builder_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => builder_modifier(VectorField::flat(vector_type, DIM, distance_metric)).build()
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
+const DISTANCE_METRICS: [(&str, DistanceMetric); 3] = [
+    ("l2", DistanceMetric::L2),
+    ("ip", DistanceMetric::IP),
+    ("cosine", DistanceMetric::Cosine),
+];
 
-            // 2. Test each common field modifier individually
-            for (field_suffix, field_modifier) in &field_modifiers {
-                let index_name = format!("{base_name}_field_{field_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => field_modifier(VectorField::flat(vector_type, DIM, distance_metric).build())
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
+fn run_ft_create_schema_flat_vector_field<C, F>(con: &mut C, is_valkey: bool, mut on_created: F)
+where
+    C: redis::ConnectionLike,
+    F: FnMut(&str),
+{
+    let builder_modifiers: Vec<BuilderModifier<FlatVectorFieldBuilder>> =
+        vec![("block_size", Box::new(|builder| builder.block_size(1000)))];
+    let field_modifiers = vector_field_modifiers(is_valkey);
 
-            // 3. Test all builder modifiers combined progressively
-            let mut combined_builder = VectorField::flat(vector_type, DIM, distance_metric);
-            for (builder_suffix, builder_modifier) in &builder_modifiers {
-                combined_builder = builder_modifier(combined_builder);
-                let index_name = format!("{base_name}_builders_until_{builder_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => combined_builder.clone().build()
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
-
-            // 4. Test all builder modifiers + each field modifier
-            for (field_suffix, field_modifier) in &field_modifiers {
-                let index_name = format!("{base_name}_all_builders_with_{field_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => field_modifier(combined_builder.clone().build())
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
-
-            // 5. Test all builder modifiers + all field modifiers combined progressively
-            let mut combined_field = combined_builder.build();
-            for (field_suffix, field_modifier) in &field_modifiers {
-                combined_field = field_modifier(combined_field);
-                let index_name = format!("{base_name}_all_builders_fields_until_{field_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => combined_field.clone()
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
+    for (vector_type_name, vector_type) in vector_types(is_valkey) {
+        for (distance_metric_name, distance_metric) in DISTANCE_METRICS {
+            run_vector_matrix(
+                con,
+                &format!("idx_flat_{vector_type_name}_{distance_metric_name}"),
+                || VectorField::flat(vector_type, VECTOR_DIM, distance_metric),
+                |builder| builder.build(),
+                &builder_modifiers,
+                &field_modifiers,
+                &mut on_created,
+            );
         }
     }
 }
@@ -691,115 +734,31 @@ where
     C: redis::ConnectionLike,
     F: FnMut(&str),
 {
-    const DIM: u32 = 128;
-
-    type HnswVectorFieldBuilderModifier = fn(HnswVectorFieldBuilder) -> HnswVectorFieldBuilder;
-    // HNSW-specific builder modifiers (applied before .build())
     // EPSILON is Redis-only. The other options work on both servers.
-    let mut builder_modifiers: Vec<(&'static str, HnswVectorFieldBuilderModifier)> = vec![
-        ("m", |builder| builder.m(16)),
-        ("ef_construction", |builder| builder.ef_construction(200)),
-        ("ef_runtime", |builder| builder.ef_runtime(20)),
+    let mut builder_modifiers: Vec<BuilderModifier<HnswVectorFieldBuilder>> = vec![
+        ("m", Box::new(|builder| builder.m(16))),
+        (
+            "ef_construction",
+            Box::new(|builder| builder.ef_construction(200)),
+        ),
+        ("ef_runtime", Box::new(|builder| builder.ef_runtime(20))),
     ];
     if !is_valkey {
-        builder_modifiers.push(("epsilon", |builder| builder.epsilon(0.01)));
+        builder_modifiers.push(("epsilon", Box::new(|builder| builder.epsilon(0.01))));
     }
+    let field_modifiers = vector_field_modifiers(is_valkey);
 
-    // INDEXMISSING is Redis-only. Alias works on both servers.
-    let mut field_modifiers: Vec<(&'static str, VectorFieldModifier)> =
-        vec![("alias", |field| field.alias("vector_alias"))];
-    if !is_valkey {
-        field_modifiers.push(("index_missing", |field| field.index_missing(true)));
-    }
-
-    // Valkey Search supports FLOAT32 only.
-    let mut vector_types = vec![("float32", VectorType::Float32)];
-    if !is_valkey {
-        vector_types.extend([
-            ("float64", VectorType::Float64),
-            ("bfloat16", VectorType::BFloat16),
-            ("float16", VectorType::Float16),
-            ("int8", VectorType::Int8),
-            ("uint8", VectorType::UInt8),
-        ]);
-    }
-    for (vector_type_name, vector_type) in vector_types {
-        // For each distance metric
-        for (distance_metric_name, distance_metric) in [
-            ("l2", DistanceMetric::L2),
-            ("ip", DistanceMetric::IP),
-            ("cosine", DistanceMetric::Cosine),
-        ] {
-            let base_name = format!("idx_hnsw_{vector_type_name}_{distance_metric_name}");
-
-            // 1. Test each builder modifier individually
-            for (builder_suffix, builder_modifier) in &builder_modifiers {
-                let index_name = format!("{base_name}_builder_{builder_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => builder_modifier(VectorField::hnsw(vector_type, DIM, distance_metric)).build()
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
-
-            // 2. Test each common field modifier individually
-            for (field_suffix, field_modifier) in &field_modifiers {
-                let index_name = format!("{base_name}_field_{field_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => field_modifier(VectorField::hnsw(vector_type, DIM, distance_metric).build())
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
-
-            // 3. Test all builder modifiers combined progressively
-            let mut combined_builder = VectorField::hnsw(vector_type, DIM, distance_metric);
-            for (builder_suffix, builder_modifier) in &builder_modifiers {
-                combined_builder = builder_modifier(combined_builder);
-                let index_name = format!("{base_name}_builders_until_{builder_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => combined_builder.clone().build()
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
-
-            // 4. Test all builder modifiers + each field modifier
-            for (field_suffix, field_modifier) in &field_modifiers {
-                let index_name = format!("{base_name}_all_builders_with_{field_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => field_modifier(combined_builder.clone().build())
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
-
-            // 5. Test all builder modifiers + all field modifiers combined progressively
-            let mut combined_field = combined_builder.build();
-            for (field_suffix, field_modifier) in &field_modifiers {
-                combined_field = field_modifier(combined_field);
-                let index_name = format!("{base_name}_all_builders_fields_until_{field_suffix}");
-                let schema = schema! {
-                    VECTOR_FIELD_NAME => combined_field.clone()
-                };
-                assert_eq!(
-                    con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                    Ok("OK".to_string())
-                );
-                on_created(&index_name);
-            }
+    for (vector_type_name, vector_type) in vector_types(is_valkey) {
+        for (distance_metric_name, distance_metric) in DISTANCE_METRICS {
+            run_vector_matrix(
+                con,
+                &format!("idx_hnsw_{vector_type_name}_{distance_metric_name}"),
+                || VectorField::hnsw(vector_type, VECTOR_DIM, distance_metric),
+                |builder| builder.build(),
+                &builder_modifiers,
+                &field_modifiers,
+                &mut on_created,
+            );
         }
     }
 }
@@ -819,15 +778,9 @@ where
     C: redis::ConnectionLike,
     F: FnMut(&str),
 {
-    const DIM: u32 = 128;
+    // SVS-VAMANA is Redis-only.
+    let field_modifiers = vector_field_modifiers(false);
 
-    // Common field modifiers (applied after .build()) - not mutually exclusive
-    let field_modifiers: Vec<(&'static str, VectorFieldModifier)> = vec![
-        ("alias", |field| field.alias("vector_alias")),
-        ("index_missing", |field| field.index_missing(true)),
-    ];
-
-    // All compression types
     let compression_types: Vec<(&'static str, CompressionType)> = vec![
         ("lvq4", CompressionType::LVQ4),
         ("lvq8", CompressionType::LVQ8),
@@ -843,135 +796,58 @@ where
         ("float16", VamanaVectorType::Float16),
         ("float32", VamanaVectorType::Float32),
     ] {
-        // For each distance metric
-        for (distance_metric_name, distance_metric) in [
-            ("l2", DistanceMetric::L2),
-            ("ip", DistanceMetric::IP),
-            ("cosine", DistanceMetric::Cosine),
-        ] {
-            // For each compression type
+        for (distance_metric_name, distance_metric) in DISTANCE_METRICS {
             for (compression_name, compression_type) in &compression_types {
-                let base_name = format!(
-                    "idx_vamana_{vector_type_name}_{distance_metric_name}_{compression_name}"
-                );
-
-                // Build the list of builder modifiers based on compression type.
                 // training_threshold needs a compression type and reduce needs LeanVec4x8 or
                 // LeanVec8x8, so their modifiers set compression too.
                 let is_leanvec = matches!(
                     compression_type,
                     CompressionType::LeanVec4x8 | CompressionType::LeanVec8x8
                 );
-
-                type VamanaVectorFieldBuilderModifier =
-                    Box<dyn Fn(VamanaVectorFieldBuilder) -> VamanaVectorFieldBuilder>;
-                let builder_modifiers: Vec<(&'static str, VamanaVectorFieldBuilderModifier)> = {
-                    let compression = *compression_type;
-                    let mut modifiers: Vec<(&'static str, VamanaVectorFieldBuilderModifier)> = vec![
-                        (
-                            "compression",
-                            Box::new(move |builder| builder.compression(compression)),
-                        ),
-                        (
-                            "construction_window_size",
-                            Box::new(|builder| builder.construction_window_size(300)),
-                        ),
-                        (
-                            "graph_max_degree",
-                            Box::new(|builder| builder.graph_max_degree(128)),
-                        ),
-                        (
-                            "search_window_size",
-                            Box::new(|builder| builder.search_window_size(20)),
-                        ),
-                        ("epsilon", Box::new(|builder| builder.epsilon(0.02))),
-                        (
-                            "training_threshold",
-                            Box::new(move |builder| {
-                                builder.compression(compression).training_threshold(2048)
-                            }),
-                        ),
-                    ];
-
-                    if is_leanvec {
-                        modifiers.push((
-                            "reduce",
-                            Box::new(move |builder| builder.compression(compression).reduce(64)),
-                        ));
-                    }
-
-                    modifiers
-                };
-
-                // 1. Test each builder modifier individually
-                for (builder_suffix, builder_modifier) in &builder_modifiers {
-                    let index_name = format!("{base_name}_builder_{builder_suffix}");
-                    let schema = schema! {
-                        VECTOR_FIELD_NAME => builder_modifier(VectorField::vamana(vector_type, DIM, distance_metric)).build()
-                    };
-                    assert_eq!(
-                        con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                        Ok("OK".to_string())
-                    );
-                    on_created(&index_name);
+                let compression = *compression_type;
+                let mut builder_modifiers: Vec<BuilderModifier<VamanaVectorFieldBuilder>> = vec![
+                    (
+                        "compression",
+                        Box::new(move |builder| builder.compression(compression)),
+                    ),
+                    (
+                        "construction_window_size",
+                        Box::new(|builder| builder.construction_window_size(300)),
+                    ),
+                    (
+                        "graph_max_degree",
+                        Box::new(|builder| builder.graph_max_degree(128)),
+                    ),
+                    (
+                        "search_window_size",
+                        Box::new(|builder| builder.search_window_size(20)),
+                    ),
+                    ("epsilon", Box::new(|builder| builder.epsilon(0.02))),
+                    (
+                        "training_threshold",
+                        Box::new(move |builder| {
+                            builder.compression(compression).training_threshold(2048)
+                        }),
+                    ),
+                ];
+                if is_leanvec {
+                    builder_modifiers.push((
+                        "reduce",
+                        Box::new(move |builder| builder.compression(compression).reduce(64)),
+                    ));
                 }
 
-                // 2. Test each common field modifier individually
-                for (field_suffix, field_modifier) in &field_modifiers {
-                    let index_name = format!("{base_name}_field_{field_suffix}");
-                    let schema = schema! {
-                        VECTOR_FIELD_NAME => field_modifier(VectorField::vamana(vector_type, DIM, distance_metric).build())
-                    };
-                    assert_eq!(
-                        con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                        Ok("OK".to_string())
-                    );
-                    on_created(&index_name);
-                }
-
-                // 3. Test all builder modifiers combined progressively
-                let mut combined_builder = VectorField::vamana(vector_type, DIM, distance_metric);
-                for (builder_suffix, builder_modifier) in &builder_modifiers {
-                    combined_builder = builder_modifier(combined_builder);
-                    let index_name = format!("{base_name}_builders_until_{builder_suffix}");
-                    let schema = schema! {
-                        VECTOR_FIELD_NAME => combined_builder.clone().build()
-                    };
-                    assert_eq!(
-                        con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                        Ok("OK".to_string())
-                    );
-                    on_created(&index_name);
-                }
-
-                // 4. Test all builder modifiers + each field modifier
-                for (field_suffix, field_modifier) in &field_modifiers {
-                    let index_name = format!("{base_name}_all_builders_with_{field_suffix}");
-                    let schema = schema! {
-                        VECTOR_FIELD_NAME => field_modifier(combined_builder.clone().build())
-                    };
-                    assert_eq!(
-                        con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                        Ok("OK".to_string())
-                    );
-                    on_created(&index_name);
-                }
-
-                // 5. Test all builder modifiers + all field modifiers combined progressively
-                let mut combined_field = combined_builder.build();
-                for (field_suffix, field_modifier) in &field_modifiers {
-                    combined_field = field_modifier(combined_field);
-                    let index_name =
-                        format!("{base_name}_all_builders_fields_until_{field_suffix}");
-                    let schema = schema! {
-                        VECTOR_FIELD_NAME => combined_field.clone()
-                    };
-                    assert_eq!(
-                        con.ft_create(&index_name, &CreateOptions::new(), &schema),
-                        Ok("OK".to_string())
-                    );
-                    on_created(&index_name);
-                }
+                run_vector_matrix(
+                    con,
+                    &format!(
+                        "idx_vamana_{vector_type_name}_{distance_metric_name}_{compression_name}"
+                    ),
+                    || VectorField::vamana(vector_type, VECTOR_DIM, distance_metric),
+                    |builder| builder.build(),
+                    &builder_modifiers,
+                    &field_modifiers,
+                    &mut on_created,
+                );
             }
         }
     }
@@ -981,12 +857,12 @@ where
     for (name, builder) in [
         (
             "training_threshold_without_compression",
-            VectorField::vamana(VamanaVectorType::Float32, DIM, DistanceMetric::L2)
+            VectorField::vamana(VamanaVectorType::Float32, VECTOR_DIM, DistanceMetric::L2)
                 .training_threshold(2048),
         ),
         (
             "reduce_without_leanvec",
-            VectorField::vamana(VamanaVectorType::Float32, DIM, DistanceMetric::L2)
+            VectorField::vamana(VamanaVectorType::Float32, VECTOR_DIM, DistanceMetric::L2)
                 .compression(CompressionType::LVQ8)
                 .reduce(64),
         ),
