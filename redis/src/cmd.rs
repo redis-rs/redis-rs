@@ -59,7 +59,7 @@ fn arg_at<'a>(
 ///
 /// The type is intentionally opaque: it exposes a curated set of read-only accessors so that
 /// the underlying storage can evolve without breaking callers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct CmdRef<'a> {
     // The contiguous argument bytes belonging to this command.
     data: &'a [u8],
@@ -73,6 +73,83 @@ pub struct CmdRef<'a> {
     #[cfg(feature = "cache-aio")]
     cache: &'a Option<CommandCacheConfig>,
     reply_hint: Option<ReplyHint>,
+}
+
+/// Renders command arguments for `Debug`.
+///
+/// Anything that might hold credentials is not printed: printing stops at
+/// the first argument that may introduce credentials, and everything after
+/// it is replaced by a single `<redacted>`, so neither the values nor their
+/// count or length leak. This matches the redaction already applied to
+/// connection configuration and ACL rules elsewhere in the crate. Commands
+/// without credentials print in full, so the output stays useful.
+pub(crate) struct DebugCommandArgs<I>(I);
+pub(crate) fn debug_command_args<I>(args: I) -> DebugCommandArgs<I> {
+    DebugCommandArgs(args)
+}
+impl<'a, I> fmt::Debug for DebugCommandArgs<I>
+where
+    I: Iterator<Item = Arg<&'a [u8]>> + Clone,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.0.clone().count();
+        let name = match self.0.clone().next() {
+            Some(Arg::Simple(arg)) => arg,
+            _ => &[][..],
+        };
+        let second = match self.0.clone().nth(1) {
+            Some(Arg::Simple(arg)) => arg,
+            _ => &[][..],
+        };
+        let printed = if name.eq_ignore_ascii_case(b"AUTH") { 1 }
+else if name.eq_ignore_ascii_case(b"ACL") && second.eq_ignore_ascii_case(b"SETUSER") { 3 }
+else if [b"HELLO".as_slice(), b"MIGRATE", b"CONFIG", b"SENTINEL"].iter().any(|c| name.eq_ignore_ascii_case(c)) {
+self.0.clone().enumerate().skip(1).find(|(_, arg)| matches!(arg, Arg::Simple(arg) if arg.windows(4).any(|w| w.eq_ignore_ascii_case(b"AUTH") || w.eq_ignore_ascii_case(b"PASS")) || (name.eq_ignore_ascii_case(b"CONFIG") && arg.eq_ignore_ascii_case(b"USER")))).map(|(i, _)| i + 1).unwrap_or(len)
+} else { len }.min(len);
+        let mut list = f.debug_list();
+        for arg in self.0.clone().take(printed) {
+            match arg {
+                Arg::Simple(arg) => list.entry(&String::from_utf8_lossy(arg)),
+                Arg::Cursor => list.entry(&"<cursor>"),
+            };
+        }
+        if printed < len {
+            list.entry(&"<redacted>");
+        }
+        list.finish()
+    }
+}
+pub(crate) struct DebugCommands<I>(I);
+pub(crate) fn debug_commands<I>(commands: I) -> DebugCommands<I> {
+    DebugCommands(commands)
+}
+impl<'a, I> fmt::Debug for DebugCommands<I>
+where
+    I: Iterator<Item = CmdRef<'a>> + Clone,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.0
+                    .clone()
+                    .map(|command| debug_command_args(command.args_iter())),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for CmdRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug_struct = f.debug_struct("CmdRef");
+        debug_struct
+            .field("args", &debug_command_args(self.args_iter()))
+            .field("cursor", &self.cursor)
+            .field("no_response", &self.no_response)
+            .field("ignored", &self.ignored);
+        #[cfg(feature = "cache-aio")]
+        debug_struct.field("cache", &self.cache);
+        debug_struct.finish()
+    }
 }
 
 /// Rewrites a command's reply, [`Value`] to [`Value`], before [`FromRedisValue`] parses it.
@@ -317,8 +394,7 @@ impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug_struct = f.debug_struct("Cmd");
         debug_struct
-            .field("data", &String::from_utf8_lossy(&self.data).as_ref())
-            .field("args", &self.args)
+            .field("args", &debug_command_args(self.args_iter()))
             .field("cursor", &self.cursor)
             .field("no_response", &self.no_response);
 
@@ -1538,5 +1614,65 @@ mod tests {
         cmd.clear();
 
         assert!(cmd.reply_hint().is_none());
+    }
+    #[rstest::rstest]
+    // AUTH: neither the password nor the username is printed.
+    #[case::auth_password(&["AUTH", "s3cr3t"], &["AUTH", "<redacted>"])]
+    #[case::auth_username_password(&["auth", "alice", "s3cr3t"], &["auth", "<redacted>"])]
+    #[case::auth_no_password(&["AUTH"], &["AUTH"])]
+    // HELLO: AUTH may come before or after SETNAME.
+    #[case::hello_auth(&["HELLO", "3", "AUTH", "alice", "s3cr3t"], &["HELLO", "3", "AUTH", "<redacted>"])]
+    #[case::hello_setname_then_auth(&["HELLO", "3", "SETNAME", "name", "AUTH", "alice", "s3cr3t"], &["HELLO", "3", "SETNAME", "name", "AUTH", "<redacted>"])]
+    #[case::hello_auth_then_setname(&["HELLO", "3", "AUTH", "alice", "s3cr3t", "SETNAME", "name"], &["HELLO", "3", "AUTH", "<redacted>"])]
+    #[case::hello_no_auth(&["HELLO", "3", "SETNAME", "name"], &["HELLO", "3", "SETNAME", "name"])]
+    // ACL SETUSER: the username is printed, no rule is, whatever its form.
+    #[case::acl_setuser_password(&["ACL", "SETUSER", "alice", "on", ">s3cr3t", "~*"], &["ACL", "SETUSER", "alice", "<redacted>"])]
+    #[case::acl_setuser_all_rule_forms(&["ACL", "SETUSER", "alice", "reset", "#s3cr3t", "<s3cr3t", "!s3cr3t", "&chan", "+@all"], &["ACL", "SETUSER", "alice", "<redacted>"])]
+    #[case::acl_setuser_no_rules(&["ACL", "SETUSER", "alice"], &["ACL", "SETUSER", "alice"])]
+    #[case::acl_getuser(&["ACL", "GETUSER", "alice"], &["ACL", "GETUSER", "alice"])]
+    // CONFIG SET: every credential parameter, in any position, and a user
+    // definition, which embeds password rules.
+    #[case::config_requirepass(&["CONFIG", "SET", "requirepass", "s3cr3t"], &["CONFIG", "SET", "requirepass", "<redacted>"])]
+    #[case::config_masterauth_after_others(&["CONFIG", "SET", "maxclients", "9", "masterauth", "s3cr3t", "timeout", "0"], &["CONFIG", "SET", "maxclients", "9", "masterauth", "<redacted>"])]
+    #[case::config_tls_key_file_pass(&["CONFIG", "SET", "tls-key-file-pass", "s3cr3t"], &["CONFIG", "SET", "tls-key-file-pass", "<redacted>"])]
+    #[case::config_tls_client_key_file_pass(&["CONFIG", "SET", "tls-client-key-file-pass", "s3cr3t"], &["CONFIG", "SET", "tls-client-key-file-pass", "<redacted>"])]
+    #[case::config_user_definition(&["CONFIG", "SET", "user", "alice on >s3cr3t ~*"], &["CONFIG", "SET", "user", "<redacted>"])]
+    #[case::config_set_no_credentials(&["CONFIG", "SET", "maxclients", "9"], &["CONFIG", "SET", "maxclients", "9"])]
+    #[case::config_get_requirepass(&["CONFIG", "GET", "requirepass"], &["CONFIG", "GET", "requirepass"])]
+    // MIGRATE: AUTH and AUTH2, with options on either side.
+    #[case::migrate_auth(&["MIGRATE", "host", "6379", "key", "0", "1000", "AUTH", "s3cr3t"], &["MIGRATE", "host", "6379", "key", "0", "1000", "AUTH", "<redacted>"])]
+    #[case::migrate_auth2(&["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "AUTH2", "alice", "s3cr3t", "REPLACE"], &["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "AUTH2", "<redacted>"])]
+    #[case::migrate_no_auth(&["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "REPLACE"], &["MIGRATE", "host", "6379", "key", "0", "1000", "COPY", "REPLACE"])]
+    // SENTINEL SET: auth-user and auth-pass, in any position.
+    #[case::sentinel_auth_pass(&["SENTINEL", "SET", "master", "auth-pass", "s3cr3t"], &["SENTINEL", "SET", "master", "auth-pass", "<redacted>"])]
+    #[case::sentinel_auth_user_and_pass(&["SENTINEL", "SET", "master", "down-after-milliseconds", "1000", "auth-user", "alice", "auth-pass", "s3cr3t"], &["SENTINEL", "SET", "master", "down-after-milliseconds", "1000", "auth-user", "<redacted>"])]
+    #[case::sentinel_no_credentials(&["SENTINEL", "SET", "master", "down-after-milliseconds", "1000"], &["SENTINEL", "SET", "master", "down-after-milliseconds", "1000"])]
+    // Commands without credentials print in full, even when a key or a
+    // value happens to read like a credential keyword.
+    #[case::get(&["GET", "mykey"], &["GET", "mykey"])]
+    #[case::set_auth_pass_keys(&["SET", "auth", "pass"], &["SET", "auth", "pass"])]
+    #[case::empty(&[], &[])]
+    fn test_debug_redacts_credentials(#[case] args: &[&str], #[case] printed: &[&str]) {
+        let mut command = Cmd::new();
+        command.arg(args);
+        // The command is not first in the pipeline, so its CmdRef offsets
+        // do not start at zero.
+        let mut pipeline = crate::pipe();
+        pipeline.cmd("GET").arg("key").add_command(command.clone());
+        let cmd_ref = pipeline.cmd_iter().nth(1).unwrap();
+
+        let expected = format!("args: {printed:?}");
+        for debug in [
+            format!("{command:?}"),
+            format!("{cmd_ref:?}"),
+            format!("{pipeline:?}"),
+        ] {
+            assert!(!debug.contains("s3cr3t"), "{debug}");
+            if debug.starts_with("Pipeline") {
+                assert!(debug.contains(&format!("{printed:?}")), "{debug}");
+            } else {
+                assert!(debug.contains(&expected), "{debug}");
+            }
+        }
     }
 }

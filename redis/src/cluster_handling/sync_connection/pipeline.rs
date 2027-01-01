@@ -1,7 +1,9 @@
+use std::fmt;
+
 use super::ClusterConnection;
 use crate::RedisError;
 use crate::cluster_handling::routing::Routable;
-use crate::cmd::{Arg, Cmd, CmdRef};
+use crate::cmd::{Arg, Cmd, CmdRef, debug_commands};
 use crate::errors::ErrorKind;
 use crate::pipeline::CommandRecord;
 use crate::types::{FromRedisValue, RedisResult, ToRedisArgs, Value, from_redis_value};
@@ -12,7 +14,7 @@ pub(crate) const UNROUTABLE_ERROR: (ErrorKind, &str) = (
 );
 
 /// Represents a Redis Cluster command pipeline.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClusterPipeline {
     data: Vec<u8>,
     args: Vec<Arg<usize>>,
@@ -42,6 +44,15 @@ pub struct ClusterPipeline {
 /// SINTERSTORE, SLAVEOF, SLOWLOG GET, SLOWLOG LEN, SLOWLOG RESET, SMOVE, SORT, SUNION, SUNIONSTORE
 /// TIME
 /// ```
+impl fmt::Debug for ClusterPipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterPipeline")
+            .field("commands", &debug_commands(self.cmd_iter()))
+            .field("ignore_errors", &self.ignore_errors)
+            .finish()
+    }
+}
+
 impl ClusterPipeline {
     /// Create an empty pipeline.
     ///
@@ -115,28 +126,38 @@ implement_pipeline_commands!(ClusterPipeline);
 
 #[cfg(test)]
 mod tests {
-    use crate::{Cmd, cluster_handling::routing::Routable, cmd};
-
-    fn is_illegal(cmd: &Cmd) -> bool {
-        cmd.command()
-            .is_some_and(|command| command.is_illegal_in_pipeline())
-    }
-
+    use super::ClusterPipeline;
     #[test]
-    fn illegal_commands_are_detected() {
-        assert!(is_illegal(&Cmd::mget(&["a", "b"])));
-        assert!(is_illegal(cmd("mget").arg("a")));
-        assert!(is_illegal(&Cmd::client_getname()));
-        assert!(is_illegal(cmd("CLIENT").arg("GETNAME")));
-        assert!(is_illegal(cmd("script").arg("kill")));
-    }
+    fn test_debug_redacts_credentials() {
+        let mut pipeline = ClusterPipeline::new();
+        pipeline.cmd("AUTH").arg("alice").arg("s3cr3t");
+        pipeline.cmd("PING");
+        let debug = format!("{pipeline:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("s3cr3t") && !debug.contains("alice"));
+        use crate::{Cmd, cluster_handling::routing::Routable, cmd};
 
-    #[test]
-    fn legal_commands_are_allowed() {
-        assert!(!is_illegal(&Cmd::get("a")));
-        assert!(!is_illegal(cmd("get").arg("a")));
-        assert!(!is_illegal(cmd("NOT-A-COMMAND").arg("a")));
-        assert!(!is_illegal(cmd("CLIENT").arg("NOT-A-COMMAND")));
-        assert!(!is_illegal(&Cmd::new()));
+        fn is_illegal(cmd: &Cmd) -> bool {
+            cmd.command()
+                .is_some_and(|command| command.is_illegal_in_pipeline())
+        }
+
+        #[test]
+        fn illegal_commands_are_detected() {
+            assert!(is_illegal(&Cmd::mget(&["a", "b"])));
+            assert!(is_illegal(cmd("mget").arg("a")));
+            assert!(is_illegal(&Cmd::client_getname()));
+            assert!(is_illegal(cmd("CLIENT").arg("GETNAME")));
+            assert!(is_illegal(cmd("script").arg("kill")));
+        }
+
+        #[test]
+        fn legal_commands_are_allowed() {
+            assert!(!is_illegal(&Cmd::get("a")));
+            assert!(!is_illegal(cmd("get").arg("a")));
+            assert!(!is_illegal(cmd("NOT-A-COMMAND").arg("a")));
+            assert!(!is_illegal(cmd("CLIENT").arg("NOT-A-COMMAND")));
+            assert!(!is_illegal(&Cmd::new()));
+        }
     }
 }

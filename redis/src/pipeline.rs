@@ -2,7 +2,7 @@
 
 #[cfg(feature = "cache-aio")]
 use crate::cmd::CommandCacheConfig;
-use crate::cmd::{Arg, Cmd, CmdRef, ReplyHint, args_len, write_command};
+use crate::cmd::{Arg, Cmd, CmdRef, ReplyHint, args_len, debug_commands, write_command};
 use crate::connection::ConnectionLike;
 use crate::errors::ErrorKind;
 use crate::types::{FromRedisValue, RedisResult, ToRedisArgs, Value, from_redis_value};
@@ -27,7 +27,7 @@ pub(crate) struct CommandRecord {
 }
 
 /// Represents a redis command pipeline.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Pipeline {
     pub(crate) data: Vec<u8>,
     pub(crate) args: Vec<Arg<usize>>,
@@ -38,6 +38,22 @@ pub struct Pipeline {
     /// will confirm it. See [`ExpectedConfirmations`].
     #[cfg(feature = "aio")]
     pub(crate) subscription_confirmations: Option<ExpectedConfirmations>,
+}
+
+impl std::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug_struct = f.debug_struct("Pipeline");
+        debug_struct
+            .field("commands", &debug_commands(self.cmd_iter()))
+            .field("transaction_mode", &self.transaction_mode)
+            .field("ignore_errors", &self.ignore_errors);
+        #[cfg(feature = "aio")]
+        debug_struct.field(
+            "subscription_confirmations",
+            &self.subscription_confirmations,
+        );
+        debug_struct.finish()
+    }
 }
 
 /// How many confirmation messages the server sends for a pub/sub subscription command.
@@ -420,7 +436,7 @@ macro_rules! implement_pipeline_commands {
             }
 
             /// Returns an iterator over all the commands currently in this pipeline
-            pub fn cmd_iter(&self) -> impl Iterator<Item = CmdRef<'_>> {
+            pub fn cmd_iter(&self) -> impl Iterator<Item = CmdRef<'_>> + Clone {
                 (0..self.commands.len()).map(move |idx| self.command_ref(idx))
             }
 
