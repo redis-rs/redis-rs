@@ -317,9 +317,18 @@ impl aio::ConnectionLike for MockConnection {
     fn req_packed_commands<'a>(
         &'a mut self,
         pipeline: &'a redis::Pipeline,
-        _offset: usize,
+        offset: usize,
         _count: usize,
     ) -> RedisFuture<'a, Vec<Value>> {
+        let asking = redis::cmd("ASKING");
+        if offset > 0
+            && pipeline
+                .get_packed_pipeline()
+                .starts_with(&asking.get_packed_command())
+            && let Err(err) = self.execute_cmd(&asking)
+        {
+            return Box::pin(future::ready(Err(err)));
+        }
         Box::pin(future::ready(
             pipeline
                 .cmd_iter()

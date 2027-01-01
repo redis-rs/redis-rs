@@ -34,6 +34,7 @@ pub struct Pipeline {
     pub(crate) commands: Vec<CommandRecord>,
     pub(crate) transaction_mode: bool,
     pub(crate) ignore_errors: bool,
+    pub(crate) asking_prefix: bool,
     /// Set for a pipeline that holds a single subscription command, to describe how the server
     /// will confirm it. See [`ExpectedConfirmations`].
     #[cfg(feature = "aio")]
@@ -98,6 +99,7 @@ impl Pipeline {
             commands: Vec::new(),
             transaction_mode: false,
             ignore_errors: false,
+            asking_prefix: false,
             #[cfg(feature = "aio")]
             subscription_confirmations: None,
         }
@@ -318,8 +320,9 @@ fn encode_pipeline(pipe: &Pipeline, atomic: bool) -> Vec<u8> {
     rv
 }
 
-// Pre-encoded RESP frames for the transaction wrapper. These are constant, so there's no need
+// Pre-encoded RESP frames for pipeline wrappers. These are constant, so there's no need
 // to build (and allocate) `Cmd`s just to encode them.
+const PACKED_ASKING: &[u8] = b"*1\r\n$6\r\nASKING\r\n";
 const PACKED_MULTI: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
 const PACKED_EXEC: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
 
@@ -357,13 +360,21 @@ fn write_pipeline(rv: &mut Vec<u8>, pipe: &Pipeline, atomic: bool) {
         }
     };
 
+    let prefix_len = usize::from(pipe.asking_prefix) * PACKED_ASKING.len();
+    let wrapper_len = if atomic {
+        PACKED_MULTI.len() + PACKED_EXEC.len()
+    } else {
+        0
+    };
+    rv.reserve(prefix_len + wrapper_len + cmds_len);
+    if pipe.asking_prefix {
+        rv.extend_from_slice(PACKED_ASKING);
+    }
     if atomic {
-        rv.reserve(PACKED_MULTI.len() + PACKED_EXEC.len() + cmds_len);
         rv.extend_from_slice(PACKED_MULTI);
         write_commands(rv);
         rv.extend_from_slice(PACKED_EXEC);
     } else {
-        rv.reserve(cmds_len);
         write_commands(rv);
     }
 }
