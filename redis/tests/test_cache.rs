@@ -8,6 +8,7 @@ use redis::cluster_routing::*;
 use redis::{AsyncCommands, RedisError, caching::CacheConfig};
 #[cfg(feature = "json")]
 use redis_test::server::Module;
+use redis_test::server::use_protocol;
 use redis_test::{REDIS_CE_7_2, TestContext, TestContextBuilder, run_test_if_version_supported};
 #[cfg(feature = "json")]
 use serde_json::json;
@@ -38,10 +39,10 @@ macro_rules! assert_invalidate {
 // Basic testing should work with both CacheMode::All and CacheMode::OptIn if commands has called cache()
 #[async_test]
 async fn test_cache_basic(test_with_optin: bool) {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let cache_config = if test_with_optin {
         CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn)
@@ -96,10 +97,10 @@ async fn test_cache_basic(test_with_optin: bool) {
 
 #[async_test]
 async fn test_cache_mget() {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     // Caching must work with both MGET and GET
@@ -152,10 +153,10 @@ async fn test_cache_mget() {
 #[cfg(feature = "json")]
 #[async_test]
 async fn test_module_json_cache_get_mget() {
-    let ctx = TestContextBuilder::new().module(Module::Json).build();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContextBuilder::new().module(Module::Json).build();
 
     let cache_config = CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn);
     let mut con = ctx
@@ -222,10 +223,10 @@ async fn test_module_json_cache_get_mget() {
 #[cfg(feature = "json")]
 #[async_test]
 async fn test_module_json_cache_get_mget_different_paths() {
-    let ctx = TestContextBuilder::new().module(Module::Json).build();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContextBuilder::new().module(Module::Json).build();
 
     let cache_config = CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn);
     let mut con = ctx
@@ -335,10 +336,10 @@ async fn test_module_json_cache_get_mget_different_paths() {
 
 #[async_test]
 async fn test_cache_is_not_target_type_dependent() {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     let _: () = con.set("KEY", "77").await.unwrap();
@@ -354,10 +355,10 @@ async fn test_cache_is_not_target_type_dependent() {
 
 #[async_test]
 async fn test_cache_with_pipeline(atomic: bool) {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     // Test cache for both atomic and non-atomic Pipeline and mix MGET,GET,ignore in the pipeline.
@@ -402,10 +403,10 @@ async fn test_cache_with_pipeline(atomic: bool) {
 #[async_test]
 async fn test_cache_basic_partial_opt_in() {
     // In OptIn mode cache must not be utilized without explicit per command configuration.
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let cache_config = CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn);
     let mut con = ctx
@@ -468,10 +469,10 @@ async fn test_cache_basic_partial_opt_in() {
 #[async_test]
 async fn test_cache_pipeline_partial_opt_in(atomic: bool) {
     // In OptIn mode cache must not be utilized without explicit per command configuration.
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let cache_config = CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn);
     let mut con = ctx
@@ -523,10 +524,10 @@ async fn test_cache_pipeline_partial_opt_in(atomic: bool) {
 
 #[async_test]
 async fn test_cache_different_commands(test_with_opt_in: bool) {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let cache_config = if test_with_opt_in {
         CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn)
@@ -586,10 +587,10 @@ async fn test_cache_different_commands(test_with_opt_in: bool) {
 
 #[async_test]
 async fn test_cache_keeps_argument_boundaries() {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     let _: () = get_pipe(true)
@@ -693,10 +694,10 @@ async fn test_cache_keeps_argument_boundaries() {
 
 #[async_test]
 async fn test_cache_ignores_reply_invalidated_while_in_flight(atomic: bool) {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     let _: () = con.set("key_1", 1).await.unwrap();
@@ -724,10 +725,10 @@ async fn test_cache_ignores_reply_invalidated_while_in_flight(atomic: bool) {
 #[cfg(feature = "connection-manager")]
 #[async_test]
 async fn test_connection_manager_maintains_statistics_after_crashes(test_with_optin: bool) {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let cache_config = if test_with_optin {
         CacheConfig::new().set_mode(redis::caching::CacheMode::OptIn)
@@ -785,12 +786,12 @@ async fn test_connection_manager_maintains_statistics_after_crashes(test_with_op
 #[cfg(feature = "cluster-async")]
 #[async_test]
 async fn test_cache_async_cluster_reconnect_all_nodes() {
+    if !use_protocol().supports_resp3() {
+        return;
+    }
     let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
         builder.cache_config(CacheConfig::default())
     });
-    if !ctx.protocol.supports_resp3() {
-        return;
-    }
 
     let mut con = ctx.async_connection().await;
     let val: Option<String> = redis::cmd("GET")
@@ -848,12 +849,12 @@ async fn test_cache_async_cluster_reconnect_all_nodes() {
 #[cfg(feature = "cluster-async")]
 #[async_test]
 async fn test_cache_async_cluster_mget() {
+    if !use_protocol().supports_resp3() {
+        return;
+    }
     let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
         builder.cache_config(CacheConfig::default())
     });
-    if !ctx.protocol.supports_resp3() {
-        return;
-    }
 
     let mut con = ctx.async_connection().await;
 
@@ -907,12 +908,12 @@ fn get_pipe(atomic: bool) -> redis::Pipeline {
 #[cfg(feature = "cluster-async")]
 #[async_test]
 async fn test_cache_async_cluster_slot_change(migrate: bool) {
+    if !use_protocol().supports_resp3() {
+        return;
+    }
     let ctx = TestClusterContext::new_with_cluster_client_builder(|builder| {
         builder.cache_config(CacheConfig::default())
     });
-    if !ctx.protocol.supports_resp3() {
-        return;
-    }
     // When not `migrate`, this test relies on Redis commit 8945067 which was included beginning
     // with Redis 7.2
     if !migrate {
@@ -1098,10 +1099,10 @@ fn get_cmd(name: &str, enable_opt_in: bool) -> redis::Cmd {
 
 #[async_test]
 async fn test_readonly_commands_with_patterns_are_not_cached() {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx
         .async_connection_with_cache_config(CacheConfig::new())
@@ -1117,10 +1118,10 @@ async fn test_readonly_commands_with_patterns_are_not_cached() {
 
 #[async_test]
 async fn test_bitcount_is_handled_correctly() {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx
         .async_connection_with_cache_config(CacheConfig::new())
@@ -1171,10 +1172,10 @@ async fn test_bitcount_is_handled_correctly() {
 
 #[async_test]
 async fn test_that_a_pipeline_with_all_commands_cached_does_not_hang() {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
     let mut con = ctx
         .async_connection_with_cache_config(CacheConfig::new())
         .await
@@ -1192,10 +1193,10 @@ async fn test_that_a_pipeline_with_all_commands_cached_does_not_hang() {
 
 #[async_test]
 async fn test_cache_invalidates_every_changed_key() {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     let mut other_con = ctx.async_connection().await.unwrap();
@@ -1228,10 +1229,10 @@ async fn test_cache_invalidates_every_changed_key() {
 // must not be cached once it arrives.
 #[async_test]
 async fn test_cache_reply_in_flight_during_flush_is_not_cached(flush_all: bool) {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     let mut other_con = ctx.async_connection().await.unwrap();
@@ -1260,10 +1261,10 @@ async fn test_cache_reply_in_flight_during_flush_is_not_cached(flush_all: bool) 
 
 #[async_test]
 async fn test_cache_is_cleared_on_flush(flush_all: bool) {
-    let ctx = TestContext::default();
-    if !ctx.protocol.supports_resp3() {
+    if !use_protocol().supports_resp3() {
         return;
     }
+    let ctx = TestContext::default();
 
     let mut con = ctx.async_connection_with_cache().await.unwrap();
     let mut other_con = ctx.async_connection().await.unwrap();
