@@ -1450,6 +1450,25 @@ mod types {
             assert_eq!(x, vec![1, 2, 3]);
         }
         {
+            // An attribute wrapping the whole reply is unwrapped, like it
+            // already is for scalar, map, set, tuple and Option conversions.
+            let bytes: &[u8] = b"|1\r\n+ttl\r\n:3600\r\n*2\r\n:1\r\n:2\r\n";
+            let val = parse_redis_value(bytes).unwrap();
+            let x: Vec<i32> = redis::FromRedisValue::from_redis_value_ref(&val).unwrap();
+            assert_eq!(x, vec![1, 2]);
+            let x: Vec<i32> = redis::FromRedisValue::from_redis_value(val).unwrap();
+            assert_eq!(x, vec![1, 2]);
+
+            #[cfg(feature = "num-bigint")]
+            {
+                let bytes: &[u8] = b"|1\r\n+ttl\r\n:3600\r\n:42\r\n";
+                let val = parse_redis_value(bytes).unwrap();
+                let x: num_bigint::BigInt =
+                    redis::FromRedisValue::from_redis_value_ref(&val).unwrap();
+                assert_eq!(x, num_bigint::BigInt::from(42));
+            }
+        }
+        {
             // The case user wants raw value from server
             let x: Value = FromRedisValue::from_redis_value_ref(&val).unwrap();
             assert_eq!(

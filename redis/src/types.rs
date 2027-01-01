@@ -2168,7 +2168,7 @@ from_redis_value_for_int!(usize);
 ))]
 macro_rules! from_redis_value_for_bignum_internal {
     ($t:ty, $v:expr) => {{
-        let v = $v;
+        let v = get_inner_value($v);
         match *v {
             Value::Int(val) => <$t>::try_from(val).map_err(|_| {
                 crate::errors::invalid_type_error_inner!(v, "Could not convert from integer.")
@@ -2341,6 +2341,7 @@ macro_rules! from_vec_from_redis_value {
     (<$T:ident> $Type:ty; $convert:expr) => {
         impl<$T: FromRedisValue> FromRedisValue for $Type {
             fn from_redis_value_ref(v: &Value) -> Result<$Type, ParsingError> {
+                let v = get_inner_value(v);
                 match v {
                     // All binary data except u8 will try to parse into a single element vector.
                     // u8 has its own implementation of from_byte_slice.
@@ -2372,6 +2373,7 @@ macro_rules! from_vec_from_redis_value {
                 }
             }
             fn from_redis_value(v: Value) -> Result<$Type, ParsingError> {
+                let v = get_owned_inner_value(v);
                 match v {
                     // Binary data is parsed into a single-element vector, except
                     // for the element type `u8`, which directly consumes the entire
@@ -2802,6 +2804,7 @@ impl FromRedisValue for bytes::Bytes {
 #[cfg(feature = "uuid")]
 impl FromRedisValue for uuid::Uuid {
     fn from_redis_value_ref(v: &Value) -> Result<Self, ParsingError> {
+        let v = get_inner_value(v);
         match *v {
             Value::BulkString(ref bytes) => Ok(Self::from_slice(bytes)?),
             _ => crate::errors::invalid_type_error!(v, "Response type not uuid compatible."),
