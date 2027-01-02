@@ -440,15 +440,6 @@ pub struct HotkeysResponse {
     pub net_bytes_all_commands_selected_slots: Option<u64>,
 }
 
-/// Helper to strip surrounding quotes from a string if present
-fn strip_quotes(s: String) -> String {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s
-    }
-}
-
 /// Helper function to parse a key-value pair array into HotKeyEntry vec
 fn parse_hotkey_entries(arr: &[Value]) -> Result<Vec<HotKeyEntry>, ParsingError> {
     use crate::types::from_redis_value_ref;
@@ -458,8 +449,6 @@ fn parse_hotkey_entries(arr: &[Value]) -> Result<Vec<HotKeyEntry>, ParsingError>
     let mut iter = arr.iter();
     while let Some(key_val) = iter.next() {
         let key: String = from_redis_value_ref(key_val)?;
-        // Strip surrounding quotes if present (Redis returns quoted keys)
-        let key = strip_quotes(key);
         let value: u64 = iter
             .next()
             .ok_or_else(|| ParsingError::from("Expected value after key in hotkey entry"))
@@ -526,8 +515,6 @@ impl FromRedisValue for HotkeysResponse {
                 let mut iter = arr.into_iter();
                 while let Some(key) = iter.next() {
                     let key_str: String = from_redis_value(key)?;
-                    // Strip surrounding quotes if present (Redis returns quoted keys)
-                    let key_str = strip_quotes(key_str);
                     if let Some(val) = iter.next() {
                         map.insert(key_str, val);
                     }
@@ -539,7 +526,6 @@ impl FromRedisValue for HotkeysResponse {
                 let mut map = HashMap::new();
                 for (k, v) in pairs {
                     let key_str: String = from_redis_value(k)?;
-                    let key_str = strip_quotes(key_str);
                     map.insert(key_str, v);
                 }
                 map
@@ -971,6 +957,39 @@ mod tests {
         assert_eq!(net_keys[0].value, 4096);
         assert_eq!(net_keys[1].key, "smallkey");
         assert_eq!(net_keys[1].value, 256);
+    }
+
+    #[test]
+    fn test_hotkeys_response_keeps_quotes_in_key_names() {
+        use crate::Value;
+
+        // A key name can start and end with a double quote, and `"user:1"` and `user:1` are
+        // different keys.
+        let response = Value::Array(vec![
+            Value::BulkString(b"by-net-bytes".to_vec()),
+            Value::Array(vec![
+                Value::BulkString(b"\"user:1\"".to_vec()),
+                Value::Int(4096),
+                Value::BulkString(b"user:1".to_vec()),
+                Value::Int(256),
+            ]),
+        ]);
+
+        let result = HotkeysResponse::from_redis_value(response).unwrap();
+
+        assert_eq!(
+            result.by_net_bytes.unwrap(),
+            vec![
+                HotKeyEntry {
+                    key: "\"user:1\"".to_string(),
+                    value: 4096,
+                },
+                HotKeyEntry {
+                    key: "user:1".to_string(),
+                    value: 256,
+                },
+            ]
+        );
     }
 
     #[test]

@@ -228,6 +228,34 @@ mod hotkeys {
     #[rstest]
     #[case(ProtocolVersion::RESP2)]
     #[case(ProtocolVersion::RESP3)]
+    fn test_hotkeys_reports_quoted_key_names_as_they_are(#[case] protocol: ProtocolVersion) {
+        // `HOTKEYS` is only supported in Redis 8.6+ (but not Valkey<=9.1)
+        let ctx = run_test_if_version_supported!(REDIS_CE_8_6);
+        let mut con = setup_connection_with_protocol(&ctx, protocol);
+
+        println!(
+            "Starting test_hotkeys_reports_quoted_key_names_as_they_are - Protocol: {protocol:?}"
+        );
+
+        con.hotkeys_start(HotkeysOptions::new_with_net()).unwrap();
+        // The quotes are part of the first key's name, so these are two keys.
+        let _: () = con.set("\"quoted_key\"", "value").unwrap();
+        let _: () = con.set("quoted_key", "value").unwrap();
+
+        let result = con.hotkeys_get().unwrap().unwrap();
+        let mut keys: Vec<String> = result
+            .by_net_bytes
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["\"quoted_key\"", "quoted_key"]);
+    }
+
+    #[rstest]
+    #[case(ProtocolVersion::RESP2)]
+    #[case(ProtocolVersion::RESP3)]
     fn test_hotkeys_start_with_slots_on_standalone_errors(#[case] protocol: ProtocolVersion) {
         // `HOTKEYS` is only supported in Redis 8.6+ (but not Valkey<=9.1)
         let ctx = run_test_if_version_supported!(REDIS_CE_8_6);
