@@ -546,24 +546,23 @@ where
     }
 
     fn create_new_slots(&self) -> RedisResult<SlotMap> {
-        let mut connections = self.connections.borrow_mut();
-        let mut new_slots = None;
+        let mut new_slots = Err(RedisError::from((
+            ErrorKind::Client,
+            "Slot refresh error. didn't get any slots from server",
+        )));
 
-        for (addr, conn) in connections.iter_mut() {
-            let value = conn.req_command(&slot_cmd())?;
-            if let Ok(slots_data) = parse_slots(value, addr.host()) {
-                new_slots = Some(SlotMap::from_slots(slots_data));
+        // If a node fails or replies with an error, the next one might still return the slots.
+        for (addr, conn) in self.connections.borrow_mut().iter_mut() {
+            new_slots = conn
+                .req_command(&slot_cmd())
+                .and_then(Value::extract_error)
+                .and_then(|value| parse_slots(value, addr.host()));
+            if new_slots.is_ok() {
                 break;
             }
         }
 
-        match new_slots {
-            Some(new_slots) => Ok(new_slots),
-            None => Err(RedisError::from((
-                ErrorKind::Client,
-                "Slot refresh error. didn't get any slots from server",
-            ))),
-        }
+        new_slots.map(SlotMap::from_slots)
     }
 
     fn connect(&self, node: &NodeAddress) -> RedisResult<C> {
