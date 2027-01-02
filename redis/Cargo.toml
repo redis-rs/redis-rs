@@ -194,7 +194,7 @@ tokio = { workspace = true, features = ["macros", "io-util"] }
 tempfile = "3.27.0"
 anyhow = "1"
 redis-test = { path = "../redis-test" }
-rstest = "0.26"
+rstest = "0.29"
 rand = "0.10"
 rustls = { version = "0.23", features = ["ring"] }
 test-macros = { path = "../test-macros" }
