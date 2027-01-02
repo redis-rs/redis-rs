@@ -61,6 +61,14 @@ impl ServerErrorKind {
         }
     }
 
+    /// Whether the slot of the command moved, or can't be served right now.
+    pub(crate) fn is_cluster_error(self) -> bool {
+        matches!(
+            self,
+            Self::Moved | Self::Ask | Self::TryAgain | Self::ClusterDown
+        )
+    }
+
     pub(crate) fn retry_method(self) -> RetryMethod {
         match self {
             Self::Moved => RetryMethod::MovedRedirect,

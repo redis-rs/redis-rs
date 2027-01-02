@@ -1054,12 +1054,24 @@ where
         // Given that there are commands that need to be retried, it means something in the cluster
         // topology changed. Execute each command separately to take advantage of the existing
         // retry logic that handles these cases.
+        let mut first_err = None;
         for retry_idx in to_retry {
             let cmd = &cmds[retry_idx];
             let routing = RoutingInfo::for_routable(cmd);
-            results[retry_idx] = self.request(Input::Cmd(cmd), routing)?.into();
+            match self.request(Input::Cmd(cmd), routing) {
+                Ok(output) => results[retry_idx] = output.into(),
+                // The other commands are still retried, so the first error that can't be a result
+                // is only returned at the end.
+                Err(err) => match ServerError::try_from(err) {
+                    Ok(err) => results[retry_idx] = Value::ServerError(err),
+                    Err(err) => first_err = first_err.or(Some(err)),
+                },
+            }
         }
-        Ok(results)
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(results),
+        }
     }
 
     // Build up a pipeline per node, then send it
@@ -1124,8 +1136,14 @@ where
                     break;
                 }
                 match conn.recv_response() {
+                    // `requires_action` would also match errors like `LOADING`. Their sleeps add up
+                    // here, because the commands are retried one after the other.
+                    Ok(Value::ServerError(err))
+                        if err.kind().is_some_and(|kind| kind.is_cluster_error()) =>
+                    {
+                        to_retry.push(*cmd_idx);
+                    }
                     Ok(item) => results[*cmd_idx] = item,
-                    Err(err) if err.is_cluster_error() => to_retry.push(*cmd_idx),
                     Err(err) => first_err = first_err.or(Some(err)),
                 }
             }
