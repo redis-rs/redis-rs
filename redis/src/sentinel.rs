@@ -141,6 +141,10 @@ use crate::aio::MultiplexedConnection;
 use crate::client::AsyncConnectionConfig;
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 use crate::tls::retrieve_tls_certificates;
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+use crate::tls::validate_addr_tls_params;
+#[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+use crate::tls::validate_certificates;
 use crate::{
     Client, Cmd, Connection, ConnectionAddr, ErrorKind, FromRedisValue, IntoConnectionInfo,
     ProtocolVersion, RedisConnectionInfo, RedisError, Role, TlsMode, cmd,
@@ -236,7 +240,10 @@ impl SentinelNodeConnectionInfo {
                 host: ip,
                 port,
                 insecure: true,
+                #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
                 tls_params: None,
+                #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+                tls_params: certs.as_ref().map(retrieve_tls_certificates).transpose()?,
             },
         };
 
@@ -1586,6 +1593,13 @@ impl SentinelClientBuilder {
                 "Certificates cannot be set for the Redis nodes without a TLS mode.",
             )));
         }
+        #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+        if let (Some(certs), Some(mode)) = (
+            &self.client_to_redis_params.certificates,
+            self.client_to_redis_params.tls_mode,
+        ) {
+            validate_certificates(certs, mode)?;
+        }
 
         let mut client_to_redis_connection_info = RedisConnectionInfo::default();
 
@@ -1629,28 +1643,17 @@ impl SentinelClientBuilder {
                     }
                 }
                 ConnectionAddr::TcpTls {
-                    host: _,
-                    port: _,
                     insecure,
                     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     tls_params,
-                    #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
-                        tls_params: _,
+                    ..
                 } => {
                     if let Some(tls_mode) = self.client_to_sentinel_params.tls_mode {
-                        match tls_mode {
-                            TlsMode::Secure => {
-                                *insecure = false;
-                            }
-                            TlsMode::Insecure => {
-                                *insecure = true;
-                            }
-                        }
+                        *insecure = tls_mode == TlsMode::Insecure;
                     }
                     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
                     if let Some(certs) = &self.client_to_sentinel_params.certificates {
-                        let new_tls_params = retrieve_tls_certificates(certs)?;
-                        *tls_params = Some(new_tls_params);
+                        *tls_params = Some(retrieve_tls_certificates(certs)?);
                     }
                 }
                 ConnectionAddr::Unix(_) => {
@@ -1669,6 +1672,8 @@ impl SentinelClientBuilder {
                     }
                 }
             }
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+            validate_addr_tls_params(sentinel)?;
         }
 
         let mut client_to_sentinel_redis_connection_info = RedisConnectionInfo::default();
@@ -1741,6 +1746,9 @@ impl SentinelClientBuilder {
 
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     /// Set certificates for the connection to redis
+    ///
+    /// With a `root_cert` and [`TlsMode::Insecure`], [`Self::build`] returns
+    /// [`InvalidClientConfig`](ErrorKind::InvalidClientConfig).
     pub fn set_client_to_redis_certificates(mut self, certificates: TlsCertificates) -> Self {
         self.client_to_redis_params.certificates = Some(certificates);
         self
@@ -1752,7 +1760,11 @@ impl SentinelClientBuilder {
         self
     }
 
-    /// Set tls mode for the connection to the sentinels
+    /// Set the TLS mode for the connection to the sentinels, overriding their addresses.
+    ///
+    /// With [`TlsMode::Insecure`], [`Self::build`] returns
+    /// [`InvalidClientConfig`](ErrorKind::InvalidClientConfig) if any sentinel connection
+    /// has a root certificate.
     pub fn set_client_to_sentinel_tls_mode(mut self, tls_mode: TlsMode) -> Self {
         self.client_to_sentinel_params.tls_mode = Some(tls_mode);
         self
@@ -1784,8 +1796,155 @@ impl SentinelClientBuilder {
 
     #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
     /// Set certificate for the connection to the sentinels
+    ///
+    /// With a `root_cert`, [`Self::build`] returns
+    /// [`InvalidClientConfig`](ErrorKind::InvalidClientConfig) if any sentinel connection
+    /// uses [`TlsMode::Insecure`] after applying any mode override.
     pub fn set_client_to_sentinel_certificates(mut self, certificates: TlsCertificates) -> Self {
         self.client_to_sentinel_params.certificates = Some(certificates);
         self
+    }
+}
+
+#[cfg(all(test, any(feature = "tls-rustls", feature = "tls-native-tls")))]
+mod tls_tests {
+    use super::*;
+    use crate::tls::tests::{
+        assert_root_cert_with_insecure_error, client_only_certificates, root_certificates,
+    };
+
+    const SECURE_SENTINEL: &str = "rediss://127.0.0.1:26379/";
+    const INSECURE_SENTINEL: &str = "rediss://127.0.0.1:26379/#insecure";
+
+    fn builder(addr: ConnectionAddr) -> SentinelClientBuilder {
+        SentinelClientBuilder::new([addr], "master1", SentinelServerType::Master).unwrap()
+    }
+
+    fn sentinel_addr(url: &str) -> ConnectionAddr {
+        url.into_connection_info().unwrap().addr
+    }
+
+    fn assert_rejects_root_cert(builder: SentinelClientBuilder) {
+        let Err(error) = builder.build() else {
+            panic!("expected a root certificate with insecure TLS to be rejected");
+        };
+        assert_root_cert_with_insecure_error(error);
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn rejects_root_cert_for_insecure_redis_nodes() {
+        assert_rejects_root_cert(
+            builder(sentinel_addr(SECURE_SENTINEL))
+                .set_client_to_redis_tls_mode(TlsMode::Insecure)
+                .set_client_to_redis_certificates(root_certificates()),
+        );
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn rejects_root_cert_for_insecure_sentinels() {
+        assert_rejects_root_cert(
+            builder(sentinel_addr(INSECURE_SENTINEL))
+                .set_client_to_sentinel_certificates(root_certificates()),
+        );
+        assert_rejects_root_cert(
+            builder(sentinel_addr(SECURE_SENTINEL))
+                .set_client_to_sentinel_tls_mode(TlsMode::Insecure)
+                .set_client_to_sentinel_certificates(root_certificates()),
+        );
+    }
+
+    #[test]
+    fn rejects_retained_sentinel_root_cert_with_insecure_override() {
+        let client = Client::build_with_tls(SECURE_SENTINEL, root_certificates()).unwrap();
+        let addr = client.get_connection_info().addr().clone();
+        assert_rejects_root_cert(builder(addr).set_client_to_sentinel_tls_mode(TlsMode::Insecure));
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn accepts_root_cert_with_secure_tls_modes() {
+        let client = builder(sentinel_addr(INSECURE_SENTINEL))
+            .set_client_to_sentinel_tls_mode(TlsMode::Secure)
+            .set_client_to_sentinel_certificates(root_certificates())
+            .set_client_to_redis_tls_mode(TlsMode::Secure)
+            .set_client_to_redis_certificates(root_certificates())
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            client.sentinel.sentinels_connection_info[0].addr.tls_mode(),
+            Some(TlsMode::Secure)
+        );
+        let redis = client
+            .node_connection_info
+            .create_connection_info("127.0.0.1".into(), 6379, &client.sentinel.certs)
+            .unwrap();
+        assert_eq!(redis.addr.tls_mode(), Some(TlsMode::Secure));
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn insecure_redis_nodes_carry_client_certificates() {
+        let client = builder(sentinel_addr(SECURE_SENTINEL))
+            .set_client_to_redis_tls_mode(TlsMode::Insecure)
+            .set_client_to_redis_certificates(client_only_certificates())
+            .build()
+            .unwrap();
+        let redis = client
+            .node_connection_info
+            .create_connection_info("127.0.0.1".into(), 6379, &client.sentinel.certs)
+            .unwrap();
+
+        let ConnectionAddr::TcpTls {
+            insecure,
+            tls_params,
+            ..
+        } = redis.addr
+        else {
+            panic!("expected a TLS address");
+        };
+        assert!(insecure);
+        let tls_params = tls_params.expect("expected the client certificates to be kept");
+        #[cfg(feature = "tls-rustls")]
+        assert!(tls_params.client_tls_params.is_some());
+        #[cfg(not(feature = "tls-rustls"))]
+        assert!(
+            tls_params
+                .native_tls_params
+                .is_some_and(|params| params.identity.is_some())
+        );
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
+    #[test]
+    fn insecure_redis_nodes_without_certificates_have_no_tls_params() {
+        let info = SentinelNodeConnectionInfo::default().set_tls_mode(TlsMode::Insecure);
+        let redis = info
+            .create_connection_info("127.0.0.1".into(), 6379, &None)
+            .unwrap();
+
+        let ConnectionAddr::TcpTls { tls_params, .. } = redis.addr else {
+            panic!("expected a TLS address");
+        };
+        assert!(tls_params.is_none());
+    }
+
+    #[test]
+    fn accepts_insecure_tls_modes_without_certificates() {
+        let client = builder(sentinel_addr(INSECURE_SENTINEL))
+            .set_client_to_redis_tls_mode(TlsMode::Insecure)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            client.sentinel.sentinels_connection_info[0].addr.tls_mode(),
+            Some(TlsMode::Insecure)
+        );
+        assert_eq!(
+            client.node_connection_info.tls_mode,
+            Some(TlsMode::Insecure)
+        );
     }
 }

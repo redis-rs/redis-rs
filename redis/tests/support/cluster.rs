@@ -117,7 +117,9 @@ impl TestClusterContext {
         if (mtls_enabled || (cluster.tls_paths.is_some() && !require_secure_tls))
             && let Some(tls_file_paths) = &cluster.tls_paths
         {
-            builder = builder.certs(load_certs_from_file(tls_file_paths));
+            builder = builder
+                .tls(redis::TlsMode::Secure)
+                .certs(load_certs_from_file(tls_file_paths));
         }
 
         builder = initializer(builder);
@@ -146,7 +148,9 @@ impl TestClusterContext {
         if (self.mtls_enabled || self.cluster.tls_paths.is_some())
             && let Some(tls_file_paths) = &self.cluster.tls_paths
         {
-            builder = builder.certs(load_certs_from_file(tls_file_paths));
+            builder = builder
+                .tls(redis::TlsMode::Secure)
+                .certs(load_certs_from_file(tls_file_paths));
         }
 
         initializer(builder).build().unwrap()
